@@ -97,7 +97,10 @@ async function addCategory() {
   categoryBusy.value = true
   categoryError.value = ''
   try {
-    const category = await createCategory({ name, name_zh: null })
+    // 审核那一屏当场建的分类按食材算：这里的任务是把这一行挂到某个食材上，
+    // 不该再插一个「食材还是杂货」的问题进来。建成了杂货的话到「分类管理」改一下
+    // 即可，改完这个分类下的历史采购在导出里一起换边。
+    const category = await createCategory({ name, name_zh: null, kind: 'food' })
     await loadCategories()
     if (!categories.value.some((item) => item.id === category.id)) categories.value.push(category)
     newCategoryName.value = ''

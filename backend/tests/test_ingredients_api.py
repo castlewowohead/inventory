@@ -49,14 +49,20 @@ def test_list_categories_returns_the_seeded_ones(migrated_client: FlaskClient) -
 
     assert response.status_code == 200
     items = response.get_json()["items"]
-    assert len(items) == 8
+    # 8 条食材分类（7 个初始分类 + Uncategorized）加 2 条杂货分类。
+    assert len(items) == 10
     assert MEAT in {item["name"] for item in items}
+    by_kind: dict[str, set[str]] = {}
+    for item in items:
+        by_kind.setdefault(item["kind"], set()).add(item["name"])
+    assert by_kind["supplies"] == {"Packaging", "Cleaning"}
+    assert len(by_kind["food"]) == 8
 
 
 def test_category_payload_shape(migrated_client: FlaskClient) -> None:
     item = migrated_client.get("/api/categories").get_json()["items"][0]
 
-    assert set(item) == {"id", "name", "name_zh", "created_at", "updated_at"}
+    assert set(item) == {"id", "name", "name_zh", "kind", "created_at", "updated_at"}
 
 
 def test_timestamps_are_utc_with_an_offset(migrated_client: FlaskClient) -> None:
@@ -79,7 +85,46 @@ def test_create_category(migrated_client: FlaskClient) -> None:
 
     assert response.status_code == 201
     assert response.get_json()["name"] == "Baking"
-    assert len(migrated_client.get("/api/categories").get_json()["items"]) == 9
+    # 不填 kind 按食材算：本轮之前建的分类全是食材。
+    assert response.get_json()["kind"] == "food"
+    assert len(migrated_client.get("/api/categories").get_json()["items"]) == 11
+
+
+def test_create_supplies_category(migrated_client: FlaskClient) -> None:
+    """杂货分类（餐盒、清洁用品）与食材分类走同一组接口，只差一个 kind。"""
+    response = migrated_client.post(
+        "/api/categories", json={"name": "Office", "name_zh": "办公用品", "kind": "supplies"}
+    )
+
+    assert response.status_code == 201
+    assert response.get_json()["kind"] == "supplies"
+
+
+def test_unknown_category_kind_is_rejected(migrated_client: FlaskClient) -> None:
+    """认不出的 kind 报错而不是落成食材：悄悄算成食材会让食材占比偏高。"""
+    response = migrated_client.post(
+        "/api/categories", json={"name": "Misc", "kind": "grocery"}
+    )
+
+    assert response.status_code == 400
+    error = error_of(response)
+    assert error["details"]["field"] == "kind"
+    assert error["details"]["allowed"] == ["food", "supplies"]
+
+
+def test_category_kind_can_be_corrected(migrated_client: FlaskClient) -> None:
+    """建错了直接改——这个类下全部历史采购的归类跟着变，那才是事实。"""
+    created = migrated_client.post("/api/categories", json={"name": "Napkins"}).get_json()
+
+    response = migrated_client.patch(
+        f"/api/categories/{created['id']}", json={"kind": "supplies"}
+    )
+
+    assert response.status_code == 200
+    assert response.get_json()["kind"] == "supplies"
+    assert migrated_client.patch(
+        f"/api/categories/{created['id']}", json={"kind": "nonsense"}
+    ).status_code == 400
 
 
 def test_create_category_without_a_name_is_rejected(
@@ -136,7 +181,7 @@ def test_delete_unused_category_returns_204(migrated_client: FlaskClient) -> Non
 
     assert response.status_code == 204
     assert response.get_data() == b""
-    assert len(migrated_client.get("/api/categories").get_json()["items"]) == 7
+    assert len(migrated_client.get("/api/categories").get_json()["items"]) == 9
 
 
 def test_delete_category_in_use_is_a_conflict(migrated_client: FlaskClient) -> None:
@@ -232,7 +277,7 @@ def test_food_item_payload_shape(migrated_client: FlaskClient) -> None:
         "created_at",
         "updated_at",
     }
-    assert set(payload["category"]) == {"id", "name", "name_zh"}
+    assert set(payload["category"]) == {"id", "name", "name_zh", "kind"}
     # 老板自己在界面上建的食材是他亲手填的，不需要再确认一次。
     assert payload["needs_review"] is False
 

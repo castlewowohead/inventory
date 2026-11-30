@@ -135,4 +135,40 @@ def export():
     reject_unknown_fields(payload, {"format", "invoice_ids"})
     extension = payload.get("format", "xlsx")
     content = service().export(extension, payload.get("invoice_ids"))
-    return _download(content, extension, "selected-invoices")
+    return _download(content, extension, "purchase-ledger")
+
+
+@spreadsheets_bp.post("/purchases/expense-export")
+def export_expenses():
+    """按类别费用导出（E04 版式）：两页工作簿，只有 XLSX。
+
+    触发方式与采购清单导出不同——这里给的是**月份区间**而不是勾选单据：报表的价值
+    就在跨月那几列（E04 原本是 Sep—Nov 三个月的月结），让人手工勾三个月的单据等于
+    把工作量加回去。
+    """
+    payload = json_object(request)
+    reject_unknown_fields(payload, {"format", "month_from", "month_to", "currency"})
+    extension = payload.get("format", "xlsx")
+    content = service().export_expenses(
+        extension, payload.get("month_from"), payload.get("month_to"),
+        payload.get("currency"),
+    )
+    return _download(content, extension, "expenses-by-category")
+
+
+@spreadsheets_bp.post("/purchases/weekly-cost-export")
+def export_weekly_costs():
+    """每周食材 vs 杂货成本导出（E03 版式）：一页汇总，只有 XLSX。
+
+    触发方式是**起止日期**（不是月份，也不是勾选单据）：E03 本来就是一张「这几周
+    花了多少」的表，而周不按月对齐——给月份就得替人猜月初那半周算哪一边。区间会
+    向外对齐到完整的自然周，真正导出的范围写在表头上。
+    """
+    payload = json_object(request)
+    reject_unknown_fields(payload, {"format", "date_from", "date_to", "currency"})
+    extension = payload.get("format", "xlsx")
+    content = service().export_weekly_costs(
+        extension, payload.get("date_from"), payload.get("date_to"),
+        payload.get("currency"),
+    )
+    return _download(content, extension, "weekly-food-vs-supplies")

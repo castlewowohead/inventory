@@ -53,6 +53,8 @@ export interface BoardDragOptions {
   /** Fires once the pointer has really moved, not on the initial press. */
   onStart?: () => void
   onMove?: (position: DragPosition, targetKey: string | null) => void
+  /** A floating source tray must not hide a drop zone underneath the finger. */
+  ignoreTargetKey?: string
   /** A key means it was dropped there; `null` means cancelled or dropped nowhere. */
   onEnd: (targetKey: string | null) => void
 }
@@ -68,11 +70,21 @@ export function boardDragSupported(): boolean {
     && typeof window.PointerEvent === 'function' && typeof document.elementFromPoint === 'function'
 }
 
-function targetAt(x: number, y: number): string | null {
-  const element = document.elementFromPoint(x, y)
-  if (!(element instanceof Element)) return null
-  const zone = element.closest(`[${DROP_KEY_ATTRIBUTE}]`)
-  return zone?.getAttribute(DROP_KEY_ATTRIBUTE) ?? null
+function targetAt(x: number, y: number, ignoreKey?: string): string | null {
+  const top = document.elementFromPoint(x, y)
+  const topKey = top instanceof Element
+    ? top.closest(`[${DROP_KEY_ATTRIBUTE}]`)?.getAttribute(DROP_KEY_ATTRIBUTE) ?? null : null
+  // Only look through the floating source tray. Other overlays must still block
+  // accidental drops onto a zone that happens to be behind them.
+  if (!ignoreKey || topKey !== ignoreKey) return topKey
+  const elements = typeof document.elementsFromPoint === 'function'
+    ? document.elementsFromPoint(x, y) : [top]
+  for (const element of elements) {
+    if (!(element instanceof Element)) continue
+    const key = element.closest(`[${DROP_KEY_ATTRIBUTE}]`)?.getAttribute(DROP_KEY_ATTRIBUTE)
+    if (key && key !== ignoreKey) return key
+  }
+  return null
 }
 
 /**
@@ -118,7 +130,7 @@ export function startBoardDrag(options: BoardDragOptions): boolean {
         const distance = direction < 0 ? topDistance : bottomDistance
         const speed = Math.max(4, Math.round((SCROLL_EDGE - Math.max(0, distance)) / 4))
         scroller.scrollTop += direction * speed
-        lastTarget = targetAt(x, y)
+        lastTarget = targetAt(x, y, options.ignoreTargetKey)
         options.onMove?.({ x, y }, lastTarget)
       }
     }
@@ -144,14 +156,14 @@ export function startBoardDrag(options: BoardDragOptions): boolean {
     // worth taking over.
     event.preventDefault()
     lastPosition = { x: event.clientX, y: event.clientY }
-    lastTarget = targetAt(event.clientX, event.clientY)
+    lastTarget = targetAt(event.clientX, event.clientY, options.ignoreTargetKey)
     options.onMove?.({ x: event.clientX, y: event.clientY }, lastTarget)
     if (!scrollFrame) scrollFrame = window.requestAnimationFrame(scrollAtEdge)
   }
 
   function onPointerUp(event: PointerEvent) {
     if (event.pointerId !== pointerId) return
-    finish(started ? targetAt(event.clientX, event.clientY) : null)
+    finish(started ? targetAt(event.clientX, event.clientY, options.ignoreTargetKey) : null)
   }
 
   function onPointerCancel(event: PointerEvent) {
@@ -211,7 +223,8 @@ export function attachDragHandle(target: unknown, onPress: (event: unknown) => v
 export function attachFloatingHandle(
   target: unknown,
   tray: unknown,
-  onPosition: (left: number, top: number) => void
+  onPosition: (left: number, top: number) => void,
+  bottomInset = 0
 ): () => void {
   const handle = elementOf(target)
   const panel = elementOf(tray)
@@ -241,7 +254,7 @@ export function attachFloatingHandle(
       }
       event.preventDefault()
       const left = Math.max(8, Math.min(window.innerWidth - rect.width - 8, rect.left + event.clientX - startX))
-      const top = Math.max(8, Math.min(window.innerHeight - Math.min(rect.height, window.innerHeight) - 8, rect.top + event.clientY - startY))
+      const top = Math.max(8, Math.min(window.innerHeight - bottomInset - rect.height - 8, rect.top + event.clientY - startY))
       onPosition(left, top)
     }
     const finishEvent = (event: PointerEvent) => { if (event.pointerId === pointerId) finish() }

@@ -16,13 +16,12 @@ import { errorMessage, exportSelectedInvoices, getInvoiceMonths, getInvoices, up
 import { confirmLeave } from '../../shared/platform/leaveGuard'
 import { downloadAttachment } from '../../shared/platform/download'
 import DateFieldInput from './DateFieldInput.vue'
-import InvoiceUpload from './InvoiceUpload.vue'
 import InvoiceIconPreview from './InvoiceIconPreview.vue'
 import { invoiceIconKind } from './invoiceIcon'
 import SpreadsheetImport from './SpreadsheetImport.vue'
 import { isCalendarDay, rangeLabel, rangeQuery } from './invoiceRange'
 
-const emit = defineEmits<{ open: [id: number]; openBatch: [] }>()
+const emit = defineEmits<{ open: [id: number]; upload: [] }>()
 const selected = ref<'pending' | 'completed'>('pending')
 const items = ref<Invoice[]>([])
 const months = ref<InvoiceMonth[]>([])
@@ -32,7 +31,6 @@ const offset = ref(0)
 const limit = 20
 const state = ref<'loading' | 'ready' | 'error'>('loading')
 const failure = ref('')
-const uploading = ref(false)
 const importing = ref(false)
 /** 正在删的那张单据，用来禁掉它自己的按钮。 */
 const deletingId = ref<number | null>(null)
@@ -249,17 +247,13 @@ async function downloadSelected() {
   exportError.value = ''
   try {
     const response = await exportSelectedInvoices(exportFormat.value, selectedInvoiceIds.value)
-    downloadAttachment(response, `selected-invoices.${exportFormat.value}`)
+    downloadAttachment(response, `purchase-ledger.${exportFormat.value}`)
     cancelExport()
   } catch (error) {
     exportError.value = errorMessage(error)
   } finally { exporting.value = false }
 }
 
-function showUpload() {
-  importing.value = false
-  uploading.value = true
-}
 
 function changePage(delta: number) {
   offset.value = Math.max(0, offset.value + delta * limit)
@@ -329,22 +323,14 @@ async function removeInvoice(invoice: Invoice) {
 
 /** A finished upload goes straight to the invoice it just created. */
 function uploaded(invoiceId: number) {
-  uploading.value = false
   importing.value = false
   void load()
   emit('open', invoiceId)
 }
 
 async function toggleImport() {
-  if ((importing.value || uploading.value) && !await confirmLeave()) return
+  if (importing.value && !await confirmLeave()) return
   importing.value = !importing.value
-  uploading.value = false
-}
-
-async function toggleUpload() {
-  if ((importing.value || uploading.value) && !await confirmLeave()) return
-  uploading.value = !uploading.value
-  importing.value = false
 }
 
 onMounted(() => {
@@ -358,17 +344,16 @@ onUnmounted(() => {
   window.removeEventListener('scroll', syncActiveMonth)
   // #endif
 })
-defineExpose({ refresh: load, showCompleted, showUpload })
+defineExpose({ refresh: load, showCompleted })
 </script>
 
 <template>
   <view class="list-layout">
     <view class="page-heading">
-      <view><text class="eyebrow">WORKSPACE / 单据</text><text class="page-title">单据</text><text class="muted">查看待处理与已完成的采购单据</text></view>
-      <view class="heading-actions"><button class="ui-button secondary" @click="emit('openBatch')">混合文件整理 / 接着整理</button><button class="ui-button secondary" :aria-expanded="importing" @click="toggleImport">{{ importing ? '收起表格' : '导入表格 / 导出明细' }}</button><button class="ui-button" :aria-expanded="uploading" @click="toggleUpload">{{ uploading ? '收起上传' : '上传单据' }}</button></view>
+      <view><text class="eyebrow">WORKSPACE / 单据库</text><text class="page-title">单据库</text><text class="muted">查看待处理与已完成的采购单据</text></view>
+      <view class="heading-actions"><button class="ui-button secondary" :aria-expanded="importing" @click="toggleImport">{{ importing ? '收起表格' : '导入表格 / 导出清单' }}</button><button class="upload-primary" @click="emit('upload')"><text class="upload-primary-title">＋ 上传单据</text><text class="upload-primary-hint">拍照或选择文件</text></button></view>
     </view>
 
-    <InvoiceUpload v-if="uploading" mode="create" @uploaded="uploaded" @open-existing="uploaded" @open-batch="emit('openBatch')" @close="uploading = false" />
     <SpreadsheetImport v-if="importing" @created="uploaded" @open-existing="uploaded" @select-export="beginExport" @close="importing = false" />
 
     <view class="tabs" aria-label="单据状态">
@@ -376,7 +361,7 @@ defineExpose({ refresh: load, showCompleted, showUpload })
       <button :class="{ active: selected === 'completed' }" :aria-current="selected === 'completed' ? 'page' : undefined" @click="selectTab('completed')">已完成</button>
     </view>
 
-    <view v-if="exportMode" class="export-bar" role="group" aria-label="导出单据">
+    <view v-if="exportMode" class="export-bar" role="group" aria-label="采购清单导出">
       <text>{{ selected === 'completed' ? '勾选下面要导出的已完成单据。' : '待处理单据不能勾选导出，请切到「已完成」。' }}已选 {{ selectedInvoiceIds.length }} 张 · {{ exportFormat.toUpperCase() }}</text>
       <button class="ui-button" :disabled="selectedInvoiceIds.length === 0 || exporting" @click="downloadSelected">{{ exporting ? '正在下载…' : `下载所选（${selectedInvoiceIds.length}）` }}</button>
       <button class="ui-button secondary" :disabled="exporting" @click="cancelExport">取消</button>
@@ -416,10 +401,10 @@ defineExpose({ refresh: load, showCompleted, showUpload })
       <text v-if="showFilters && rangeActive">{{ rangeText }}没有已完成单据。</text>
       <text v-else>{{ selected === 'pending' ? '暂无待处理单据' : '暂无已完成单据' }}</text>
       <button v-if="showFilters && rangeActive" class="ui-button secondary" @click="clearRange">看全部</button>
-      <button v-else-if="selected === 'pending' && !uploading" class="ui-button" @click="uploading = true">上传单据</button>
+      <button v-else-if="selected === 'pending'" class="ui-button" @click="emit('upload')">上传单据</button>
       <text v-else-if="selected === 'completed'" class="muted">完成审核的单据会显示在这里。</text>
     </view>
-    <view v-else class="month-layout" aria-label="按月份排列的单据">
+    <view v-else class="month-layout" :class="{ 'has-month-rail': months.length > 0 }" aria-label="按月份排列的单据">
       <view class="month-stream">
       <view v-for="group in pageMonths" :id="`invoice-month-${group.key}`" :key="group.key" class="month-section" :data-month-key="group.key">
         <view class="month-heading"><text>{{ monthLabel(group.key) }}</text><view aria-hidden="true"></view></view>
@@ -476,6 +461,11 @@ defineExpose({ refresh: load, showCompleted, showUpload })
 .list-layout { display: flex; flex-direction: column; gap: 18px; }
 .page-heading { display: flex; align-items: end; justify-content: space-between; gap: 16px; }
 .heading-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.upload-primary { display: flex; flex-direction: column; justify-content: center; align-items: flex-start; gap: 3px; min-width: 240px; min-height: 82px; margin: 0; padding: 10px 22px; border: 0; border-radius: 10px; background: var(--green); color: #fff; text-align: left; cursor: pointer; box-shadow: 0 5px 14px #176b4b30; }
+.upload-primary::after { border: 0; }
+.upload-primary:hover, .upload-primary:focus-visible { filter: brightness(1.08); }
+.upload-primary-title { font-size: 22px; font-weight: 750; }
+.upload-primary-hint { font-size: 12px; opacity: .87; }
 .page-title { display: block; margin: 8px 0 6px; font-size: 30px; font-weight: 700; }
 .tabs { display: flex; gap: 24px; border-bottom: 1px solid var(--line); }
 .tabs button { min-height: 44px; margin: 0; padding: 8px 4px; border: 0; border-bottom: 3px solid transparent; border-radius: 0; background: transparent; color: var(--muted); font-size: 15px; cursor: pointer; }
@@ -502,12 +492,13 @@ defineExpose({ refresh: load, showCompleted, showUpload })
 .range-note { flex-basis: 100%; font-size: 13px; }
 
 .state-card { min-height: 140px; display: flex; align-items: center; justify-content: center; flex-direction: column; gap: 12px; padding: 24px; border: 1px dashed var(--line); border-radius: 9px; text-align: center; }
-.month-layout { position: relative; padding-right: 125px; }
-.month-stream { display: flex; flex-direction: column; gap: 30px; }
+.month-layout { display: grid; grid-template-columns: minmax(0, 1fr); }
+.month-layout.has-month-rail { grid-template-columns: minmax(0, 1fr) 116px; column-gap: 18px; }
+.month-stream { min-width: 0; display: flex; flex-direction: column; gap: 30px; }
 .month-section { scroll-margin-top: 24px; }
 .month-heading { display: flex; align-items: center; gap: 16px; margin: 0 0 16px; color: var(--ink); font-size: 18px; font-weight: 700; }
 .month-heading > view { flex: 1; border-top: 1px solid var(--line); }
-.month-rail { position: fixed; z-index: 10; top: 50%; right: max(14px, calc((100vw - 1440px) / 2 + 10px)); transform: translateY(-50%); display: flex; flex-direction: column; align-items: flex-end; max-height: 70vh; overflow-y: auto; padding: 8px 2px; border-right: 2px solid var(--line); background: color-mix(in srgb, var(--canvas) 88%, transparent); }
+.month-rail { position: sticky; z-index: 10; top: clamp(88px, 20vh, 220px); grid-column: 2; grid-row: 1; align-self: start; min-width: 0; display: flex; flex-direction: column; align-items: flex-end; max-height: 70vh; overflow-y: auto; padding: 8px 2px; border-right: 2px solid var(--line); background: var(--canvas); }
 .month-tick { display: flex; align-items: center; justify-content: flex-end; gap: 7px; width: 115px; min-height: 36px; margin: 0; padding: 4px 0; border: 0; background: transparent; color: var(--muted); cursor: pointer; }
 .month-tick::after { border: 0; }
 .tick-line { display: block; width: 18px; height: 3px; border-radius: 3px; background: var(--muted); transition: width .15s ease, background .15s ease; }
@@ -552,6 +543,7 @@ defineExpose({ refresh: load, showCompleted, showUpload })
 .pagination { display: flex; align-items: center; justify-content: space-between; gap: 12px; color: var(--muted); font-size: 14px; }
 .page-actions { display: flex; gap: 8px; }
 .page-actions .ui-button { min-width: 84px; }
-@media (max-width: 899px) { .page-heading { align-items: start; flex-direction: column; }.heading-actions { width: 100%; }.heading-actions .ui-button { flex: 1; padding: 8px; font-size: 12px; }.page-title { font-size: 26px; } }
-@media (max-width: 540px) { .month-layout { padding-right: 46px; }.month-rail { right: 4px; }.month-tick { width: 42px; }.tick-label { display: none; }.icon-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }.icon-card { padding: 8px; }.icon-heading { flex-wrap: wrap; }.icon-date { font-size: 15px; }.icon-actions button { padding: 4px; }.icon-open :deep(.document) { height: 190px; } }
+@media (max-width: 899px) { .page-heading { align-items: start; flex-direction: column; }.heading-actions { width: 100%; }.heading-actions .ui-button { flex: 1; padding: 8px; font-size: 12px; }.upload-primary { flex: 1; }.page-title { font-size: 26px; } }
+@media (max-width: 540px) { .heading-actions { flex-direction: column-reverse; }.upload-primary { width: 100%; min-height: 76px; }.heading-actions .ui-button { flex: none; } }
+@media (max-width: 540px) { .month-layout.has-month-rail { grid-template-columns: minmax(0, 1fr) 42px; column-gap: 8px; }.month-rail { top: 72px; }.month-tick { width: 38px; }.tick-label { display: none; }.icon-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }.icon-card { padding: 8px; }.icon-heading { flex-wrap: wrap; }.icon-date { font-size: 15px; }.icon-actions button { padding: 4px; }.icon-open :deep(.document) { height: 190px; } }
 </style>

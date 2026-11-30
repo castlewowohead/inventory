@@ -10,7 +10,9 @@ import IngredientList from '../../features/ingredients/IngredientList.vue'
 import PriceWorkspace from '../../features/prices/PriceWorkspace.vue'
 import { ApiError, errorMessage, getCategories, getCurrentIntakeBatch, getHealth, getIntakeBatch } from '../../shared/api'
 import { confirmLeave, pendingLeaveReason, watchPageUnload } from '../../shared/platform/leaveGuard'
-import { isCancelledPick, pickIntakeFiles, type PickedFile } from '../../shared/platform/filePicker'
+import {
+  isCameraCaptureAvailable, isCancelledPick, pickIntakeFiles, pickPhotos, type PickedFile
+} from '../../shared/platform/filePicker'
 import { countLocalPages } from '../../shared/platform/documentPreview'
 import {
   onWorkspaceHistoryChange,
@@ -32,7 +34,7 @@ const isReview = computed(() => location.value.view === 'review')
 const serviceState = ref<'checking' | 'ready' | 'error'>('checking')
 const serviceText = ref('正在连接…')
 const serviceError = ref('')
-const invoiceList = ref<{ refresh: () => Promise<void>; showCompleted: () => void; showUpload: () => void } | null>(null)
+const invoiceList = ref<{ refresh: () => Promise<void>; showCompleted: () => void } | null>(null)
 const uploadFiles = ref<PickedFile[]>([])
 const batchFiles = ref<PickedFile[]>([])
 const currentBatchId = ref<number | null>(null)
@@ -79,26 +81,19 @@ async function verifyInitialBoard() {
 /** Every view switch asks the components first; unsaved input is theirs to keep. */
 async function navigate(view: 'invoices' | 'ingredients') {
   if (!await confirmLeave()) return
+  if (location.value.view === 'upload') uploadFiles.value = []
   if (location.value.view === 'batch') batchFiles.value = []
   go({ view, invoiceId: null, ingredientTab: 'catalog' })
   if (view === 'invoices') void invoiceList.value?.refresh()
 }
 
-async function goHome() {
-  if (!await confirmLeave()) return
-  if (location.value.view === 'upload') uploadFiles.value = []
-  if (location.value.view === 'batch') batchFiles.value = []
-  go({ view: 'home', invoiceId: null })
-}
-
 /**
  * 上传单据：**one** entry for everything (`docs/multifiles.md` 第 11 节 ①).
  *
- * The user should not have to classify their own upload before making it. What
- * decides the route is the material: **one document** (a single photo, or a
- * one-page PDF) has nothing to organize, so it goes straight to the fill page
- * through the existing single-invoice path. Anything else — several files, a
- * multi-page PDF, a spreadsheet — goes to the batch and its organizing board.
+ * H5 uses the system file chooser directly. On a touch device that chooser also
+ * offers the camera, so every selection enters the batch and can be followed by
+ * more photos. Desktop keeps the single-invoice shortcut for one document.
+ * App has no file chooser adapter yet, so its entry opens the camera directly.
  *
  * ⚠️ An unreadable or unknown page count routes to the **batch**, never to the
  * single path: the board can handle one item, while the single path would
@@ -106,14 +101,44 @@ async function goHome() {
  */
 function openDocumentUpload() {
   uploadPickError.value = ''
-  // File dialogs require the original click gesture; no navigation or await first.
+  // #ifdef H5
+  chooseExistingFiles()
+  // #endif
+  // #ifndef H5
+  shootPhoto()
+  // #endif
+}
+
+/** ⚠️ 必须由点击直接调用：H5 的文件对话框只认用户手势，前面不能有 `await`。 */
+function chooseExistingFiles() {
+  uploadPickError.value = ''
   pickIntakeFiles().then(async (files) => {
     if (!files.length) return
-    if (await isSingleDocument(files)) {
+    if (!await confirmLeave()) return
+    if (!isCameraCaptureAvailable() && await isSingleDocument(files)) {
       uploadFiles.value = files
       go({ view: 'upload', invoiceId: null })
       return
     }
+    batchFiles.value = files
+    go({ view: 'batch', invoiceId: null, batchId: null })
+  }).catch((error) => {
+    if (!isCancelledPick(error)) uploadPickError.value = errorMessage(error)
+  })
+}
+
+/**
+ * App 现拍一张。它没有可用的混合文件选择器，所以保留相机直达入口。
+ *
+ * 拍完**一律进批次页**，不走「一份单据直接进填写页」那条捷径：下一张还在手上，
+ * 把人丢进填表页就等于让他为每一张纸走一遍首页。只拍了一张也不多一步——批次页
+ * 上「开始填表」就在那里，整理页处理一份文件没有问题（第 11 节 ①）。
+ */
+function shootPhoto() {
+  uploadPickError.value = ''
+  pickPhotos('camera', 1).then(async (files) => {
+    if (!files.length) return
+    if (!await confirmLeave()) return
     batchFiles.value = files
     go({ view: 'batch', invoiceId: null, batchId: null })
   }).catch((error) => {
@@ -131,6 +156,7 @@ async function isSingleDocument(files: PickedFile[]): Promise<boolean> {
 
 async function resumeBatch() {
   if (!await confirmLeave()) return
+  if (location.value.view === 'upload') uploadFiles.value = []
   batchFiles.value = []
   go({ view: 'batch', invoiceId: null, batchId: currentBatchId.value })
 }
@@ -250,8 +276,8 @@ async function completedInvoice(batchId: number | null) {
 /**
  * 整理页底下那个「确认完成所有填写」：此次多文件填表结束（第 22 节）。
  *
- * 批次已经在服务端收口，这里重新读一次 `/current`：它于是 404，首页那个
- * 「接着整理」就不再出现。落在单据库的「已完成」：刚填完的那几张都在那里。
+ * 批次已经在服务端收口，这里重新读一次 `/current`：它于是 404，侧栏从
+ * 「接着整理」切回「多张单据整理」。落在单据库的「已完成」：刚填完的那几张都在那里。
  */
 async function finishedOrganizing() {
   reviewQueue.value = []
@@ -313,36 +339,41 @@ onUnmounted(() => { stopHistory(); stopUnload() })
 
 <template>
   <view class="shell" :class="{ 'review-shell': isReview }">
+    <view id="workspace-sidebar" class="sidebar" role="navigation" aria-label="工作台导航">
+      <text class="sidebar-brand">Inventory</text>
+      <text class="sidebar-caption">采购单据工作台</text>
+      <button class="sidebar-link" :class="{ active: location.view === 'invoices' || location.view === 'review' || location.view === 'upload' }" :aria-current="location.view === 'invoices' ? 'page' : undefined" @click="navigate('invoices')">单据库</button>
+      <button class="sidebar-link" :class="{ active: location.view === 'batch' || location.view === 'organize' || location.view === 'ledger' }" :aria-current="location.view === 'batch' || location.view === 'organize' || location.view === 'ledger' ? 'page' : undefined" @click="resumeBatch">{{ currentBatchId ? '接着整理' : '多张单据整理' }}</button>
+      <button class="sidebar-link" :class="{ active: location.view === 'ingredients' }" :aria-current="location.view === 'ingredients' ? 'page' : undefined" @click="navigate('ingredients')">食材</button>
+    </view>
     <view class="main-area">
       <view class="content-wrap">
-        <view v-if="location.view !== 'home' && !isReview" class="back-row">
-          <button class="back-home" @click="goHome">← 返回主页面</button>
-        </view>
         <view v-if="serviceState !== 'ready' || location.view === 'home' || !isReview" class="connection-line" role="status" aria-live="polite">
           <text class="connection-dot" :class="serviceState" aria-hidden="true"></text>
           <text>{{ serviceText }}</text>
           <button v-if="serviceState === 'error'" class="retry" @click="checkConnection">重试</button>
         </view>
         <text v-if="serviceError" class="service-error" role="alert">{{ serviceError }}</text>
+        <text v-if="uploadPickError && location.view !== 'home'" class="upload-pick-error" role="alert">{{ uploadPickError }}</text>
 
         <view v-if="location.view === 'home'" class="home">
           <text class="home-brand">Inventory</text>
           <text class="home-subtitle">采购单据工作台</text>
           <view class="home-actions">
-            <button class="home-action primary" @click="openDocumentUpload"><text class="home-action-title">上传单据</text><text class="home-action-description">一次选图片、PDF、CSV 或 XLSX；只有一份单据时直接进入填写</text></button>
+            <button class="home-action primary" @click="openDocumentUpload"><text class="home-action-title">上传单据</text><text class="home-action-description">选择图片、PDF、CSV 或 XLSX；手机拍照后可继续上传</text></button>
             <button v-if="currentBatchId" class="home-action" @click="resumeBatch"><text class="home-action-title">接着整理</text><text class="home-action-description">打开上次的文件批次</text></button>
             <button class="home-action" @click="navigate('invoices')"><text class="home-action-title">单据库</text><text class="home-action-description">查看待处理与已完成单据</text></button>
             <button class="home-action" @click="navigate('ingredients')"><text class="home-action-title">食材</text><text class="home-action-description">维护食材与查看价格</text></button>
           </view>
           <text v-if="uploadPickError" class="upload-pick-error" role="alert">{{ uploadPickError }}</text>
         </view>
-        <InvoiceUpload v-if="location.view === 'upload'" mode="create" :initial-files="uploadFiles" :auto-start="true" @uploaded="finishedUpload" @open-existing="finishedUpload" @open-batch="openBatchFromLegacy" @close="goHome" />
+        <InvoiceUpload v-if="location.view === 'upload'" mode="create" :initial-files="uploadFiles" :auto-start="true" @uploaded="finishedUpload" @open-existing="finishedUpload" @open-batch="openBatchFromLegacy" @close="navigate('invoices')" />
         <IntakeBatchUpload v-if="location.view === 'batch'" :batch-id="location.batchId" :initial-files="batchFiles" @opened="batchOpened" @list="navigate('invoices')" @organize="openOrganize" />
         <view v-if="!boardRoutePending && (location.view === 'organize' || location.view === 'ledger')" class="intake-views">
           <IntakeOrganizer v-if="seenOrganize" v-show="location.view === 'organize'" :active="location.view === 'organize'" :batch-id="location.batchId" @opened="batchOpened" @upload="backToBatchUpload" @ledger="switchIntakeView('ledger')" @review="openReviewSelection" @finished="finishedOrganizing" />
           <IntakeLedger v-if="seenLedger" v-show="location.view === 'ledger'" :active="location.view === 'ledger'" :batch-id="location.batchId" @opened="batchOpened" @upload="backToBatchUpload" @cards="switchIntakeView('organize')" @review="openReview($event, 'ledger')" />
         </view>
-        <InvoiceList v-show="location.view === 'invoices'" ref="invoiceList" @open="openReview" @open-batch="resumeBatch" />
+        <InvoiceList v-show="location.view === 'invoices'" ref="invoiceList" @open="openReview" @upload="openDocumentUpload" />
         <view v-if="location.view === 'review' && reviewQueue.length > 1" class="review-queue">
           <text>本次选中 {{ reviewQueue.length }} 张单据，分别填表</text>
           <button v-for="(id, index) in reviewQueue" :key="id" class="ui-button secondary"
@@ -361,15 +392,21 @@ onUnmounted(() => { stopHistory(); stopUnload() })
 </template>
 
 <style scoped>
-.shell { min-height: 100vh; background: var(--canvas); }
+.shell { display: flex; min-height: 100vh; background: var(--canvas); }
+.sidebar { position: sticky; top: 0; display: flex; flex: 0 0 216px; flex-direction: column; align-self: flex-start; gap: 6px; min-height: 100vh; padding: 29px 16px; background: var(--green); }
+.sidebar-brand { margin: 0 12px; color: #fff; font-size: 25px; font-weight: 750; }
+.sidebar-caption { margin: 0 12px 30px; color: #d8eee3; font-size: 12px; }
+.sidebar-link { display: block; width: 100%; min-height: 48px; margin: 0; padding: 10px 13px; border: 0; border-radius: 9px; background: transparent; color: #fff; font-size: 16px; font-weight: 600; text-align: left; cursor: pointer; }
+.sidebar-link::after { border: 0; }
+.sidebar-link.active { background: #f0f7f2; color: var(--green); }
+.sidebar-link:hover:not(:disabled):not(.active), .sidebar-link:focus-visible:not(.active) { background: #ffffff24; }
+.sidebar-link.active:hover, .sidebar-link.active:focus-visible { background: #fff; }
+.sidebar-link:disabled { opacity: .45; cursor: not-allowed; }
 .main-area { min-width: 0; flex: 1; }
 .content-wrap { max-width: 1440px; margin: 0 auto; padding: 24px 32px 48px; }
 .review-shell .content-wrap { max-width: none; padding: 12px 20px 24px; }
 .review-queue { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
 .review-queue .active { border-color: var(--green); color: var(--green); font-weight: 700; }
-.back-row { display: flex; justify-content: flex-start; margin-bottom: 8px; }
-.back-home { display: inline-flex; align-items: center; flex: 0 0 auto; width: auto; min-height: 44px; margin: 0; padding: 6px 0; border: 0; background: transparent; color: var(--green); font-size: 15px; cursor: pointer; }
-.back-home::after { border: 0; }
 .home { min-height: min(78vh, 720px); display: flex; flex-direction: column; align-items: center; justify-content: center; padding: 32px 0 80px; text-align: center; }
 .home-brand { color: var(--ink); font-size: clamp(36px, 6vw, 64px); font-weight: 750; }
 .home-subtitle { margin-top: 8px; color: var(--muted); font-size: 18px; }
@@ -386,9 +423,13 @@ onUnmounted(() => { stopHistory(); stopUnload() })
 .retry { min-height: 44px; min-width: 44px; margin: 0 0 0 4px; padding: 8px; border: 0; background: transparent; color: var(--green); font-size: 12px; cursor: pointer; }
 .retry::after { border: 0; }
 .service-error { display: block; margin: -8px 0 16px; color: var(--error); font-size: 13px; text-align: right; }
-@media (max-width: 899px) {
-  .content-wrap { padding: 12px 16px calc(24px + env(safe-area-inset-bottom)); }
-  .review-shell .content-wrap { padding: 12px 16px calc(24px + env(safe-area-inset-bottom)); }
+@media (max-width: 899px), (max-width: 1199px) and (orientation: portrait), (max-width: 1199px) and (pointer: coarse) {
+  .shell { display: block; }
+  .sidebar { position: fixed; z-index: 13; top: auto; right: 0; bottom: 0; left: 0; width: auto; min-height: 0; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); align-items: stretch; gap: 4px; padding: 7px 8px calc(7px + env(safe-area-inset-bottom)); box-shadow: 0 -4px 18px #153b2b24; }
+  .sidebar-brand, .sidebar-caption { display: none; }
+  .sidebar-link { min-width: 0; min-height: 52px; display: flex; align-items: center; justify-content: center; padding: 6px 4px; font-size: clamp(11px, 3vw, 14px); line-height: 1.25; text-align: center; }
+  .content-wrap { padding: 12px 16px calc(92px + env(safe-area-inset-bottom)); }
+  .review-shell .content-wrap { padding: 12px 16px calc(92px + env(safe-area-inset-bottom)); }
   .connection-line { justify-content: flex-start; min-height: 24px; margin-bottom: 12px; }
   .service-error { margin: -4px 0 12px; text-align: left; }
   .home { min-height: 75vh; padding: 20px 0 60px; }

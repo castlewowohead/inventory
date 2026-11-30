@@ -81,6 +81,8 @@ interface Bucket {
 
 const PENDING: BoardTarget = { purchaseDate: null, sourceName: null }
 const PENDING_ZONE: DropZone = { kind: 'pending' }
+/** Dropping into the empty right column opens the existing date/source form. */
+const CREATE_DROP_KEY = JSON.stringify(['create-group'])
 
 const batch = ref<IntakeBatch | null>(null)
 /** Older running backends do not yet send the two completion counters. */
@@ -806,19 +808,22 @@ function beginDrag(item: IntakeItem, event: unknown) {
   // Dragging a card that is not selected drags that card alone; dragging a
   // selected one takes the whole selection, with the count on the preview.
   dragItems = selectedIds.value.has(item.id) ? [...selection.value] : [item]
+  const fromPending = pendingBucket.value?.items.some((entry) => entry.id === item.id) ?? false
   const started = startBoardDrag({
     event,
+    ignoreTargetKey: fromPending ? dropKey(PENDING_ZONE) : undefined,
     onStart: () => { dragging.value = { count: dragItems.length, x: 0, y: 0 } },
     onMove: (position, key) => {
       if (dragging.value) dragging.value = { count: dragItems.length, x: position.x, y: position.y }
       hoverKey.value = key
     },
     onEnd: (key) => {
-      const zone = parseDropKey(key)
       const items = dragItems
       dragItems = []
       dragging.value = null
       hoverKey.value = null
+      if (key === CREATE_DROP_KEY) { openPanel(items); return }
+      const zone = parseDropKey(key)
       if (zone && items.length) void dispatchMove(zone, items)
     }
   })
@@ -1064,10 +1069,11 @@ watch(() => props.active, (active) => {
 
 function bindSticker() {
   detachSticker()
+  // Keep the tray above the workspace's bottom navigation, including a phone safe area.
   detachSticker = narrow.value && stickerOpen.value
     ? attachFloatingHandle(stickerGrip.value, stickerPanel.value, (left, top) => {
       stickerPosition.value = { left, top }
-    })
+    }, 100)
     : () => {}
 }
 watch([narrow, stickerOpen], bindSticker, { flush: 'post' })
@@ -1099,7 +1105,7 @@ onUnmounted(() => {
            **动作**挤在一排，而它根本不是动作，是换一种看法（第 18 节 ①）。 -->
       <!-- ⚠️ 标题上**不写批次号**（第 19 节）。它是 `intake_batches.id`，库里的主键，
            而界面上从来没有「在几个批次里挑一个」这回事：要么是刚传完的这一批，
-           要么是首页「接着整理」打开的 `/current`。它真正的用处在 URL
+           要么是侧栏「接着整理」打开的 `/current`。它真正的用处在 URL
            （`?view=organize&batch=2`）、接口和日志里——同第 13 节 ① 删掉「单据 #27」
            的那条理由。`data-batch-id` 留在元素上，浏览器实跑仍认得出是哪一批。 -->
       <view class="title-row" :data-batch-id="batch ? batch.id : undefined">
@@ -1161,7 +1167,7 @@ onUnmounted(() => {
     </view>
     <template v-else>
       <view class="layout" :class="{ narrow }">
-        <view v-if="!narrow || stickerOpen" ref="stickerPanel" class="ui-card column pending" :class="[zoneClass(PENDING_ZONE), { 'floating-stickers': narrow }]"
+        <view v-if="!narrow || stickerOpen" ref="stickerPanel" class="ui-card column pending" :class="[zoneClass(PENDING_ZONE), { 'floating-stickers': narrow, 'dragging-origin': narrow && dragging }]"
           :style="narrow ? { left: `${stickerPosition.left}px`, top: `${stickerPosition.top}px` } : undefined"
           :data-drop-key="dropKey(PENDING_ZONE)">
           <view class="column-head">
@@ -1205,9 +1211,11 @@ onUnmounted(() => {
             <DateFieldInput v-model="newDate" label="新日期类别" :disabled="dateBusy || !canMove" />
             <button class="ui-button" :disabled="dateBusy || !canMove || !isIsoDate(newDate.trim())" @click="addDateGroup">新建日期</button>
           </view>
-          <view v-if="!board.dated.length && !board.undated.length" class="ui-card empty">
+          <view v-if="!board.dated.length && !board.undated.length" class="ui-card empty empty-drop"
+            :class="{ droppable: dragging !== null, over: hoverKey === CREATE_DROP_KEY }"
+            :data-drop-key="CREATE_DROP_KEY">
             <text>还没有任何日期分组。</text>
-            <text class="muted">识别出可用的日期或商家后会自动出现在右侧；也可手动用「移到…」归组。</text>
+            <text class="muted">把待归类项拖到这里，松手后填写日期和商家；也可先选中，再点「移到…」。</text>
             <button class="ui-button" :disabled="!selection.length" @click="openPanel([...selection])">移到…</button>
           </view>
           <!-- ⚠️ 整块都是「只定这一天」的投放区（第 17 节 ②），不只是标题那一条：
@@ -1324,7 +1332,7 @@ onUnmounted(() => {
           <view v-if="canMove" class="ui-card finish">
             <view class="finish-row">
               <text v-if="finishBlocked" class="muted finish-note">{{ finishBlocked }}</text>
-              <text v-else class="muted finish-note">这一批的 {{ itemCount }} 项全部填完了。收口之后这一批不再接收新文件，首页的「接着整理」会消失。</text>
+              <text v-else class="muted finish-note">这一批的 {{ itemCount }} 项全部填完了。收口之后这一批不再接收新文件，侧栏会显示「多张单据整理」。</text>
               <button class="ui-button finish-all" :disabled="!!finishBlocked || finishing"
                 :title="finishBlocked || undefined" @click="finishBatch">确认完成所有填写</button>
             </view>
@@ -1547,7 +1555,7 @@ onUnmounted(() => {
     </view>
 
     <view v-if="dragging" class="drag-ghost" :style="{ left: `${dragging.x}px`, top: `${dragging.y}px` }">
-      <text>{{ dragging.count }} 项</text>
+      <text>{{ hoverKey === CREATE_DROP_KEY ? '松手填写日期和商家' : `${dragging.count} 项` }}</text>
     </view>
   </view>
 </template>
@@ -1576,6 +1584,7 @@ onUnmounted(() => {
 .ui-button.danger:active { background: #812f25; }
 .notice-line { padding: 0 4px; }
 .empty { display: flex; flex-direction: column; align-items: flex-start; gap: 10px; padding: 20px; }
+.empty-drop { min-height: 180px; }
 .empty-inline { padding: 8px 0; color: var(--muted); font-size: 13px; line-height: 1.6; }
 .layout { display: grid; grid-template-columns: minmax(300px, 360px) 1fr; gap: 12px; align-items: start; }
 .layout.narrow { grid-template-columns: 1fr; }
@@ -1609,6 +1618,9 @@ onUnmounted(() => {
 .select-bar { position: fixed; left: 0; right: 0; bottom: 0; z-index: 12; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; padding: 12px 20px calc(12px + env(safe-area-inset-bottom)); border-top: 1px solid var(--line); background: #fff; }
 .select-count { font-size: 15px; font-weight: 650; }
 .select-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+@media (max-width: 899px), (max-width: 1199px) and (orientation: portrait), (max-width: 1199px) and (pointer: coarse) {
+  .select-bar { bottom: calc(66px + env(safe-area-inset-bottom)); padding-bottom: 12px; }
+}
 .overlay { position: fixed; inset: 0; z-index: 20; display: flex; align-items: center; justify-content: center; padding: 16px; background: var(--dialog-scrim); }
 .sheet { width: min(100%, 420px); max-height: 86vh; overflow-y: auto; display: flex; flex-direction: column; gap: 10px; padding: 20px; }
 .sheet.wide { width: min(100%, 520px); }
@@ -1628,7 +1640,8 @@ onUnmounted(() => {
   .head { padding: 16px; }
   .section { padding: 12px; }
   .group-actions { width: 100%; }
-  .pending.floating-stickers { position: fixed; z-index: 11; width: min(250px, calc(100vw - 28px)); max-height: min(64vh, 580px); padding: 10px; background: #fffef8; border-color: var(--green); box-shadow: 0 10px 28px rgba(23, 59, 46, .22); }
+  .pending.floating-stickers { position: fixed; z-index: 11; width: min(250px, calc(100vw - 28px)); max-height: min(64vh, 580px, calc(100vh - 280px - env(safe-area-inset-bottom))); padding: 10px; background: #fffef8; border-color: var(--green); box-shadow: 0 10px 28px rgba(23, 59, 46, .22); }
+  .pending.floating-stickers.dragging-origin { opacity: .55; }
   .floating-stickers .hint { display: none; }
   .floating-stickers .column-head { position: sticky; top: -10px; z-index: 1; padding: 5px 0; background: #fffef8; }
   .floating-stickers .section-title { font-size: 14px; }

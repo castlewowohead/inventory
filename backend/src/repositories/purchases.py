@@ -131,13 +131,19 @@ class PurchaseRepository:
         return list(self._session.scalars(statement).unique()), total
 
     def for_invoices(self, invoice_ids: list[int], *, limit: int) -> list[Purchase]:
-        """Current purchase lines belonging to the selected invoices only."""
+        """Current purchase lines belonging to the selected invoices only.
+
+        按**采购日期**排序（E01 采购清单是一本按天读的台账），同一天内再按单据与
+        行号，所以同一张单的行仍然连在一起。⚠️ 没有日期的行排在**最后**而不是最前：
+        SQLite 的 `ORDER BY` 把 NULL 排在最小端，于是待补日期的行会顶在表头下面，
+        看起来像是最早的采购。
+        """
         statement = (
             select(Purchase)
             .join(InvoiceLine, Purchase.invoice_line_id == InvoiceLine.id)
             .options(
                 joinedload(Purchase.food_item).joinedload(FoodItem.category),
-                joinedload(Purchase.invoice_line),
+                joinedload(Purchase.invoice_line).joinedload(InvoiceLine.invoice),
                 selectinload(Purchase.revisions),
             )
             .where(
@@ -145,10 +151,67 @@ class PurchaseRepository:
                 Purchase.line_kind == LINE_KIND_PURCHASE,
                 Purchase.voided_at.is_(None),
             )
-            .order_by(InvoiceLine.invoice_id, InvoiceLine.line_no, Purchase.id)
+            .order_by(
+                Purchase.purchase_date.is_(None),
+                Purchase.purchase_date,
+                InvoiceLine.invoice_id,
+                InvoiceLine.line_no,
+                Purchase.id,
+            )
             .limit(limit)
         )
         return list(self._session.scalars(statement).unique())
+
+    def for_expense_report(
+        self, *, date_from: date, date_to: date, limit: int
+    ) -> list[Purchase]:
+        """按类别费用报表（E04 版式）要取的那一批记录。
+
+        与 `for_statistics` 的差别有三处，都不是随手改的：
+
+        - **两类行都要**。记账员要的是这个月一共花了多少，运费、折让与税（`adjustment`）
+          都是真花出去的钱。⚠️ 它们**不混进任何分类**，由服务层单列一行——与步骤 10
+          收口面板的 `adjustment_total` 同一条口径。
+        - **不要求 `food_item_id` 非空**：整单折让不指向食材，而它恰恰是上面那一行要
+          统计的东西。
+        - **不做单位换算**，所以不需要箱规。费用报表加的是**金额**，而金额是单据上
+          写着的权威值（步骤 04 定的），不像标准化单价那样要先知道一箱有多少。
+
+        与 `for_statistics` 相同的两处：`purchase_date IS NOT NULL`（没有日期的记录
+        分不进任何一个月，服务层另外数出来报给人看），以及 `limit` 是**保护性上限
+        而不是分页**——截断会给出一个看起来完全正常的错总额，服务层触顶就报错。
+        """
+        conditions = [
+            Purchase.voided_at.is_(None),
+            Purchase.purchase_date.is_not(None),
+            Purchase.purchase_date >= date_from,
+            Purchase.purchase_date <= date_to,
+        ]
+        statement = (
+            select(Purchase)
+            .options(
+                joinedload(Purchase.food_item).joinedload(FoodItem.category),
+                joinedload(Purchase.invoice_line).joinedload(InvoiceLine.invoice),
+            )
+            .where(*conditions)
+            .order_by(Purchase.purchase_date.asc(), Purchase.id.asc())
+            .limit(limit)
+        )
+        return list(self._session.scalars(statement).unique())
+
+    def count_undated_in_window(self) -> int:
+        """窗口外没有日期、因此进不了费用报表的采购条数。
+
+        ⚠️ **不按日期区间筛**（它们根本没有日期，落不进任何区间），所以这是一个
+        全库计数。报出来的理由与 `count_statistics_candidates` 同一条：无声消失的
+        记录会让报表的总额偏低，而那个数字看起来完全正常。
+        """
+        statement = (
+            select(func.count())
+            .select_from(Purchase)
+            .where(Purchase.voided_at.is_(None), Purchase.purchase_date.is_(None))
+        )
+        return int(self._session.scalars(statement).one())
 
     def add(self, purchase: Purchase) -> Purchase:
         self._session.add(purchase)

@@ -175,14 +175,23 @@ def category_payload(view: CategoryView) -> dict[str, Any]:
         "id": view.id,
         "name": view.name,
         "name_zh": view.name_zh,
+        "kind": view.kind,
         "created_at": view.created_at.isoformat(),
         "updated_at": view.updated_at.isoformat(),
     }
 
 
 def category_ref_payload(view: CategoryView) -> dict[str, Any]:
-    """食材里内嵌的分类：只给展示需要的字段，不重复时间戳。"""
-    return {"id": view.id, "name": view.name, "name_zh": view.name_zh}
+    """食材里内嵌的分类：只给展示需要的字段，不重复时间戳。
+
+    `kind` 在这里也给：食材列表那一页要能看出哪些是杂货，而只拿到分类名看不出来。
+    """
+    return {
+        "id": view.id,
+        "name": view.name,
+        "name_zh": view.name_zh,
+        "kind": view.kind,
+    }
 
 
 def food_item_payload(view: FoodItemView) -> dict[str, Any]:
@@ -369,6 +378,7 @@ def purchase_payload(view: PurchaseView) -> dict[str, Any]:
                 "invoice_id": view.source_invoice.invoice_id,
                 "invoice_line_id": view.source_invoice.invoice_line_id,
                 "line_no": view.source_invoice.line_no,
+                "invoice_number": view.source_invoice.invoice_number,
             }
             if view.source_invoice is not None
             else None

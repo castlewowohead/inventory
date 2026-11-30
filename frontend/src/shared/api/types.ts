@@ -142,10 +142,14 @@ export interface Health {
   version: string
 }
 
+/** 分类的顶层类型：食材，或杂货（餐盒包装、清洁用品这类不进嘴的消耗品）。 */
+export type CategoryKind = 'food' | 'supplies'
+
 export interface Category {
   id: number
   name: string
   name_zh: string | null
+  kind: CategoryKind
   created_at: string
   updated_at: string
 }
@@ -154,6 +158,7 @@ export interface CategoryRef {
   id: number
   name: string
   name_zh: string | null
+  kind: CategoryKind
 }
 
 export interface FoodItemRef {
@@ -360,7 +365,12 @@ export interface Purchase {
   currency: string | null
   amount_mismatch: boolean
   entry_source: string
-  source_invoice: { invoice_id: number; invoice_line_id: number; line_no: number } | null
+  source_invoice: {
+    invoice_id: number
+    invoice_line_id: number
+    line_no: number
+    invoice_number: string | null
+  } | null
   voided_at: string | null
   revision_count: number
   created_at: string

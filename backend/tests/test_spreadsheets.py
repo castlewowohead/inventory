@@ -17,7 +17,9 @@ from src.integrations.spreadsheets import Cell, read_table
 from src.models import FoodItem, Invoice, InvoiceFile, InvoiceLine, Purchase
 from src.services.invoices import ConfirmOption, UploadedFile
 from src.services.spreadsheet_parsing import options_for, parse_date, parse_number
-from src.services.spreadsheets import SpreadsheetService, TEMPLATE_HEADERS
+from src.services.spreadsheets import (
+    SpreadsheetService, TEMPLATE_HEADERS, WEEKLY_SHEET_NAME,
+)
 
 HEADER = ["商品描述", "数量", "单位", "单价", "金额", "采购日期", "采购来源", "币种", "行类型"]
 ROW = ["鸡胸肉", "2", "lb", "6.35", "12.70", "2026-10-01", "Costco", "USD", "purchase"]
@@ -323,15 +325,27 @@ def test_export_contains_only_selected_completed_invoice_details(
         values = list(book.active.values)
         rows = [dict(zip(values[0], row)) for row in values[1:]]
         book.close()
-    assert len(rows) == 1  # Other invoice, skipped row, and adjustment are excluded.
-    assert rows[0]["line_amount"] == "14.00"
-    assert rows[0]["revision_count"] == "1"
-    assert rows[0]["invoice_id"] == str(view.id)
-    assert rows[0]["entry_source"] == "import"
+    # 一条明细 + 一行合计。另一张单据、跳过的行与调整行都不在里面。
+    assert len(rows) == 2
+    assert rows[0]["日期 Date"] == "2026-10-01"
+    assert rows[0]["金额 Amount"] == "14.00"
+    assert rows[0]["品名(英) Item (EN)"] == food_item.name
+    assert rows[0]["类别 Category"] == "食材 Food"
+    assert rows[0]["币种 Currency"] == "USD"
+    # 底部合计只加商品行：那条 -2 的调整行不在清单里，也不进合计。
+    assert rows[1]["单价 Unit Price"] == "合计 TOTAL"
+    assert rows[1]["金额 Amount"] == "14.00"
+    assert rows[1]["币种 Currency"] == "USD"
+    # 合计行其余格留空（CSV 读出 ""，XLSX 的空文本格读出 None）。
+    assert not rows[1]["日期 Date"]
+    assert not rows[1]["供应商 Vendor"]
     both = migrated_client.post("/api/invoices/export", json={"format": "csv", "invoice_ids": [view.id, other.id]})
-    assert len(list(csv.DictReader(io.StringIO(both.data.decode("utf-8-sig"))))) == 2
+    both_rows = list(csv.DictReader(io.StringIO(both.data.decode("utf-8-sig"))))
+    assert len(both_rows) == 3  # 两条明细 + 一行合计
+    assert both_rows[-1]["金额 Amount"] == "26.70"  # 改过的 14.00 + 另一张单的 12.70
     purchase_service.void_purchase(purchase_id)
     after_void = migrated_client.post("/api/invoices/export", json={"format": "csv", "invoice_ids": [view.id]})
+    # 一条记录都没有时连合计行都不出：空表底下挂个 0.00 会被当成"这批真是 0 元"。
     assert len(list(csv.DictReader(io.StringIO(after_void.data.decode("utf-8-sig"))))) == 0
     invoice_service.reopen_invoice(view.id)
     assert migrated_client.post("/api/invoices/export", json=payload).status_code == 409
@@ -340,8 +354,10 @@ def test_export_contains_only_selected_completed_invoice_details(
 def test_selected_export_escapes_formula_text_and_requires_selection(
     migrated_client, spreadsheets, invoice_service, food_item
 ):
+    # 公式注入的落点是**单据上读来的自由文本**。采购清单版式里没有「原始描述」那一列，
+    # 所以这里改用「采购来源」——它同样原样来自单据，同样会进导出。
     formula_row = ROW.copy()
-    formula_row[0] = "=HYPERLINK(1)"
+    formula_row[6] = "=HYPERLINK(1)"
     view = spreadsheets.create(upload(csv_bytes([formula_row] * 25)), {})
     outcome = invoice_service.confirm_lines(view.id, options=[
         ConfirmOption(line.id, food_item_id=food_item.id) for line in view.lines
@@ -351,12 +367,15 @@ def test_selected_export_escapes_formula_text_and_requires_selection(
     invoice_service.complete_invoice(view.id)
     response = migrated_client.post("/api/invoices/export", json={"format": "csv", "invoice_ids": [view.id]})
     rows = list(csv.DictReader(io.StringIO(response.data.decode("utf-8-sig"))))
-    assert len(rows) == 25
-    assert rows[0]["original_description"] == "'=HYPERLINK(1)"
+    assert len(rows) == 26  # 25 条明细 + 一行合计
+    assert rows[0]["供应商 Vendor"] == "'=HYPERLINK(1)"
+    assert rows[-1]["单价 Unit Price"] == "合计 TOTAL"
     response = migrated_client.post("/api/invoices/export", json={"format": "xlsx", "invoice_ids": [view.id]})
     book = load_workbook(io.BytesIO(response.data))
-    assert book.active["I2"].data_type == "s"
-    assert book.active["I2"].value == "=HYPERLINK(1)"
+    # XLSX 不加前导单引号：单元格强制文本类型，Excel 不会把它当公式算。
+    assert book.active["B2"].data_type == "s"
+    assert book.active["B2"].value == "=HYPERLINK(1)"
+    assert book.active.title == "采购清单"
     book.close()
     assert migrated_client.post("/api/invoices/export", json={"format": "csv", "invoice_ids": []}).status_code == 400
     assert migrated_client.post("/api/invoices/export", json={"format": "csv", "invoice_ids": [view.id, view.id]}).status_code == 400
@@ -438,3 +457,324 @@ def test_xlsx_merge_and_xml_entities_are_rejected(spreadsheets):
     content = replace_xml(content, "xl/workbook.xml", b"<workbook ", b'<!DOCTYPE workbook [<!ENTITY a "boom">]><workbook ')
     with pytest.raises(ValidationError):
         spreadsheets.preview(upload(content, "entity.xlsx"), {})
+
+
+# --- 按类别费用导出（E04 版式）----------------------------------------------
+
+
+def _supplies_item(ingredient_service):
+    """一条杂货食材。分类用 seed 出来的 `Packaging / 餐盒包装`。"""
+    packaging = next(
+        view for view in ingredient_service.list_categories() if view.name == "Packaging"
+    )
+    assert packaging.kind == "supplies"
+    return ingredient_service.create_food_item(
+        name="T-Shirt Bag", name_zh="背心袋", specification="1000ct",
+        category_id=packaging.id, base_unit="each",
+    )
+
+
+def _sheets_of(content: bytes) -> dict[str, list[list]]:
+    book = load_workbook(io.BytesIO(content))
+    try:
+        return {
+            sheet.title: [
+                ["" if cell is None else cell for cell in row]
+                for row in sheet.iter_rows(values_only=True)
+            ]
+            for sheet in book.worksheets
+        }
+    finally:
+        book.close()
+
+
+def test_expense_export_splits_food_supplies_and_adjustments(
+    spreadsheets, purchase_service, ingredient_service, food_item
+):
+    """E04 第一页：类别 × 月。运费 / 折让单列一行，不混进任何分类。"""
+    bag = _supplies_item(ingredient_service)
+    # 10 月：食材 100、杂货 50。11 月：食材 120、杂货 50，另加一笔 -20 的折让。
+    purchase_service.create_purchase(food_item_id=food_item.id, purchase_date="2026-10-05",
+                                     quantity="10", purchase_unit="lb", unit_price="10",
+                                     line_amount="100", source_name="瑞丰肉类")
+    purchase_service.create_purchase(food_item_id=bag.id, purchase_date="2026-10-06",
+                                     quantity="2", purchase_unit="CS", unit_price="25",
+                                     line_amount="50", source_name="金港餐具")
+    purchase_service.create_purchase(food_item_id=food_item.id, purchase_date="2026-11-05",
+                                     quantity="12", purchase_unit="lb", unit_price="10",
+                                     line_amount="120", source_name="瑞丰肉类")
+    purchase_service.create_purchase(food_item_id=bag.id, purchase_date="2026-11-06",
+                                     quantity="2", purchase_unit="CS", unit_price="25",
+                                     line_amount="50", source_name="金港餐具")
+    purchase_service.create_purchase(line_kind="adjustment", purchase_date="2026-11-23",
+                                     quantity="1", purchase_unit="each", unit_price="-20",
+                                     line_amount="-20", source_name="金港餐具")
+
+    sheets = _sheets_of(spreadsheets.export_expenses("xlsx", "2026-10", "2026-11"))
+
+    assert list(sheets) == ["按类别汇总", "交易明细"]
+    summary = sheets["按类别汇总"]
+    assert summary[0][0].startswith("按类别费用 Expenses by Category — 2026-10 至 2026-11")
+    assert summary[3] == ["类别 Category", "小类 Sub-category", "2026-10", "2026-11",
+                          "合计 Total", "环比 2026-11 vs 2026-10"]
+    body = {row[1]: row for row in summary[4:]}
+    # 食材排在杂货前面，调整桶在最后一个分类之后。
+    assert [row[0] for row in summary[4:]] == [
+        "食材 Food", "杂货 Supplies", "调整 Adjustment", "合计 Total"]
+    assert body["肉类与禽类 Meat & Poultry"][2:] == ["100.00", "120.00", "220.00", "20.00%"]
+    assert body["餐盒包装 Packaging"][2:] == ["50.00", "50.00", "100.00", "0.00%"]
+    # 折让自己一行，-20 没有被摊进肉类或餐盒包装。
+    assert body["运费 / 折让 / 税 Freight, discounts & tax"][2:] == [
+        "0.00", "-20.00", "-20.00", ""]
+    assert summary[-1] == ["合计 Total", "", "150.00", "150.00", "300.00", "0.00%"]
+
+
+def test_expense_export_detail_ties_back_to_documents(
+    spreadsheets, purchase_service, ingredient_service, invoice_service, food_item
+):
+    """E04 第二页：一行 = 一张单据在一个分类上的小计；手工录入的没有单号。"""
+    bag = _supplies_item(ingredient_service)
+    view = spreadsheets.create(upload(csv_bytes([ROW, ROW])), {"invoice_number": "QT-40241"})
+    invoice_service.confirm_lines(view.id, options=[
+        ConfirmOption(view.lines[0].id, food_item_id=food_item.id),
+        ConfirmOption(view.lines[1].id, food_item_id=bag.id),
+    ])
+    purchase_service.create_purchase(food_item_id=food_item.id, purchase_date="2026-10-02",
+                                     quantity="1", purchase_unit="lb", unit_price="9",
+                                     line_amount="9", source_name="现金采购")
+
+    detail = _sheets_of(spreadsheets.export_expenses("xlsx", "2026-10", "2026-10"))["交易明细"]
+
+    rows = detail[4:]
+    assert len(rows) == 3
+    # 按小类取那张单据的两行。手工录入那条也是肉类，所以要先按供应商挑出来——
+    # 不然字典会被它覆盖掉。
+    by_sub = {row[6]: row for row in rows if row[3] == "Costco"}
+    assert len(by_sub) == 2
+    # 同一张单据跨两个分类 → 两行，都带同一个单号。
+    assert by_sub["肉类与禽类 Meat & Poultry"][2] == "QT-40241"
+    assert by_sub["餐盒包装 Packaging"][2] == "QT-40241"
+    assert by_sub["肉类与禽类 Meat & Poultry"][4] == "1 行 · 肉类与禽类 Meat & Poultry"
+    assert by_sub["肉类与禽类 Meat & Poultry"][1] == "Bill 进货"
+    # 手工录入的那条没有单号，但仍然在报表里（记账员要的是这个月一共花了多少）。
+    manual = [row for row in rows if row[3] == "现金采购"]
+    assert len(manual) == 1 and manual[0][2] == "" and manual[0][7] == "9.00"
+
+
+def test_expense_export_negative_group_is_a_vendor_credit(
+    spreadsheets, purchase_service, food_item
+):
+    """「类型」是按小计正负推出来的——系统里没有存「单据类型」这个字段。"""
+    purchase_service.create_purchase(line_kind="adjustment", purchase_date="2026-11-23",
+                                     quantity="1", purchase_unit="each", unit_price="-94.29",
+                                     line_amount="-94.29", source_name="金港餐具")
+
+    detail = _sheets_of(spreadsheets.export_expenses("xlsx", "2026-11", "2026-11"))["交易明细"]
+
+    assert detail[4][1] == "Vendor Credit 退货/折让"
+    assert detail[4][7] == "-94.29"
+
+
+def test_expense_export_reports_undated_purchases_instead_of_hiding_them(
+    spreadsheets, purchase_service, food_item
+):
+    """没有日期的采购进不了任何月份——条数要报出来，不能让总额无声偏低。"""
+    purchase_service.create_purchase(food_item_id=food_item.id, purchase_date="2026-11-05",
+                                     quantity="1", purchase_unit="lb", unit_price="10",
+                                     line_amount="10")
+    purchase_service.create_purchase(food_item_id=food_item.id, quantity="1",
+                                     purchase_unit="lb", unit_price="99", line_amount="99")
+
+    summary = _sheets_of(spreadsheets.export_expenses("xlsx", "2026-11", "2026-11"))["按类别汇总"]
+
+    assert "1 条采购没有填日期" in summary[1][0]
+    assert summary[-1][2] == "10.00"  # 那条 99 没算进来
+    # 单月没有基期，所以不出环比那一列。
+    assert summary[3] == ["类别 Category", "小类 Sub-category", "2026-11", "合计 Total"]
+
+
+def test_expense_export_refuses_csv_and_bad_windows(spreadsheets, purchase_service, food_item):
+    """CSV 装不下两页；月份格式与区间方向都不猜。"""
+    with pytest.raises(ValidationError, match="两页的工作簿"):
+        spreadsheets.export_expenses("csv", "2026-11", "2026-11")
+    for bad_from, bad_to in [("2026-11", "2026-10"), ("2026-9", "2026-11"),
+                             ("2026-11-01", "2026-11"), ("2026-13", "2026-13"), (None, "2026-11")]:
+        with pytest.raises(ValidationError):
+            spreadsheets.export_expenses("xlsx", bad_from, bad_to)
+    with pytest.raises(ValidationError, match="最多导出 36 个月"):
+        spreadsheets.export_expenses("xlsx", "2020-01", "2026-11")
+
+
+def test_expense_export_refuses_to_add_up_two_currencies(
+    spreadsheets, purchase_service, food_item
+):
+    """不同币种不相加（步骤 09 同一条）：报错并列出可选币种，不猜一个。"""
+    purchase_service.create_purchase(food_item_id=food_item.id, purchase_date="2026-11-05",
+                                     quantity="1", purchase_unit="lb", unit_price="10",
+                                     line_amount="10", currency="USD")
+    purchase_service.create_purchase(food_item_id=food_item.id, purchase_date="2026-11-06",
+                                     quantity="1", purchase_unit="lb", unit_price="70",
+                                     line_amount="70", currency="CNY")
+
+    with pytest.raises(ValidationError) as caught:
+        spreadsheets.export_expenses("xlsx", "2026-11", "2026-11")
+    assert caught.value.details["available"] == ["CNY", "USD"]
+
+    summary = _sheets_of(
+        spreadsheets.export_expenses("xlsx", "2026-11", "2026-11", "cny")
+    )["按类别汇总"]
+    assert summary[0][0].endswith("· CNY")
+    assert summary[-1][2] == "70.00"
+
+
+def test_expense_export_endpoint(migrated_client, purchase_service, food_item):
+    purchase_service.create_purchase(food_item_id=food_item.id, purchase_date="2026-11-05",
+                                     quantity="1", purchase_unit="lb", unit_price="10",
+                                     line_amount="10")
+    response = migrated_client.post("/api/purchases/expense-export",
+                                    json={"format": "xlsx", "month_from": "2026-11",
+                                          "month_to": "2026-11"})
+
+    assert response.status_code == 200
+    assert "expenses-by-category.xlsx" in response.headers["Content-Disposition"]
+    assert list(_sheets_of(response.data)) == ["按类别汇总", "交易明细"]
+    assert migrated_client.post("/api/purchases/expense-export",
+                                json={"format": "csv", "month_from": "2026-11",
+                                      "month_to": "2026-11"}).status_code == 400
+    assert migrated_client.post("/api/purchases/expense-export",
+                                json={"month_from": "2026-11"}).status_code == 400
+    assert migrated_client.post("/api/purchases/expense-export",
+                                json={"month_from": "2026-11", "month_to": "2026-11",
+                                      "unknown": 1}).status_code == 400
+
+
+# --- 每周食材 vs 杂货成本导出（E03 版式）------------------------------------
+
+
+def _weekly(spreadsheets, date_from, date_to, currency=None) -> list[list]:
+    return _sheets_of(
+        spreadsheets.export_weekly_costs("xlsx", date_from, date_to, currency)
+    )[WEEKLY_SHEET_NAME]
+
+
+def test_weekly_export_splits_food_and_supplies_per_week(
+    spreadsheets, purchase_service, ingredient_service, food_item
+):
+    """E03 版式：一行一周，食材与杂货各自小计，调整单列一列。"""
+    bag = _supplies_item(ingredient_service)
+    # 2026-W45 = 11/02–11/08，2026-W46 = 11/09–11/15。
+    purchase_service.create_purchase(food_item_id=food_item.id, purchase_date="2026-11-03",
+                                     quantity="10", purchase_unit="lb", unit_price="10",
+                                     line_amount="100", source_name="瑞丰肉类")
+    purchase_service.create_purchase(food_item_id=bag.id, purchase_date="2026-11-08",
+                                     quantity="2", purchase_unit="CS", unit_price="25",
+                                     line_amount="50", source_name="金港餐具")
+    purchase_service.create_purchase(food_item_id=food_item.id, purchase_date="2026-11-09",
+                                     quantity="12", purchase_unit="lb", unit_price="10",
+                                     line_amount="120", source_name="瑞丰肉类")
+    purchase_service.create_purchase(line_kind="adjustment", purchase_date="2026-11-10",
+                                     quantity="1", purchase_unit="each", unit_price="-20",
+                                     line_amount="-20", source_name="金港餐具")
+
+    sheet = _weekly(spreadsheets, "2026-11-02", "2026-11-15")
+
+    assert sheet[0][0].startswith(
+        "每周进货成本 Weekly Food vs. Supplies Cost — 2026-11-02 至 2026-11-15")
+    headers = sheet[3]
+    assert headers[:3] == ["周 Week", "起 From", "止 To"]
+    assert headers[-2:] == ["调整 Adjustment", "进货合计 Total"]
+    # 食材小计在全部食材分类之后，杂货小计在全部杂货分类之后。
+    assert headers.index("肉类与禽类 Meat & Poultry") < headers.index("食材小计 Food Total")
+    assert (headers.index("食材小计 Food Total")
+            < headers.index("餐盒包装 Packaging")
+            < headers.index("杂货小计 Supplies Total"))
+    # ⚠️ 营业额与两列占比不出：系统里没有销售数据，空的百分比看起来像是算过的。
+    assert not [name for name in headers if "营业额" in name or "占比" in name]
+
+    body = {row[0]: row for row in sheet[4:-1]}
+    assert list(body) == ["2026-W45", "2026-W46"]
+    assert body["2026-W45"][1:3] == ["2026-11-02", "2026-11-08"]
+    assert body["2026-W46"][1:3] == ["2026-11-09", "2026-11-15"]
+    by_header = lambda row, name: row[headers.index(name)]
+    assert by_header(body["2026-W45"], "食材小计 Food Total") == "100.00"
+    assert by_header(body["2026-W45"], "杂货小计 Supplies Total") == "50.00"
+    assert by_header(body["2026-W45"], "调整 Adjustment") == "0.00"
+    assert by_header(body["2026-W45"], "进货合计 Total") == "150.00"
+    # 折让没有被摊进肉类或餐盒包装，但算进了那一周的进货合计。
+    assert by_header(body["2026-W46"], "食材小计 Food Total") == "120.00"
+    assert by_header(body["2026-W46"], "调整 Adjustment") == "-20.00"
+    assert by_header(body["2026-W46"], "进货合计 Total") == "100.00"
+    assert sheet[-1][0] == "合计 Total" and sheet[-1][1:3] == ["", ""]
+    assert by_header(sheet[-1], "进货合计 Total") == "250.00"
+
+
+def test_weekly_export_aligns_the_window_to_whole_weeks(
+    spreadsheets, purchase_service, food_item
+):
+    """起止日落在周中时整周都算——半周的钱悄悄消失一半更糟。"""
+    purchase_service.create_purchase(food_item_id=food_item.id, purchase_date="2026-11-02",
+                                     quantity="1", purchase_unit="lb", unit_price="10",
+                                     line_amount="10")
+    purchase_service.create_purchase(food_item_id=food_item.id, purchase_date="2026-11-15",
+                                     quantity="1", purchase_unit="lb", unit_price="7",
+                                     line_amount="7")
+
+    # 周四到下周二：向外对齐成 11/02（周一）至 11/15（周日）两周。
+    sheet = _weekly(spreadsheets, "2026-11-05", "2026-11-10")
+
+    assert sheet[0][0].startswith(
+        "每周进货成本 Weekly Food vs. Supplies Cost — 2026-11-02 至 2026-11-15")
+    assert "起止日期已向外对齐到完整的自然周" in sheet[1][0]
+    assert [row[0] for row in sheet[4:-1]] == ["2026-W45", "2026-W46"]
+    assert sheet[-1][-1] == "17.00"
+
+
+def test_weekly_export_reports_undated_purchases_instead_of_hiding_them(
+    spreadsheets, purchase_service, food_item
+):
+    """没有日期的采购进不了任何一周——条数要报出来。"""
+    purchase_service.create_purchase(food_item_id=food_item.id, purchase_date="2026-11-05",
+                                     quantity="1", purchase_unit="lb", unit_price="10",
+                                     line_amount="10")
+    purchase_service.create_purchase(food_item_id=food_item.id, quantity="1",
+                                     purchase_unit="lb", unit_price="99", line_amount="99")
+
+    sheet = _weekly(spreadsheets, "2026-11-02", "2026-11-08")
+
+    assert "1 条采购没有填日期" in sheet[1][0]
+    assert sheet[-1][-1] == "10.00"  # 那条 99 没算进来
+
+
+def test_weekly_export_refuses_csv_bad_dates_and_long_windows(spreadsheets):
+    """CSV 装不下这张表；日期写法不猜；区间不能无限长。"""
+    with pytest.raises(ValidationError, match="只有 XLSX"):
+        spreadsheets.export_weekly_costs("csv", "2026-11-02", "2026-11-08")
+    # ⚠️ `2026-W45-1` 与 `20261102` 是 date.fromisoformat 认、但两边理解不一样的写法。
+    for bad_from, bad_to in [("2026-11-08", "2026-11-02"), ("2026-11", "2026-11-08"),
+                             ("2026-W45-1", "2026-11-08"), ("20261102", "2026-11-08"),
+                             ("2026-11-31", "2026-11-08"), (None, "2026-11-08")]:
+        with pytest.raises(ValidationError):
+            spreadsheets.export_weekly_costs("xlsx", bad_from, bad_to)
+    with pytest.raises(ValidationError, match="最多导出 53 周"):
+        spreadsheets.export_weekly_costs("xlsx", "2025-01-01", "2026-11-08")
+
+
+def test_weekly_export_endpoint(migrated_client, purchase_service, food_item):
+    purchase_service.create_purchase(food_item_id=food_item.id, purchase_date="2026-11-05",
+                                     quantity="1", purchase_unit="lb", unit_price="10",
+                                     line_amount="10")
+    response = migrated_client.post("/api/purchases/weekly-cost-export",
+                                    json={"format": "xlsx", "date_from": "2026-11-02",
+                                          "date_to": "2026-11-08"})
+
+    assert response.status_code == 200
+    assert "weekly-food-vs-supplies.xlsx" in response.headers["Content-Disposition"]
+    assert list(_sheets_of(response.data)) == [WEEKLY_SHEET_NAME]
+    assert migrated_client.post("/api/purchases/weekly-cost-export",
+                                json={"format": "csv", "date_from": "2026-11-02",
+                                      "date_to": "2026-11-08"}).status_code == 400
+    assert migrated_client.post("/api/purchases/weekly-cost-export",
+                                json={"date_from": "2026-11-02"}).status_code == 400
+    assert migrated_client.post("/api/purchases/weekly-cost-export",
+                                json={"date_from": "2026-11-02", "date_to": "2026-11-08",
+                                      "unknown": 1}).status_code == 400

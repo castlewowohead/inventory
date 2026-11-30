@@ -7,7 +7,9 @@ import {
 } from '../../shared/api'
 import { formatBytes, formatLocalClock } from '../../shared/format'
 import { downloadAttachment } from '../../shared/platform/download'
-import { pickIntakeFiles, isCancelledPick, type PickedFile } from '../../shared/platform/filePicker'
+import {
+  isCancelledPick, pickIntakeFiles, pickPhotos, type PickedFile
+} from '../../shared/platform/filePicker'
 import { registerLeaveGuard } from '../../shared/platform/leaveGuard'
 import { uploadOne, type UploadHandle } from '../../shared/platform/upload'
 import { DEFAULT_MAX_BYTES, extensionOf } from './uploadQueue'
@@ -54,6 +56,14 @@ function choose() {
   notice.value = ''
   // Keep the picker in the click gesture; a batch can contain more than one invoice.
   pickIntakeFiles().then((files) => { add(files); if (batch.value && !running.value && tableKey.value === null) void run() })
+    .catch((reason) => { if (!isCancelledPick(reason)) error.value = errorMessage(reason) })
+}
+/** App has no file chooser yet; H5's system chooser already offers the camera. */
+const canShoot = ref(false)
+const canChooseFiles = ref(true)
+function shoot() {
+  notice.value = ''
+  pickPhotos('camera', 1).then((files) => { add(files); if (batch.value && !running.value && tableKey.value === null) void run() })
     .catch((reason) => { if (!isCancelledPick(reason)) error.value = errorMessage(reason) })
 }
 async function refresh() {
@@ -178,7 +188,14 @@ const stopGuard = registerLeaveGuard(
     : queue.value.some((item) => item.state === 'ready' || item.state === 'failed') ? '还有本地文件没有成功加入批次。离开后需要重新选择。' : null,
   () => { stopped = true; active?.abort(); queue.value = []; tableKey.value = null }
 )
-onMounted(() => { void boot(); poll = setInterval(() => { if (batch.value && !processing.value) void refresh() }, 2500) })
+onMounted(() => {
+  // #ifndef H5
+  canShoot.value = true
+  canChooseFiles.value = false
+  // #endif
+  void boot()
+  poll = setInterval(() => { if (batch.value && !processing.value) void refresh() }, 2500)
+})
 onUnmounted(() => { stopped = true; stopGuard(); active?.abort(); if (poll) clearInterval(poll) })
 </script>
 
@@ -195,9 +212,11 @@ onUnmounted(() => { stopped = true; stopGuard(); active?.abort(); if (poll) clea
       <text v-if="!canUpload" class="muted">这个批次已结束，可回看文件；继续录入请新建一批。</text>
       <view class="actions">
         <!-- 主按钮是「开始填表」（2026-11-24 反馈，第 22 节）：文件传完了之后，这一页上
-             要做的下一件事就是它；「继续选择文件」退成白色。原来那个名字「按日期和商家整理」
+             要做的下一件事就是它；「继续选择文件」退成白色。App 的相机独占补充入口。
+             原来那个名字「按日期和商家整理」
              说的是下一页叫什么，不是点它要干什么。 -->
-        <button class="ui-button secondary" :disabled="!canUpload || running || tableKey !== null" @click="choose">继续选择文件</button>
+        <button v-if="canShoot" class="ui-button secondary" :disabled="!canUpload || running || tableKey !== null" @click="shoot">再拍一张</button>
+        <button v-if="canChooseFiles" class="ui-button secondary" :disabled="!canUpload || running || tableKey !== null" @click="choose">继续选择文件</button>
         <button class="ui-button" :disabled="running || tableKey !== null" @click="emit('organize', batch.id)">开始填表</button>
         <button class="ui-button secondary" :disabled="processing" @click="refresh">刷新状态</button>
         <button v-if="batch.files.some(file => file.status === 'pending' || file.status === 'failed')" class="ui-button secondary" :disabled="processing" @click="process(true)">重试文件处理</button>

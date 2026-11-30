@@ -9,7 +9,7 @@
 | ------ | ------------------------ | --------------------------------------- |
 | GET    | /api/categories          | 列出分类                                |
 | POST   | /api/categories          | 新增分类                                |
-| PATCH  | /api/categories/<id>     | 修改分类名称 / 中文名                   |
+| PATCH  | /api/categories/<id>     | 修改分类名称 / 中文名 / 类型            |
 | DELETE | /api/categories/<id>     | 删除分类（被食材引用时 409）            |
 | GET    | /api/food-items          | 搜索 + 分类筛选 + 分页（步骤 10 加 `never_purchased`） |
 | GET    | /api/food-items/suggest  | 候选建议：模糊匹配 / 最近 / 常用（步骤 10） |
@@ -55,7 +55,7 @@ from src.services.suggestions import DEFAULT_SUGGEST_LIMIT, SuggestionService
 
 ingredients_bp = Blueprint("ingredients", __name__, url_prefix="/api")
 
-CATEGORY_FIELDS = ("name", "name_zh")
+CATEGORY_FIELDS = ("name", "name_zh", "kind")
 FOOD_ITEM_FIELDS = ("name", "name_zh", "specification", "base_unit", "category_id")
 FOOD_ITEM_REQUIRED_FIELDS = ("name", "category_id", "base_unit")
 MERGE_FIELDS = ("source_ids",)
@@ -93,7 +93,8 @@ def create_category() -> tuple[Response, int]:
     reject_unknown_fields(payload, CATEGORY_FIELDS)
     require_present(payload, ("name",))
     view = service().create_category(
-        name=payload.get("name"), name_zh=payload.get("name_zh")
+        name=payload.get("name"), name_zh=payload.get("name_zh"),
+        kind=payload.get("kind"),
     )
     return jsonify(category_payload(view)), 201
 
@@ -107,6 +108,7 @@ def update_category(category_id: int) -> tuple[Response, int]:
         category_id,
         name=field(payload, "name"),
         name_zh=field(payload, "name_zh"),
+        kind=field(payload, "kind"),
     )
     return jsonify(category_payload(view)), 200
 

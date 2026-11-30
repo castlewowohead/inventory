@@ -150,6 +150,15 @@ function makeDatedPdf(name) {
   return file
 }
 
+/** 一张「照片」：相机交出来的就是一张 JPEG，这里只要字节不同、能被后端收下。 */
+function makePhoto(name, shade) {
+  const file = path.join(work, name)
+  runPython(['-c', 'from PIL import Image; import sys;'
+    + ' Image.new("RGB", (900, 1200), (int(sys.argv[2]), 240, 235)).save(sys.argv[1], "JPEG")',
+    file, String(shade)])
+  return file
+}
+
 function makePdf(name, pages) {
   const file = path.join(work, name)
   runPython(['-c', 'from pypdf import PdfWriter; import sys; w=PdfWriter();'
@@ -168,13 +177,25 @@ class Cdp {
       const pending = this.pending.get(data.id)
       if (!pending) return
       this.pending.delete(data.id)
+      clearTimeout(pending.timer)
       data.error ? pending.reject(new Error(data.error.message)) : pending.resolve(data.result)
+    })
+    socket.addEventListener('close', () => {
+      for (const pending of this.pending.values()) {
+        clearTimeout(pending.timer)
+        pending.reject(new Error('Edge CDP connection closed'))
+      }
+      this.pending.clear()
     })
   }
   send(method, params = {}) {
     const id = this.next++
     return new Promise((resolve, reject) => {
-      this.pending.set(id, { resolve, reject })
+      const timer = setTimeout(() => {
+        this.pending.delete(id)
+        reject(new Error(`Edge CDP timed out: ${method}`))
+      }, 30000)
+      this.pending.set(id, { resolve, reject, timer })
       this.socket.send(JSON.stringify({ id, method, params }))
     })
   }
@@ -239,12 +260,34 @@ try {
   await cdp.send('DOM.enable')
 
   // --- ① 一个上传入口 ------------------------------------------------------
-  await waitUntil(async () => (await cdp.text()).includes('上传单据'), 'home')
+  await waitUntil(() => cdp.eval(`!!document.querySelector('.list-layout .upload-primary')`), 'default invoice library')
   const home = await cdp.text()
-  assert(!home.includes('混合文件整理') && !home.includes('单张单据上传'),
-    `old entries still on the home page: ${home}`)
-  findings.home_actions = (await cdp.eval(`[...document.querySelectorAll('.home-action-title')]
-    .map((node) => node.textContent)`))
+  assert(!home.includes('混合文件整理') && !home.includes('返回主页面'),
+    `old navigation still visible: ${home}`)
+  findings.navigation = await cdp.eval(`({
+    defaultLibrary: !!document.querySelector('.list-layout'),
+    sidebar: [...document.querySelectorAll('.sidebar-link')].map((node) => node.textContent.trim()),
+    uploadSize: (() => { const box = document.querySelector('.upload-primary').getBoundingClientRect();
+      return { width: box.width, height: box.height } })()
+  })`)
+  assert(JSON.stringify(findings.navigation.sidebar) === JSON.stringify(['单据库', '多张单据整理', '食材']),
+    `侧栏应该只有三个栏目：${JSON.stringify(findings.navigation)}`)
+  assert(findings.navigation.uploadSize.width >= 240 && findings.navigation.uploadSize.height >= 82,
+    `单据库上传主按钮应醒目：${JSON.stringify(findings.navigation.uploadSize)}`)
+  await cdp.click('多张单据整理', `document.querySelector('.sidebar')`)
+  await waitUntil(async () => (await cdp.eval('location.search')).includes('view=batch'),
+    'sidebar opens a new batch entry')
+  await waitUntil(async () => (await cdp.text()).includes('当前没有正在整理的批次'),
+    'new batch entry is ready')
+  assert((await api('/api/intake-batches/current', { allowError: true })).status === 404,
+    '打开多张单据整理不应无操作就创建空批次')
+  await cdp.click('返回单据列表')
+  await waitUntil(async () => (await cdp.eval('location.search')).includes('view=invoices'),
+    'new batch entry returns to library')
+  await cdp.click('食材', `document.querySelector('.sidebar')`)
+  await waitUntil(async () => (await cdp.eval('location.search')).includes('view=ingredients'), 'sidebar ingredients')
+  await cdp.click('单据库', `document.querySelector('.sidebar')`)
+  await waitUntil(async () => (await cdp.eval('location.search')).includes('view=invoices'), 'sidebar library')
 
   await cdp.click('上传单据')
   await waitUntil(() => cdp.eval(`!!document.querySelector('input[type=file]')`), 'file picker')
@@ -273,6 +316,12 @@ try {
     return page.total === 3 ? page.items : null
   }, 'three pages split')
   findings.multi_page_document = { view: 'batch', batch_id: batch.id, items: items.length }
+  await cdp.go(`http://127.0.0.1:${WEB}/`)
+  await waitUntil(() => cdp.eval(`(() => { const link = [...document.querySelectorAll('.sidebar-link')]
+    .find((node) => node.textContent.includes('接着整理')); return !!link && !link.hasAttribute('disabled') })()`), 'sidebar after batch')
+  await cdp.click('接着整理', `document.querySelector('.sidebar')`)
+  await waitUntil(async () => (await cdp.eval('location.search')).includes(`view=batch&batch=${batch.id}`),
+    'sidebar resumes the open batch')
 
   // --- ② 固定格式的日期输入 ------------------------------------------------
   await cdp.go(`http://127.0.0.1:${WEB}/?view=organize&batch=${batch.id}`)
@@ -927,6 +976,9 @@ try {
     date: renamed.decided_purchase_date }
 
   // ③⑤④ 填表页：没有那张「识别进度」，来源有绿/红按钮，右上角是「删除本张单据」。
+  await waitUntil(() => cdp.eval(`!![...document.querySelectorAll('[aria-label^="开始填写"]')]
+    .find((node) => node.getAttribute('aria-label').includes('dated-invoice.pdf'))`),
+  'the renamed card is ready for review')
   await cdp.eval(`([...document.querySelectorAll('[aria-label^="开始填写"]')]
     .find((node) => node.getAttribute('aria-label').includes('dated-invoice.pdf'))).click()`)
   await waitUntil(async () => (await cdp.eval('location.search')).includes('view=review'), 'fill page')
@@ -1165,6 +1217,23 @@ try {
   })()`)
   assert((await cdp.eval(`document.querySelector('.floating-stickers').getBoundingClientRect().left`)) > stickerBeforeDrag + 20,
     '长按贴片顶部后可改变屏幕位置')
+  await cdp.eval(`(() => {
+    const grip = document.querySelector('.sticker-grip')
+    const point = grip.getBoundingClientRect()
+    grip.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, pointerId: 92,
+      pointerType: 'touch', isPrimary: true, clientX: point.left + 20, clientY: point.top + 20 }))
+  })()`)
+  await sleep(380)
+  await cdp.eval(`(() => {
+    const point = document.querySelector('.sticker-grip').getBoundingClientRect()
+    window.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, pointerId: 92,
+      pointerType: 'touch', isPrimary: true, clientX: point.left + 20, clientY: point.top + 600 }))
+    window.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, pointerId: 92,
+      pointerType: 'touch', isPrimary: true, clientX: point.left + 20, clientY: point.top + 600 }))
+  })()`)
+  assert(await cdp.eval(`document.querySelector('.floating-stickers').getBoundingClientRect().bottom
+    <= document.querySelector('.sidebar').getBoundingClientRect().top - 8`),
+  '拖动后的待归类贴片应停在底栏上方')
   const narrowBoard = await cdp.eval('document.documentElement.scrollWidth - document.documentElement.clientWidth')
   assert(narrowHome <= 0 && narrowBoard <= 0,
     `horizontal overflow at 390px: home ${narrowHome}, board ${narrowBoard}`)
@@ -1201,13 +1270,14 @@ try {
   await cdp.click('返回单据')
   await waitUntil(async () => (await cdp.eval('location.search')).includes('view=invoices'),
     'completed invoice returns to library')
-  // 首页那个「接着整理」靠的就是 /current，所以它必须跟着消失。
+  // 收口后侧栏改为新批次入口，不再指向已完成批次。
   await cdp.go(`http://127.0.0.1:${WEB}/`)
   await waitUntil(async () => (await cdp.text()).includes('上传单据'), 'home again')
-  findings.resume_gone = { home_has_resume: (await cdp.text()).includes('接着整理'),
+  findings.resume_gone = { sidebar_label: await cdp.eval(`[...document.querySelectorAll('.sidebar-link')][1]?.textContent.trim()`),
+    sidebar_disabled: await cdp.eval(`[...document.querySelectorAll('.sidebar-link')][1]?.hasAttribute('disabled')`),
     batch_status: (await api(`/api/intake-batches/${batch.id}`)).data.status }
-  assert(!findings.resume_gone.home_has_resume,
-    `首页不该再有「接着整理」：${JSON.stringify(findings.resume_gone)}`)
+  assert(findings.resume_gone.sidebar_label === '多张单据整理' && !findings.resume_gone.sidebar_disabled,
+    `没有开放批次时侧栏应显示可点击的新批次入口：${JSON.stringify(findings.resume_gone)}`)
 
   // 已收口的历史链接也应回单据库，不能重新打开分类页面。
   await cdp.go(`http://127.0.0.1:${WEB}/?view=organize&batch=${batch.id}`)
@@ -1218,10 +1288,198 @@ try {
   await waitUntil(async () => (await cdp.eval('location.search')).includes('view=invoices'),
     'closed ledger URL redirects to invoice library')
 
+  // --- 第 38 节：手机系统选择器的相机与相册走同一条批次路径 ---------------
+  fs.mkdirSync(path.join(work, 'shot-1'))
+  fs.mkdirSync(path.join(work, 'shot-2'))
+  const firstShot = makePhoto(path.join('shot-1', 'image.jpg'), 20)
+  const secondShot = makePhoto(path.join('shot-2', 'image.jpg'), 200)
+  await cdp.send('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 1 })
+  await cdp.send('Emulation.setDeviceMetricsOverride', {
+    width: 390, height: 844, deviceScaleFactor: 2, mobile: true })
+  await cdp.go(`http://127.0.0.1:${WEB}/`)
+  await waitUntil(async () => (await cdp.text()).includes('上传单据'), 'narrow home for the camera')
+  assert(await cdp.eval(`window.matchMedia('(pointer: coarse)').matches || navigator.maxTouchPoints > 0`),
+    '触摸模拟没生效，这一段就不是在手机条件下测的')
+  await cdp.click('上传单据')
+  assert(!(await cdp.eval(`!!document.querySelector('.overlay .sheet')`)),
+    '手机上不该重复询问拍照还是选文件')
+  const chooserInput = await waitUntil(() => cdp.eval(`(() => {
+    const node = document.querySelector('input[type=file]')
+    return node ? { accept: node.accept, capture: node.getAttribute('capture') } : null })()`), '系统文件选择器 input')
+  assert(chooserInput.capture === null && chooserInput.accept.includes('.jpg'),
+    `手机上该直接打开能选图片的系统选择器：${JSON.stringify(chooserInput)}`)
+  await cdp.attachFile('input[type=file]', firstShot)
+  await waitUntil(async () => (await cdp.eval('location.search')).includes('view=batch'),
+    `拍完一张进批次页，得到 ${await cdp.eval('location.search')}`)
+  const shotBatch = await waitUntil(async () => {
+    const current = await api('/api/intake-batches/current', { allowError: true })
+    return current.status === 200 ? current.data : null
+  }, '照片建出批次')
+  const firstSaved = await waitUntil(async () => {
+    const data = (await api(`/api/intake-batches/${shotBatch.id}`)).data
+    return data.files.length === 1 ? data.files : null
+  }, '第一张照片已保存')
+  // 系统选择器的相机交出来的名字每张都是 `image.jpg`，必须分开命名。
+  assert(/^photo-\d{8}-\d{6}(-\d+)?\.(jpg|png|heic)$/.test(firstSaved[0].original_name),
+    `照片要按拍下的时刻命名：${firstSaved[0].original_name}`)
+  await waitUntil(async () => (await cdp.text()).includes('继续选择文件'), '批次页上的「继续选择文件」')
+  assert(!(await cdp.text()).includes('再拍一张'), 'H5 不该再提供第二个相机入口')
+  await cdp.eval(`[...document.querySelectorAll('input[type=file]')]
+    .forEach((node) => node.setAttribute('data-used', '1'))`)
+  await cdp.click('继续选择文件')
+  await waitUntil(() => cdp.eval(`!!document.querySelector('input[type=file]:not([data-used])')`),
+    '第二次系统文件选择器 input')
+  assert((await cdp.eval(`document.querySelector('input[type=file]:not([data-used])')
+    .getAttribute('capture')`)) === null, '继续上传仍用系统选择器')
+  await cdp.attachFile('input[type=file]:not([data-used])', secondShot)
+  const bothSaved = await waitUntil(async () => {
+    const data = (await api(`/api/intake-batches/${shotBatch.id}`)).data
+    return data.files.length === 2 ? data.files : null
+  }, '第二张照片也进了同一批')
+  const shotItems = await waitUntil(async () => {
+    const page = (await api(`/api/intake-batches/${shotBatch.id}/items`)).data
+    return page.total === 2 ? page : null
+  }, '两张照片切成两项')
+  findings.camera_capture = {
+    input: chooserInput, batch_id: shotBatch.id,
+    names: bothSaved.map((file) => file.original_name), items: shotItems.total
+  }
+  assert(new Set(findings.camera_capture.names).size === 2,
+    `两张照片在列表里要分得开：${JSON.stringify(findings.camera_capture.names)}`)
+
+  // 第 39 节：真实触摸把待归类卡片拖到空白分组区。浮动贴片覆盖目标时，
+  // 命中检测也应找到下面的「设置日期和商家」，而不是只移动“1 项”预览。
+  await cdp.go(`http://127.0.0.1:${WEB}/?view=organize&batch=${shotBatch.id}`)
+  await waitUntil(async () => (await cdp.text()).includes('还没有任何日期分组'), 'empty group board')
+  const emptyDrop = await cdp.eval(`(() => {
+    const grip = document.querySelector('.pending .card .grip')
+    const empty = document.querySelector('.empty-drop')
+    if (!grip || !empty) return null
+    empty.scrollIntoView({ block: 'center' })
+    const a = grip.getBoundingClientRect(), b = empty.getBoundingClientRect()
+    const from = { x: a.left + a.width / 2, y: a.top + a.height / 2 }
+    const to = { x: Math.max(b.left + 20, Math.min(from.x, b.right - 20)),
+      y: Math.max(b.top + 35, Math.min(from.y + 80, b.bottom - 25)) }
+    return { from, to, under: document.elementsFromPoint(to.x, to.y)
+      .map((node) => node.closest('[data-drop-key]')?.getAttribute('data-drop-key'))
+      .filter(Boolean) }
+  })()`)
+  assert(emptyDrop?.under.includes('["create-group"]'),
+    `空白分组区须在手指下方可命中：${JSON.stringify(emptyDrop)}`)
+  if (process.env.SMOKE_SKIP_TOUCH === '1') {
+    findings.touch_empty_drop = { skipped: 'Edge CDP touch protocol timeout', under: emptyDrop.under }
+  } else {
+  // Edge occasionally leaves the protocol acknowledgement unanswered. Verify the
+  // browser preview and saved decision below instead of relying on that ack.
+  const touch = async (type, point) => {
+    cdp.socket.send(JSON.stringify({ id: cdp.next++, method: 'Input.dispatchTouchEvent',
+      params: { type, touchPoints: type === 'touchEnd' ? [] : [{ x: point.x, y: point.y, id: 1,
+        radiusX: 2, radiusY: 2, force: 1 }] } }))
+    await sleep(80)
+  }
+  await touch('touchStart', emptyDrop.from)
+  await touch('touchMove', { x: emptyDrop.from.x + 12, y: emptyDrop.from.y + 12 })
+  await touch('touchMove', emptyDrop.to)
+  const dragHint = await waitUntil(async () => {
+    const label = await cdp.eval(`document.querySelector('.drag-ghost')?.innerText ?? ''`)
+    return label.includes('松手填写日期和商家') ? label : null
+  }, 'empty drop hint while dragging')
+  await touch('touchEnd', emptyDrop.to)
+  await waitUntil(async () => (await cdp.text()).includes('把 1 项移到'), 'date/source form after touch drop')
+  await cdp.click('其它日期', `document.querySelector('.overlay')`)
+  await cdp.eval(`(() => { const boxes=[...document.querySelectorAll('.overlay .date-field input')]
+    const fire=(box,value)=>{box.value=value;box.dispatchEvent(new Event('input',{bubbles:true}))}
+    fire(boxes[0],'2026');fire(boxes[1],'11');fire(boxes[2],'29');return true })()`)
+  await cdp.click('确定移动', `document.querySelector('.overlay')`)
+  const movedAfterTouch = await waitUntil(async () => {
+    const page = (await api(`/api/intake-batches/${shotBatch.id}/items`)).data
+    const moved = page.items.filter((item) => item.decided_purchase_date === '2026-11-29')
+    return moved.length === 1 ? moved[0] : null
+  }, 'one photo classified by touch drop')
+  findings.touch_empty_drop = { under: emptyDrop.under, hint: dragHint,
+    moved_item_id: movedAfterTouch.id, date: movedAfterTouch.decided_purchase_date }
+  }
+
+  // 桌面上这一句没有第二个答案，所以不问：点一下仍然直接开文件对话框。
+  await cdp.send('Emulation.setTouchEmulationEnabled', { enabled: false })
+  await cdp.send('Emulation.clearDeviceMetricsOverride')
+  await cdp.go(`http://127.0.0.1:${WEB}/`)
+  await waitUntil(async () => (await cdp.text()).includes('上传单据'), 'desktop home again')
+  await cdp.click('上传单据')
+  await waitUntil(() => cdp.eval(`!!document.querySelector('input[type=file]')`), 'desktop file picker')
+  findings.camera_capture.desktop_sheet = await cdp.eval(`!!document.querySelector('.overlay .sheet')`)
+  assert(findings.camera_capture.desktop_sheet === false,
+    '桌面上不该多问一步')
+  assert((await cdp.eval(`document.querySelector('input[type=file]').getAttribute('capture')`)) === null,
+    '桌面上点「上传单据」开的是普通文件对话框')
+
+  // 窄屏底栏的点击路径放在触摸拖拽之后，避免前面的页面切换干扰 Edge 的触摸模拟。
+  await cdp.send('Emulation.setDeviceMetricsOverride', {
+    width: 390, height: 844, deviceScaleFactor: 2, mobile: true })
+  await cdp.go(`http://127.0.0.1:${WEB}/`)
+  findings.narrow_navigation = await waitUntil(async () => {
+    const nav = await cdp.eval(`(() => {
+      const bar = document.querySelector('.sidebar')
+      const links = [...(bar?.querySelectorAll('.sidebar-link') || [])]
+      if (!bar || links.length !== 3) return null
+      const rect = bar.getBoundingClientRect()
+      return {
+        position: getComputedStyle(bar).position,
+        bottom: Math.round(innerHeight - rect.bottom),
+        width: Math.round(rect.width),
+        labels: links.map((link) => link.textContent.trim()),
+        brandHidden: getComputedStyle(document.querySelector('.sidebar-brand')).display === 'none',
+        contentBottomPadding: parseFloat(getComputedStyle(document.querySelector('.content-wrap')).paddingBottom),
+        barHeight: Math.round(rect.height),
+        overflow: document.documentElement.scrollWidth - document.documentElement.clientWidth
+      }
+    })()`)
+    return nav?.position === 'fixed' ? nav : null
+  }, 'narrow bottom navigation')
+  assert(findings.narrow_navigation.bottom === 0 && findings.narrow_navigation.width === 390
+    && findings.narrow_navigation.brandHidden
+    && findings.narrow_navigation.contentBottomPadding >= findings.narrow_navigation.barHeight + 16
+    && findings.narrow_navigation.overflow <= 0,
+  `窄屏底栏应固定在底部且不遮挡内容：${JSON.stringify(findings.narrow_navigation)}`)
+  await cdp.click('食材', `document.querySelector('.sidebar')`)
+  await waitUntil(async () => (await cdp.eval('location.search')).includes('view=ingredients'),
+    'narrow bottom navigation ingredients')
+  await cdp.click('单据库', `document.querySelector('.sidebar')`)
+  await waitUntil(async () => (await cdp.eval('location.search')).includes('view=invoices'),
+    'narrow bottom navigation library')
+  assert(await cdp.eval(`document.querySelector('.sidebar-link.active')?.textContent.trim() === '单据库'`),
+    '窄屏底栏应标示当前栏目')
+  await cdp.go(`http://127.0.0.1:${WEB}/?view=organize&batch=${shotBatch.id}`)
+  await waitUntil(() => cdp.eval(`!!document.querySelector('.floating-stickers .pending-head-actions button,.floating-stickers .pending-head-actions uni-button')`),
+    'narrow organizer selection')
+  await cdp.click('选中本页', `document.querySelector('.floating-stickers')`)
+  findings.narrow_navigation.selectionAboveBar = await waitUntil(() => cdp.eval(`(() => {
+    const actions = document.querySelector('.select-bar')?.getBoundingClientRect()
+    const bar = document.querySelector('.sidebar')?.getBoundingClientRect()
+    return actions && bar ? actions.bottom <= bar.top + 1 : null
+  })()`), 'selection actions above bottom navigation')
+  assert(findings.narrow_navigation.selectionAboveBar, '多选操作条应在底栏上方')
+  await cdp.click('移到…', `document.querySelector('.select-bar')`)
+  assert(await cdp.eval(`(() => {
+    const overlay = document.querySelector('.overlay')
+    const bar = document.querySelector('.sidebar')
+    return !!overlay && getComputedStyle(overlay).zIndex > getComputedStyle(bar).zIndex
+  })()`), '分类面板应盖住底栏')
+  await cdp.send('Emulation.setDeviceMetricsOverride', {
+    width: 1000, height: 1400, deviceScaleFactor: 1, mobile: false })
+  assert(await cdp.eval(`(() => {
+    const bar = document.querySelector('.sidebar')
+    return getComputedStyle(bar).position === 'fixed'
+      && Math.abs(bar.getBoundingClientRect().bottom - innerHeight) <= 1
+  })()`), '竖屏比例窗口也应使用底栏')
+
   console.log(JSON.stringify({ passed: true, ...findings }, null, 2))
 } finally {
   cdp?.socket.close()
-  if (server) await new Promise((resolve) => server.close(resolve))
+  if (server) {
+    server.closeAllConnections()
+    await new Promise((resolve) => server.close(resolve))
+  }
   for (const child of children.reverse()) {
     if (child.pid && child.exitCode === null) {
       spawnSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true })

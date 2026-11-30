@@ -23,6 +23,8 @@ var/*
 # 真实单据与人工标注（含客户数据，不进入源码交付）
 samples/real/
 samples/**/*ground_truth_real*
+# 客户第二批样例：README 写明「仅供内部测试，请勿外传」，且 F01-F10/G01-G03 是真实单据。
+samples/second_batch/
 
 # 误放在 backend/ 根目录的单据或表格（合成样本放 samples/synthetic/，随项目交付）
 /*.jpg

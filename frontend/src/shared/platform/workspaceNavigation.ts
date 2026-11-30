@@ -8,7 +8,7 @@ export interface WorkspaceLocation {
   ingredientTab?: 'catalog' | 'prices'
 }
 
-const fallback: WorkspaceLocation = { view: 'home', invoiceId: null, foodItemId: null }
+const fallback: WorkspaceLocation = { view: 'invoices', invoiceId: null, foodItemId: null }
 
 /** Keep browser history details outside business components. App back handling is a later adapter task. */
 export function readWorkspaceLocation(): WorkspaceLocation {
@@ -17,7 +17,7 @@ export function readWorkspaceLocation(): WorkspaceLocation {
   const requested = params.get('view')
   const view: WorkspaceView = requested === 'upload' || requested === 'batch' || requested === 'organize' || requested === 'ledger' || requested === 'ingredients' || requested === 'review' || requested === 'invoices' || requested === 'prices'
     ? requested === 'prices' ? 'ingredients' : requested
-    : 'home'
+    : 'invoices'
   const rawId = params.get('invoice')
   const invoiceId = rawId && /^[1-9]\d*$/.test(rawId) && Number.isSafeInteger(Number(rawId))
     ? Number(rawId)

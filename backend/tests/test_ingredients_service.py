@@ -35,7 +35,12 @@ EXPECTED_INITIAL_CATEGORIES = {
     "Frozen Food",
     "Oils & Condiments",
     "Uncategorized",
+    # 2026-11-30 的 c5e93a27b614 加的两条杂货分类：客户的采购台账（E01）里 147 行
+    # 有 47 行是餐盒包装与清洁用品，占三分之一，不是边角情况。
+    "Packaging",
+    "Cleaning",
 }
+EXPECTED_SUPPLIES_CATEGORIES = {"Packaging", "Cleaning"}
 
 
 @pytest.fixture
@@ -155,6 +160,20 @@ def test_initial_categories_are_seeded(ingredient_service: IngredientService) ->
     views = ingredient_service.list_categories()
 
     assert {view.name for view in views} == EXPECTED_INITIAL_CATEGORIES
+
+
+def test_seeded_categories_carry_the_right_top_level_kind(
+    ingredient_service: IngredientService,
+) -> None:
+    """E01 的「类别」那一列：食材 vs 杂货。旧分类全是食材，新 seed 的两条是杂货。"""
+    views = ingredient_service.list_categories()
+
+    assert {
+        view.name for view in views if view.kind == "supplies"
+    } == EXPECTED_SUPPLIES_CATEGORIES
+    assert {view.name for view in views if view.kind == "food"} == (
+        EXPECTED_INITIAL_CATEGORIES - EXPECTED_SUPPLIES_CATEGORIES
+    )
 
 
 def test_initial_categories_have_chinese_names(

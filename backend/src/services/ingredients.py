@@ -35,6 +35,8 @@ from src.db import Database
 from src.errors import ConflictError, NotFoundError, ValidationError
 from src.models import (
     BASE_UNIT_MAX_LENGTH,
+    CATEGORY_KIND_FOOD,
+    CATEGORY_KINDS,
     CATEGORY_NAME_MAX_LENGTH,
     NAME_MAX_LENGTH,
     SPECIFICATION_MAX_LENGTH,
@@ -294,6 +296,7 @@ class CategoryView:
     id: int
     name: str
     name_zh: str | None
+    kind: str
     created_at: datetime
     updated_at: datetime
 
@@ -303,6 +306,7 @@ class CategoryView:
             id=category.id,
             name=category.name,
             name_zh=category.name_zh,
+            kind=category.kind,
             created_at=category.created_at,
             updated_at=category.updated_at,
         )
@@ -371,13 +375,32 @@ class IngredientService:
             repository = CategoryRepository(session)
             return [CategoryView.of(row) for row in repository.list_all()]
 
-    def create_category(self, *, name: str, name_zh: str | None = None) -> CategoryView:
+    @staticmethod
+    def _require_kind(kind: Any) -> str:
+        """分类的顶层类型。不填按食材算——本轮之前的分类全是食材。
+
+        ⚠️ 认不出来的值**报错而不是落默认值**：把一条清洁用品悄悄算成食材，
+        导出的「食材占比」就会偏高，而那个数字看起来完全正常。
+        """
+        if kind is None:
+            return CATEGORY_KIND_FOOD
+        if not isinstance(kind, str) or kind not in CATEGORY_KINDS:
+            raise ValidationError(
+                "分类类型只能是 food（食材）或 supplies（杂货）。",
+                details={"field": "kind", "allowed": list(CATEGORY_KINDS)},
+            )
+        return kind
+
+    def create_category(
+        self, *, name: str, name_zh: str | None = None, kind: Any = None
+    ) -> CategoryView:
         clean_name = self._require_text(
             name, field="name", max_length=CATEGORY_NAME_MAX_LENGTH
         )
         clean_name_zh = self._optional_text(
             name_zh, field="name_zh", max_length=CATEGORY_NAME_MAX_LENGTH
         )
+        clean_kind = self._require_kind(kind)
         normalized = normalize_name(clean_name)
 
         with self._database.unit_of_work() as session:
@@ -386,7 +409,10 @@ class IngredientService:
             if existing is not None:
                 raise self._category_conflict(existing)
             category = Category(
-                name=clean_name, name_normalized=normalized, name_zh=clean_name_zh
+                name=clean_name,
+                name_normalized=normalized,
+                name_zh=clean_name_zh,
+                kind=clean_kind,
             )
             try:
                 repository.add(category)
@@ -400,7 +426,14 @@ class IngredientService:
         *,
         name: Any = UNSET,
         name_zh: Any = UNSET,
+        kind: Any = UNSET,
     ) -> CategoryView:
+        """改分类名称 / 中文名 / 顶层类型。
+
+        ⚠️ **改 `kind` 会让这个类下全部历史采购的归类跟着变**（与步骤 04「统计按
+        当前值算」同一口径）：建错了直接改，上个月的「食材 / 杂货」小计会跟着对，
+        而那才是事实。
+        """
         with self._database.unit_of_work() as session:
             repository = CategoryRepository(session)
             category = repository.get(category_id)
@@ -421,6 +454,8 @@ class IngredientService:
                 category.name_zh = self._optional_text(
                     name_zh, field="name_zh", max_length=CATEGORY_NAME_MAX_LENGTH
                 )
+            if not isinstance(kind, _Unset):
+                category.kind = self._require_kind(kind)
 
             try:
                 session.flush()

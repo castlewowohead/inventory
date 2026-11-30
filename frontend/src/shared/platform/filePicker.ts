@@ -89,18 +89,89 @@ function toPickedFiles(result: { tempFiles?: unknown; tempFilePaths?: unknown })
 }
 
 /**
+ * Whether this device can take a photo on the spot.
+ *
+ * H5 touch devices keep selected files in the batch so another photo can follow.
+ * A touch-screen laptop follows the same route. App uses the camera directly.
+ */
+export function isCameraCaptureAvailable(): boolean {
+  // #ifndef H5
+  // `uni.chooseImage` is the one picker App supports (`pickDocuments` rejects there),
+  // so on App the camera is not an extra entry — it is the only one that works.
+  return true
+  // #endif
+  const touch = typeof navigator !== 'undefined' && typeof navigator.maxTouchPoints === 'number'
+    ? navigator.maxTouchPoints > 0
+    : false
+  const coarse = typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+    ? window.matchMedia('(pointer: coarse)').matches
+    : false
+  return touch || coarse
+}
+
+const PHOTO_EXTENSIONS: Record<string, string> = {
+  'image/jpeg': 'jpg', 'image/jpg': 'jpg', 'image/png': 'png', 'image/heic': 'heic', 'image/heif': 'heic'
+}
+
+function shotExtension(file: File, fallbackName: string): string {
+  const named = /\.(jpe?g|png|heic)$/i.exec(file.name || fallbackName)
+  if (named) return named[1].toLowerCase() === 'jpeg' ? 'jpg' : named[1].toLowerCase()
+  return PHOTO_EXTENSIONS[(file.type || '').toLowerCase()] ?? 'jpg'
+}
+
+let lastStamp = ''
+let sameSecond = 1
+
+/** 拍下的时刻，精确到秒；同一秒内的第二张加序号，否则两张照片会同名。 */
+function shotStamp(): string {
+  const now = new Date()
+  const pad = (value: number) => String(value).padStart(2, '0')
+  const stamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}`
+    + `-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`
+  if (stamp !== lastStamp) { lastStamp = stamp; sameSecond = 1; return stamp }
+  sameSecond += 1
+  return `${stamp}-${sameSecond}`
+}
+
+/**
+ * A photo taken on the spot has no name worth keeping: the browser hands back
+ * `image.jpg` — the same name on every shot, and sometimes **no name at all**,
+ * which the extension whitelist would then reject outright. Name it after the
+ * moment it was taken, so a stack shot one by one reads as separate pages.
+ *
+ * ⚠️ Only a real `File` is renamed. A platform that hands back a local path
+ * uploads under that path's own name (`upload.ts`), so relabelling it here would
+ * make the card disagree with the original the server stored.
+ */
+function nameCameraShot(file: PickedFile): PickedFile {
+  if (typeof File === 'undefined' || !(file.source instanceof File)) return file
+  const name = `photo-${shotStamp()}.${shotExtension(file.source, file.name)}`
+  const renamed = new File([file.source], name, { type: file.source.type || file.contentType })
+  return { name, size: renamed.size, contentType: renamed.type, source: renamed }
+}
+
+/** The system file chooser can also return a fresh camera shot on mobile H5. */
+function nameGenericCameraShot(file: PickedFile): PickedFile {
+  if (typeof File === 'undefined' || !(file.source instanceof File)) return file
+  const original = file.source.name.trim()
+  if (/^image\.(jpe?g|png|heic)$/i.test(original)) return nameCameraShot(file)
+  if (!original && (!file.source.type || file.source.type.startsWith('image/'))) return nameCameraShot(file)
+  return file
+}
+
+/**
  * Camera or gallery photos. Supported on H5 and App.
  * `sourceType: ['camera']` makes the mobile browser open the camera directly.
  */
 export function pickPhotos(from: 'camera' | 'album', count: number): Promise<PickedFile[]> {
-  return new Promise((resolve, reject) => {
+  return new Promise<PickedFile[]>((resolve, reject) => {
     uni.chooseImage({
       count: Math.max(1, count),
       sourceType: [from],
       success: (result) => resolve(toPickedFiles(result as { tempFiles?: unknown })),
       fail: (reason) => reject(isCancel(reason) ? new PickerCancelledError() : reason)
     })
-  })
+  }).then((files) => from === 'camera' ? files.map(nameCameraShot) : files)
 }
 
 /**
@@ -131,15 +202,17 @@ export function pickDocuments(count: number): Promise<PickedFile[]> {
 /** Mixed intake files; each selected file still uses its own backend endpoint. */
 export function pickIntakeFiles(count = 50): Promise<PickedFile[]> {
   // #ifndef H5
-  return Promise.reject(new PickerUnavailableError('当前设备暂时无法选择混合文件，请在浏览器中上传。'))
+  return Promise.reject(new PickerUnavailableError(
+    '当前设备暂时无法选择已有文件。可以用「拍照」上传，或在浏览器中选择文件。'
+  ))
   // #endif
-  return new Promise((resolve, reject) => {
+  return new Promise<PickedFile[]>((resolve, reject) => {
     uni.chooseFile({
       count: Math.max(1, count), type: 'all', extension: [...INTAKE_EXTENSIONS],
       success: (result) => resolve(toPickedFiles(result as { tempFiles?: unknown })),
       fail: (reason) => reject(isCancel(reason) ? new PickerCancelledError() : reason)
     })
-  })
+  }).then((files) => files.map(nameGenericCameraShot))
 }
 
 /** CSV/XLSX selection. H5 only until an App file picker is implemented. */

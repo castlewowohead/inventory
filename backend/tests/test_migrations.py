@@ -158,7 +158,8 @@ def test_upgrade_seeds_the_initial_categories(tmp_path: Path) -> None:
     七个是步骤 03 的初始分类（`docs/imp_notes.md` Feature 1）；第八个
     `Uncategorized` 是步骤 10.8 另写一条修订加的——`food_items.category_id` 是
     `NOT NULL` 外键，而 10.C 的关键词猜不出分类时必须有地方可落，否则「分类认不出」
-    会在发票逐行确认那一屏把入账整个挡住。
+    会在发票逐行确认那一屏把入账整个挡住。最后两条 `Packaging` / `Cleaning` 是
+    c5e93a27b614 为采购清单导出加的杂货分类（客户台账 E01 里 47/147 行是杂货）。
     """
     target = tmp_path / "inventory.db"
 
@@ -173,7 +174,28 @@ def test_upgrade_seeds_the_initial_categories(tmp_path: Path) -> None:
         "Frozen Food",
         "Oils & Condiments",
         "Uncategorized",
+        "Packaging",
+        "Cleaning",
     }
+
+
+def test_supplies_categories_are_seeded_as_supplies(tmp_path: Path) -> None:
+    """E01 的「类别」列靠 `categories.kind`：既有分类回填成食材，新两条是杂货。"""
+    target = tmp_path / "inventory.db"
+
+    command.upgrade(alembic_config(sqlite_url(target)), "head")
+
+    connection = sqlite3.connect(target)
+    try:
+        rows = connection.execute("select name, kind from categories").fetchall()
+    finally:
+        connection.close()
+
+    by_kind: dict[str, set[str]] = {}
+    for name, kind in rows:
+        by_kind.setdefault(kind, set()).add(name)
+    assert by_kind["supplies"] == {"Packaging", "Cleaning"}
+    assert len(by_kind["food"]) == 8
 
 
 def test_the_uncategorized_anchor_matches_the_application_constant(
@@ -210,7 +232,7 @@ def test_seeding_again_does_not_duplicate_categories(tmp_path: Path) -> None:
     command.downgrade(config, "-1")
     command.upgrade(config, "head")
 
-    assert len(category_names(target)) == 8
+    assert len(category_names(target)) == 10
 
 
 def test_models_match_migrations(tmp_path: Path) -> None:
@@ -566,8 +588,9 @@ def test_setting_the_pragma_is_verified_not_assumed(tmp_path: Path) -> None:
 
             # 发一条真正的 DML，让 pysqlite 开启事务。
             connection.exec_driver_sql(
-                "insert into categories (name, name_normalized, created_at,"
-                " updated_at) values ('Probe', 'probe', '2026-11-08', '2026-11-08')"
+                "insert into categories (name, name_normalized, kind, created_at,"
+                " updated_at) values ('Probe', 'probe', 'food', '2026-11-08',"
+                " '2026-11-08')"
             )
             with pytest.raises(RuntimeError, match="已经有打开的事务"):
                 set_sqlite_foreign_keys(connection, True)

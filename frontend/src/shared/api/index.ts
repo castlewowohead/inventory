@@ -1,6 +1,6 @@
 import { apiRequest, apiRequestBinary, type BinaryResponse } from './request'
 import type {
-  Category, ExtractionJob, Health, ItemList, Page, FoodItem, FoodItemSuggestions, MergePlan, Invoice, InvoiceLine, MatchCandidate, Purchase, PriceUnits, PriceHistory, MonthlyPrices, WeeklyPrices, SourcePrices, PriceAlerts, AlertSettings, IntakeBatch, IntakeBatchFile, IntakeGroupPage, IntakeItem,
+  Category, CategoryKind, ExtractionJob, Health, ItemList, Page, FoodItem, FoodItemSuggestions, MergePlan, Invoice, InvoiceLine, MatchCandidate, Purchase, PriceUnits, PriceHistory, MonthlyPrices, WeeklyPrices, SourcePrices, PriceAlerts, AlertSettings, IntakeBatch, IntakeBatchFile, IntakeGroupPage, IntakeItem,
   IntakeMoveResult
 } from './types'
 
@@ -12,10 +12,11 @@ export type * from './types'
 
 export const getHealth = () => apiRequest<Health>('/health')
 export const getCategories = () => apiRequest<{ items: Category[] }>('/api/categories')
-export const createCategory = (data: { name: string; name_zh: string | null }) =>
+export const createCategory = (data: { name: string; name_zh: string | null; kind: CategoryKind }) =>
   apiRequest<Category>('/api/categories', { method: 'POST', data })
-export const updateCategory = (id: number, data: { name: string; name_zh: string | null }) =>
-  apiRequest<Category>(`/api/categories/${id}`, { method: 'PATCH', data })
+export const updateCategory = (
+  id: number, data: { name: string; name_zh: string | null; kind: CategoryKind },
+) => apiRequest<Category>(`/api/categories/${id}`, { method: 'PATCH', data })
 export const deleteCategory = (id: number) =>
   apiRequest<void>(`/api/categories/${id}`, { method: 'DELETE' })
 export const getFoodItems = (query = '') =>
@@ -435,6 +436,22 @@ export const exportSelectedInvoices = (format: 'csv' | 'xlsx', invoiceIds: numbe
     method: 'POST', data: { format, invoice_ids: invoiceIds },
     headers: { 'Content-Type': 'application/json' },
   })
+/** 按类别费用导出（E04 版式）。只有 XLSX：两页工作簿装不进一个 CSV。 */
+export const exportExpensesByCategory = (
+  monthFrom: string, monthTo: string, currency?: string | null,
+) => apiRequestBinary('/api/purchases/expense-export', {
+  method: 'POST',
+  data: { format: 'xlsx', month_from: monthFrom, month_to: monthTo, ...(currency ? { currency } : {}) },
+  headers: { 'Content-Type': 'application/json' },
+})
+/** 每周食材 vs 杂货成本导出（E03 版式）。给的是起止日期，后端向外对齐到完整自然周。 */
+export const exportWeeklyCosts = (
+  dateFrom: string, dateTo: string, currency?: string | null,
+) => apiRequestBinary('/api/purchases/weekly-cost-export', {
+  method: 'POST',
+  data: { format: 'xlsx', date_from: dateFrom, date_to: dateTo, ...(currency ? { currency } : {}) },
+  headers: { 'Content-Type': 'application/json' },
+})
 
 // --- 价格历史与基础单位目录 ------------------------------------------------
 export const getPriceUnits = () => apiRequest<PriceUnits>('/api/prices/units')

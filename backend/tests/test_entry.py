@@ -141,6 +141,8 @@ def test_entry_registers_only_the_implemented_routes(
         "/api/food-items/<int:food_item_id>/merge-preview",
         "/api/purchases",
         "/api/invoices/export",
+        "/api/purchases/expense-export",
+        "/api/purchases/weekly-cost-export",
         "/api/imports",
         "/api/imports/preview",
         "/api/imports/template",

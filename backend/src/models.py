@@ -68,6 +68,13 @@ CATEGORY_NAME_MAX_LENGTH = 80
 SPECIFICATION_MAX_LENGTH = 200
 BASE_UNIT_MAX_LENGTH = 16
 
+# 分类的顶层类型（E01 采购清单的「类别 Category」那一列）。
+# `food` = 食材，`supplies` = 杂货（餐盒包装、清洁用品这类不进嘴的消耗品）。
+CATEGORY_KIND_MAX_LENGTH = 16
+CATEGORY_KIND_FOOD = "food"
+CATEGORY_KIND_SUPPLIES = "supplies"
+CATEGORY_KINDS = (CATEGORY_KIND_FOOD, CATEGORY_KIND_SUPPLIES)
+
 
 def utcnow() -> datetime:
     """当前时间，带 UTC 时区。模型的时间默认值统一用它。"""
@@ -145,6 +152,22 @@ class Category(Base, TimestampMixin):
 
     `name_normalized` 承担"身份"：同一个名字换个大小写或全角空格不能变成第二个
     分类。中文名 `name_zh` 只是展示标签，不设唯一约束。
+
+    `kind` 是**顶层类型**（`food` / `supplies`），为的是 E01 采购清单上的「类别」
+    与「小类」两列：类别取这一列，小类取分类名本身。
+
+    ⚠️ **为什么挂在分类上而不是食材上。** 「背心袋是杂货」是这个品类的长期事实，
+    不是某一条食材或某一张单据的属性；挂在分类上，老板建一条新的清洁用品时不用再
+    回答一次"这是食材还是杂货"，而改一次分类的类型，这个类下所有食材与**全部历史
+    采购**的归类立刻跟着对。挂在食材上就会出现同一个分类下一半食材算食材、一半算
+    杂货——而那种不一致在导出的小计里看起来完全正常。
+
+    ⚠️ **刻意不加 CHECK 约束**，取值由 `services/ingredients.py` 校验。SQLite 改
+    CHECK 要批处理重建整张表，而 `categories.name_normalized` 上有唯一约束，重建
+    时的代价远大于一条 CHECK（与 `IntakeItem.recognition_status` 同一条）。
+
+    ⚠️ **只有这两个值，没有第三层。** E01 的「小类」就是分类名，所以分类表仍然是
+    一层，没有 `parent_id`。真要分三层（食材 → 肉类 → 牛肉）属于另一轮的事。
     """
 
     __tablename__ = "categories"
@@ -157,6 +180,9 @@ class Category(Base, TimestampMixin):
         String(CATEGORY_NAME_MAX_LENGTH), nullable=False, unique=True
     )
     name_zh: Mapped[Optional[str]] = mapped_column(String(CATEGORY_NAME_MAX_LENGTH))
+    kind: Mapped[str] = mapped_column(
+        String(CATEGORY_KIND_MAX_LENGTH), nullable=False, default=CATEGORY_KIND_FOOD
+    )
 
     food_items: Mapped[list["FoodItem"]] = relationship(back_populates="category")
 

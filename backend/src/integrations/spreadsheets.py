@@ -228,7 +228,34 @@ def _read_xlsx(content: bytes, requested: str | None) -> Table:
         return Table(requested, names, tuple(rows))
 
 
-def write_table(headers: list[str], rows: list[list[str]], extension: str) -> bytes:
+def write_workbook(sheets: list[tuple[str, list[list[str]]]]) -> bytes:
+    """多页 XLSX。每一页的行**原样写入**：标题行、表头与数据都由调用方拼好。
+
+    与 `write_table` 的差别只有页数，单元格同样一律写文本（理由见 `write_table`）。
+    ⚠️ **没有 CSV 对应实现**：一个 CSV 装不下两页，把两张表上下摞在一起会得到一个列数
+    忽变的文件（任何解析器都读不对），拆成两份下载又会让人分不清哪份是哪份。
+    所以需要多页的报表只给 XLSX，由调用方在收到 `csv` 时报错。
+    """
+    from openpyxl import Workbook
+    from openpyxl.cell import WriteOnlyCell
+    workbook = Workbook(write_only=True)
+    for title, rows in sheets:
+        worksheet = workbook.create_sheet(title)
+        for values in rows:
+            cells = []
+            for value in values:
+                cell = WriteOnlyCell(worksheet, value=value)
+                cell.data_type = "s"
+                cells.append(cell)
+            worksheet.append(cells)
+    output = io.BytesIO()
+    workbook.save(output)
+    workbook.close()
+    return output.getvalue()
+
+
+def write_table(headers: list[str], rows: list[list[str]], extension: str,
+                *, sheet: str = "Purchases") -> bytes:
     """Exports store decimal strings exactly; XLSX text cells never become formulas."""
     if extension == "csv":
         output = io.StringIO(newline="")
@@ -242,14 +269,14 @@ def write_table(headers: list[str], rows: list[list[str]], extension: str) -> by
     from openpyxl import Workbook
     from openpyxl.cell import WriteOnlyCell
     workbook = Workbook(write_only=True)
-    sheet = workbook.create_sheet("Purchases")
+    worksheet = workbook.create_sheet(sheet)
     for values in [headers, *rows]:
         cells = []
         for value in values:
-            cell = WriteOnlyCell(sheet, value=value)
+            cell = WriteOnlyCell(worksheet, value=value)
             cell.data_type = "s"
             cells.append(cell)
-        sheet.append(cells)
+        worksheet.append(cells)
     output = io.BytesIO()
     workbook.save(output)
     workbook.close()

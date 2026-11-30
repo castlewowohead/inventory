@@ -1147,3 +1147,97 @@ H5 中离开、删除、撤销等系统式确认提示框改用工作台的白�
 - **修改文件**：后端 `src/repositories/invoices.py`、`src/services/invoices.py`、`src/api/invoices.py`、相关测试与路由清单；前端 `InvoiceList.vue`、`shared/api/index.ts`、`shared/styles/tokens.css`、各确认框调用和浮层遮罩样式；`backend/tools/smoke_invoice_ledger_browser.mjs`、两份 README、本节与 `impl_record.md`。新增只读 `GET /api/invoices/months`，无迁移、OCR 或采购记录写入变更。
 - **验证**：后端完整测试 **1459 passed**；前端 `typecheck`、`build:h5` 退出码 0。`smoke_invoice_ledger_browser.mjs` 返回 `passed: true`：验证 7 月、5 月分段和时间轴点击；在隔离库补 21 条明确标为合成的 6 月单据后，5 月落在 `offset=22`，点击右侧月份仍跳到对应分页和卡片；390px 视口时间轴可见且无横向溢出。浏览器计算样式核对确认框为白底、深绿标题、绿色主操作和圆角。`smoke_multifiles_s11.mjs` 同样 `passed: true`，旧填表与批次路径未受影响。
 - **边界**：测试未调用真实 OCR、未写用户数据库；固定时间轴在 H5 浏览器验证，App 真机未测。浏览器刷新／关闭标签页的系统提示无法由页面重绘，仍保持浏览器原生样式。真实大库月份索引和卡片预览的性能未测；索引只取日期字段，卡片继续分页读取。
+
+## 37. 2026-11-29 手机上「上传单据」要能直接拍照
+
+用户在手机上点「上传单据」，弹出来的是文件选择器：他手里是一叠纸，不是一叠文件，于是得先用系统相机拍一遍、再回到页面把照片找出来。现在这个入口在**能拍照的设备上**先问一句：「拍照」或「从文件选择」。桌面上不问——那里这个问题只有一个答案，多一步只是多一步，点一下仍然直接开文件对话框。判断依据是设备的指针与触摸能力（`(pointer: coarse)` 或 `navigator.maxTouchPoints > 0`），不是屏幕宽度；带触摸屏的笔记本会被算作能拍照，它确实有摄像头，而面板上的第二个选项就是它原来的行为。
+
+**这不是让用户替系统分类**（第 11 节 ① 的那条规矩没变）：它问的是「这张纸现在在哪」，两条来路之后都是同一个批次、同一张整理页。
+
+拍完一律进**批次页**，不走「一份单据直接进填写页」那条捷径：相机一次只出一张照片（H5 是带 `capture` 的 input，App 也是单张），下一张还在手上，把人丢进填表页等于让他为每张纸重走一遍首页。批次页因此多一个「再拍一张」，和「继续选择文件」并排，走同一条上传队列，没有第二套状态。只拍了一张也不多一步：「开始填表」就在那一页上，整理页处理一份文件没有问题。
+
+⚠️ **照片要重新起名**。相机交回来的 `File` 每张都叫 `image.jpg`，有时干脆没有名字——没有名字就连扩展名白名单都过不去，这张照片根本传不上去。现在按拍下的时刻命名 `photo-20261129-105230.jpg`，同一秒内的第二张加 `-2`。**只改真正的 `File`**：App 端交回来的是本地路径，上传时用的是那条路径自己的名字（`upload.ts`），在界面上另起一个名字会让卡片和服务端存下的原件对不上。
+
+顺带的结果：**App 端的「上传单据」从完全不可用变成至少能拍**。`uni.chooseFile` 没有 App 实现，原来点进去只会得到一句「请在浏览器中上传」；`uni.chooseImage` 在 App 上是支持的，所以相机是那里唯一走得通的入口。那句话也改成了「可以用「拍照」上传，或在浏览器中选择文件」。**这条没有在真机上验过**，只走过代码路径。
+
+### 验证记录（2026-11-29；隔离库 + Edge 无头浏览器实跑，Fake 识别器，0 次模型调用）
+
+- **修改文件**：前端 `src/shared/platform/filePicker.ts`（`isCameraCaptureAvailable()`、相机照片命名）、`src/pages/workspace/index.vue`（来路面板、`shootPhoto()`）、`src/features/invoices/IntakeBatchUpload.vue`（「再拍一张」）；脚本 `backend/tools/smoke_multifiles_s11.mjs`；`frontend/README.md`、本节与 `backend/docs/impl_record.md`。**没有后端改动、没有迁移、没有新路由、没有改提示词。**
+- **自动化**：`npm.cmd --prefix frontend run typecheck`、`npm.cmd --prefix frontend run build:h5` 退出码 0。后端全量 `& .\backend\.venv\Scripts\python.exe -m pytest -c backend/pytest.ini -o addopts='' -q backend/tests` → **1459 passed**（与第 36 节相同，本轮没碰后端）。
+- **浏览器实跑**（`node backend/tools/smoke_multifiles_s11.mjs`，隔离 SQLite + 隔离上传目录 + `OCR_PROVIDER=fake` 的 Flask、发布构建经本地静态服务器同源代理、Edge 无头 CDP 真实点击，脚本 `passed: true`）：
+  - 打开触摸模拟（`Emulation.setTouchEmulationEnabled` + 390×844 `mobile: true`）后点「上传单据」，页面上出现的原话是「上传单据 / 拍照 · 对着单据拍一张；拍完可以接着拍下一张 / 从文件选择 · 图片、PDF、CSV 或 XLSX / 取消」，**此时还没有任何文件对话框被打开**。
+  - 点「拍照」得到的 input 是 `accept="image/*"`、**`capture="camera"`**——`capture` 才是手机上「直接开相机」与「弹出文件列表」的区别。喂进一张合成 JPEG 后落到 `view=batch`，服务端新建批次并存下 `photo-20261129-105230.jpg`。
+  - 批次页上点「再拍一张」，拿到的仍是 `capture="camera"` 的 input；第二张进**同一个批次**，共 **2 个文件、2 项内容**，两个名字在列表里分得开（终版那一轮是 `photo-20261129-105817.jpg` 与 `…-105818.jpg`，两张落在相邻两秒）。同秒加序号那条分支在本节开发中的前一轮里实际出现过（`…-105230.jpg` 与 `…-105230-2.jpg`，脚本在同一秒内连喂两张），**终版这一轮没有再撞上同一秒**，断言只要求两个名字不相同。
+  - 关掉触摸模拟回到桌面宽度，点「上传单据」**没有**出现那个面板，直接开普通文件对话框（input 上没有 `capture`）。
+  - 同轮既有场景全部照旧通过（一页 PDF 直接进填写页、三页 PDF 进批次、撤回填表、窄屏布局、收口回程等）；`smoke_multifiles_browser.mjs` 与 `smoke_invoice_ledger_browser.mjs` 另行跑过，均 `passed: true`。
+- **未测 / 未覆盖**：①**没有真机**——真实相机、权限弹窗、拍完的预览/重拍、HEIC 实际产物和 App 端的 `uni.chooseImage` 都只走过代码路径，Edge 的 `capture` input 只证明入口接到了相机，不证明某部手机上的相机行为；②本轮无真实 OCR，不涉及照片的识别准确率，拍得糊不糊、能不能读出商家都没有测；③照片命名按**浏览器本地时区**，与单据库里按 UTC 显示的几处仍不一致（第 15 节已记下的同一笔账）；④没有做图像压缩——手机直出照片可能接近单文件 20 MB 上限，超限时仍是上传后由服务端拦下；⑤带触摸屏的桌面浏览器会看到那个面板，这是判断依据的已知代价，没有按 UA 另做例外。
+
+## 38. 2026-11-29 真机反馈：手机拍照只留一条上传路径
+
+用户在 Redmi 手机浏览器实测发现，第 37 节新增的网页「拍照／从文件选择」弹层与系统文件选择器重复：点网页的「拍照」后进入可继续上传的批次，点「从文件选择」再点系统自带的「拍照」却直接进入单张填表。两种拍照入口让同一操作产生两种流程。第 37 节的网页弹层因此对**手机 H5**撤销，以本节为准。
+
+手机 H5 点首页「上传单据」现在直接打开系统文件选择器。无论从其中拍照还是选已有图片、PDF、CSV、XLSX，都先进入批次页；批次页只留「继续选择文件」，再次打开同一个系统面板，可接着拍照或选文件。系统相机交回的普通 `image.jpg` 或无名图片仍按 `photo-YYYYMMDD-HHMMSS.jpg` 命名，同秒加序号，避免重复名字与无扩展名。只重命名 H5 的真实 `File`，不改 App 本地路径。触摸屏设备统一走批次；桌面的一张图片或一页 PDF 仍保留直接填表捷径。App 因 `uni.chooseFile` 不可用，首页仍直达相机，批次页只显示「再拍一张」。
+
+### 验证记录（2026-11-29；用户真机反馈 + 隔离库 Edge 浏览器，Fake 识别器）
+
+- **修改文件**：`frontend/src/shared/platform/filePicker.ts`、`frontend/src/pages/workspace/index.vue`、`frontend/src/features/invoices/IntakeBatchUpload.vue`、`backend/tools/smoke_multifiles_s11.mjs`、`frontend/README.md`、本节及 `backend/docs/impl_record.md`。无后端业务代码、迁移、API 路由或 OCR 提示词改动。
+- **真机证据边界**：修改前用户的手机截图和操作证明系统选择器自身有「拍照／照片和视频」，且从系统相机拍完会走单张填表；这是撤销重复弹层的依据。修改后的手机 H5 行为仍需用户刷新页面复核，不能把旧截图当成新实现验收。App 真机未测。
+- **自动化与浏览器**：`npm.cmd --prefix frontend run typecheck`、`npm.cmd --prefix frontend run build:h5`、`git diff --check` 退出码 0；后者只有既有的 LF/CRLF 提示。`node backend/tools/smoke_multifiles_s11.mjs` 最终返回 `passed: true`；隔离 SQLite、合成 JPEG、Fake 识别器和 Edge 的触摸模拟下，首页一次点击直接出现无 `capture` 的系统文件选择 input、无网页弹层；两张都叫 `image.jpg` 的合成照片分别存为 `photo-20261129-120724.jpg` 与 `photo-20261129-120724-2.jpg`，进入同一批次的 2 项，批次页没有第二个「再拍一张」按钮；桌面的一页 PDF 仍直接到填表页。没有真实 OCR 调用，也没有用合成照片评价识别准确率。
+- **未覆盖**：手机实际拍照并上传的改后流程、App 真机与相机权限、HEIC 真实产物、超过 20 MB 的照片和跨设备恢复仍未在本节验证。后端当前若配置 `OCR_PROVIDER=dashscope`，真机上传及后续识别可能产生费用；只验证入口时不要确认上传。
+
+## 39. 2026-11-29 真机反馈：待归类拖到空白分组区没有结果
+
+用户在手机整理页拖动一张待归类照片时，绿色「1 项」预览跟着手指走，松手后卡片仍在待归类。截图里的右侧当时**没有日期分组**：空白提示卡原本没有投放键，因此拖拽已启动，却没有合法目标。窄屏待归类贴片固定浮在右侧内容上方，手指经过其遮盖区域时，`elementFromPoint` 又先命中贴片本身。两种情况都会让用户看到拖动预览而得不到归类结果。
+
+右侧空白提示卡现在是明确的投放目标，提示「把待归类项拖到这里，松手后填写日期和商家」。松手打开已有的「移到…」面板；日期和商家由用户填写并确认后，才调用原有的版本化分类命令。拖动时若手指压在浮动贴片上，命中检测只穿过**作为这次拖拽来源的贴片**查找下方目标，其它遮罩仍阻止误投放。贴片在拖动期间变半透明，绿色预览到达空白区时显示「松手填写日期和商家」。点选后点「移到…」的替代操作仍可用。
+
+### 验证记录（2026-11-29；用户真机截图 + 隔离库 Edge 触摸模拟，Fake 识别器）
+
+- **修改文件**：`frontend/src/shared/platform/dragBoard.ts`、`frontend/src/features/invoices/IntakeOrganizer.vue`、`backend/tools/smoke_multifiles_s11.mjs`、`frontend/README.md`、本节与本地 `backend/docs/impl_record.md`。无迁移、API、OCR 或采购记录改动。
+- **验证**：`npm.cmd --prefix frontend run typecheck`、`npm.cmd --prefix frontend run build:h5` 退出码 0。`node backend/tools/smoke_multifiles_s11.mjs` 返回 `passed: true`：390px 触摸模拟发送实际 `Input.dispatchTouchEvent`，空白目标位于浮动贴片后面，命中列表先是 `pending`、再是 `create-group`；拖动预览显示「松手填写日期和商家」，松手出现「把 1 项移到」，输入 `2026-11-29` 后服务端回读恰有一项的 `decided_purchase_date` 为该日。`node backend/tools/smoke_multifiles_browser.mjs` 也返回 `passed: true`，原有从商家组拖回待归类的操作仍可用。均使用隔离 SQLite 和合成原件，没有真实 OCR 或用户批次写入。
+- **边界**：本次真机截图证明修复前预览能跟手但无法在空白区投放；修改后的真实手机松手结果尚待用户复核。真实触摸屏与 Edge 设备模拟可能在手势取消、滚动和浏览器工具栏尺寸上不同；App 真机未测。空白投放只打开填写面板，不会猜测采购日期或商家。
+
+## 40. 2026-11-30 单据库成为主页，恢复侧栏导航
+
+根地址默认打开单据库。原来的四张入口卡片主页代码暂时保留，但不再向用户提供导航入口；其它页面也不再显示「返回主页面」。桌面左侧恢复常驻导航，窄屏顶部用菜单打开同一侧栏。栏目只有「单据库」「接着整理」「食材」；没有开放批次时「接着整理」保持可见但不可点，开放批次收口后随服务端 `/current` 状态禁用。
+
+单据库顶部移去「混合文件整理 / 接着整理」，将「上传单据」放大为绿色主按钮。顶部按钮和空列表里的上传按钮都调用原首页的统一选择器：手机 H5 使用系统面板拍照或选文件并进入可继续添加的批次；桌面仅一张图片或一页 PDF 仍走单张填写，其余走批次；App 仍从相机进入批次。用户不再通过单据库按钮展开旧的「同一张单据多文件」上传表单。表格的独立导入/导出入口保留；侧栏和浏览器历史切换仍检查未保存内容。
+
+### 验证记录（2026-11-30；隔离 SQLite + Edge 无头浏览器，Fake 识别器）
+
+- **修改文件**：`frontend/src/shared/platform/workspaceNavigation.ts`、`frontend/src/pages/workspace/index.vue`、`frontend/src/features/invoices/InvoiceList.vue`、`IntakeOrganizer.vue`、`backend/tools/smoke_multifiles_s11.mjs`、`frontend/README.md`、本节及本地 `backend/docs/impl_record.md`。无数据库迁移、后端 API、OCR 提示词或采购记录写入逻辑变更。工作树中已有的第 38—39 节相关未提交改动保留。
+- **验证**：从仓库根目录运行 `npm.cmd --prefix frontend run typecheck`、`npm.cmd --prefix frontend run build:h5`、`git diff --check`，均退出码 0；`git diff --check` 只有现有换行提示。`node backend/tools/smoke_multifiles_s11.mjs` 曾完整返回 `passed: true`：根地址出现单据库，侧栏恰为三个栏目，上传按钮实测 190×72px；侧栏可到食材再返回单据库，开放批次可恢复，收口后「接着整理」禁用。桌面一页 PDF 直达填写，三页 PDF 进入批次；手机系统选择器返回的两张同名照片进入同一批次并分别重命名；原有填表、收口和空白区触摸归类也通过。全部使用合成文件、隔离库和 Fake 识别器，没有真实 OCR 或用户数据库写入。
+- **追加窄屏导航验收**：在最终放大按钮前，默认的 `node backend/tools/smoke_multifiles_s11.mjs` 完整返回 `passed: true`；390px 视口菜单可展开侧栏、打开食材、自动收起并返回单据库，页面无横向溢出；同轮触摸拖到空白分组区后打开填写面板，服务端回读恰有一项的日期被设置。随后将上传主按钮从 190×72px 放大到 **240×82px**，最终构建和类型检查通过；用 `SMOKE_SKIP_TOUCH=1` 运行同一脚本返回 `passed: true`，浏览器实际量到 240×82px，桌面/窄屏导航与上传闭环均通过。该运行明确跳过触摸指令，不把它写作最终构建的触摸拖拽通过。
+- **测试驱动说明与边界**：开发中 Edge CDP 曾对 `touchStart` 的协议确认连续 30 秒无响应，页面仍可响应查询。烟测改为发送真实触摸事件后检查拖动预览、面板和服务端决定值，不依赖协议确认；默认完整脚本曾通过，后续一次又因未出现拖动预览而超时，故触摸自动化仍有不稳定性。最终按钮尺寸与导航用跳过该既有触摸指令的运行验证。真实手机侧栏、App 真机和跨设备导航仍未测，浏览器模拟不能替代真机手势验证。
+
+## 41. 2026-11-30 深绿侧栏与单据库时间轴避让卡片
+
+侧栏整块使用与「确认」主按钮相同的深绿色；品牌和未选中栏目用白色，选中栏目用浅色底和深绿色文字，悬停仍能区分状态。手机菜单顶部也使用同一绿色。
+
+单据库时间轴原来固定在视口右边，卡片留白却按内容区宽度计算；侧栏加入后，两者的定位基准不同，导致时间轴盖住最右侧文件卡。现在月份列表和卡片占布局的两个独立列；时间轴在自己的列中随滚动保持可见，窄屏缩成较窄一列。月份筛选、跨页跳转和每页 20 张卡片的口径不变。
+
+### 验证记录（2026-11-30；隔离 SQLite + Edge 无头浏览器）
+
+- **修改文件**：`frontend/src/pages/workspace/index.vue`、`frontend/src/features/invoices/InvoiceList.vue`、`backend/tools/smoke_invoice_ledger_browser.mjs`、`frontend/README.md`、本节及本地 `backend/docs/impl_record.md`。无迁移、API、OCR 或采购记录改动。
+- **验证**：从仓库根目录运行 `npm.cmd --prefix frontend run typecheck`、`npm.cmd --prefix frontend run build:h5`、`git diff --check`，退出码均为 0；仅有工作树已有的 LF/CRLF 提示。`node backend/tools/smoke_invoice_ledger_browser.mjs --visual` 返回 `passed: true`。浏览器计算样式证实侧栏底色 `rgb(23, 107, 77)`、选中项浅底深绿字；时间轴为 `sticky`，在已完成两张卡片、首屏 20 张合成卡片和 390px 窄屏下，时间轴左边均在卡片右边之外。跨页点击 5 月仍定位到第 23 张；窄屏没有横向溢出。截图保存在被忽略的 `backend/var/icon-preview-visual.png`，目视确认时间轴不覆盖卡片。
+- **边界**：本轮只用隔离库和合成单据，没有真实 OCR、用户数据库写入或 App 真机验证。截图是两张已完成卡片场景；20 张卡片的避让由浏览器位置断言验证。
+
+## 42. 2026-11-30 侧栏批次入口按进度切换名称
+
+没有可继续的多文件批次时，侧栏第二项显示「多张单据整理」，点击进入批次上传页；进入页面本身不创建空批次，用户点「新建一批」或从单据库上传文件后才会创建。服务端 `/current` 有开放批次时，同一项显示「接着整理」，点击恢复该批次。完成所有填写并收口后，名称切回「多张单据整理」，不再指向已收口批次。侧栏仍只有三个栏目，整理页收口提示也同步使用新名称。
+
+### 验证记录（2026-11-30；隔离 SQLite + Edge 无头浏览器，Fake 识别器）
+
+- **修改文件**：`frontend/src/pages/workspace/index.vue`、`frontend/src/features/invoices/IntakeOrganizer.vue`、`backend/tools/smoke_multifiles_s11.mjs`、`frontend/README.md`、本节及本地 `backend/docs/impl_record.md`。无迁移、API、OCR 或采购入账改动。
+- **验证**：从仓库根目录运行 `npm.cmd --prefix frontend run typecheck`、`npm.cmd --prefix frontend run build:h5`、`git diff --check`，退出码均为 0，后者只有现有换行提示。设置 `SMOKE_SKIP_TOUCH=1` 后运行 `node backend/tools/smoke_multifiles_s11.mjs` 返回 `passed: true`：无开放批次时第二项为可点的「多张单据整理」，打开批次页后 `/current` 仍为 404；真实创建批次后显示「接着整理」并恢复同一批次；收口后切回可点的「多张单据整理」。同时原有桌面单张/多页分流、手机照片批次路径、窄屏菜单与填表闭环通过。
+- **边界**：本轮为隔离库、合成文件和 Fake 识别器；没有真实 OCR、用户数据库写入或 App 真机测试。该烟测运行明确跳过了与本次文案无关且在 Edge CDP 中偶发不稳定的旧触摸拖拽指令。
+
+## 43. 2026-11-30 移动端与竖屏比例窗口改用底栏导航
+
+桌面仍显示常驻深绿侧栏；窄屏、较窄的竖屏比例窗口及触屏设备把同一组三项导航固定在屏幕底部。底栏直接显示「单据库」、动态批次入口和「食材」，不再需要顶部菜单。选中项仍用浅色底、深绿色字；页面底部为底栏和系统安全区域留白。整理页的多选操作条与可移动待归类贴片停在底栏上方，分类面板盖过底栏，避免遮住操作。三个入口沿用原有导航命令、服务端 `/current` 状态与未保存内容离开提示。
+
+### 验证记录（2026-11-30；隔离 SQLite + Edge 无头浏览器，Fake 识别器）
+
+- **修改文件**：`frontend/src/pages/workspace/index.vue`、`frontend/src/features/invoices/IntakeOrganizer.vue`、`frontend/src/shared/platform/dragBoard.ts`、`frontend/README.md`、`backend/tools/smoke_multifiles_s11.mjs`、本节及本地 `backend/docs/impl_record.md`。没有数据库迁移、后端 API 或 OCR 改动；工作树原有未提交修改保留。
+- **验证**：从仓库根目录运行 `npm.cmd --prefix frontend run typecheck`、`npm.cmd --prefix frontend run build:h5`、`git diff --check`，退出码均为 0；后者只有已有的 LF/CRLF 提示。设置 `SMOKE_SKIP_TOUCH=1` 后运行 `node backend/tools/smoke_multifiles_s11.mjs` 返回 `passed: true`。390px 浏览器视口测得底栏为 `fixed`、宽 390px、贴底、无横向溢出，内容底部留白 92px，大于底栏高度 66px；底栏可进入食材并返回单据库，多选操作条和拖至底部的贴片都停在底栏上方，分类面板覆盖底栏；1000×1400px 的竖屏比例窗口也启用底栏。原有桌面上传和开放批次恢复流程同轮通过。`node backend/tools/smoke_invoice_ledger_browser.mjs --visual` 返回 `passed: true`，390px 单据库时间轴仍与卡片分列。
+- **边界**：浏览器模拟不等于手机或 App 真机验证；系统安全区域只按 CSS `env(safe-area-inset-bottom)` 适配，尚未在有实际安全区域的设备上测量。本轮明确跳过 Edge CDP 中偶发不稳定的旧触摸拖拽指令，不能记作触摸拖拽通过；没有真实 OCR 调用。

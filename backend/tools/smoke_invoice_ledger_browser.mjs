@@ -312,6 +312,20 @@ c.commit()`, db, JSON.stringify(items.map((item, index) => [item.id, numbers[ind
   assert(monthIndex.months.map((month) => month.key).join() === '2026-07,2026-05'
     && monthIndex.months[1].offset === 1,
     `月份索引应覆盖全部页并给出跳转位置：${JSON.stringify(monthIndex)}`)
+  assert(await cdp.eval(`(() => {
+    const rail = document.querySelector('.month-rail')
+    const cards = [...document.querySelectorAll('.month-layout .icon-card')]
+    return !!rail && cards.length > 0 && getComputedStyle(rail).position === 'sticky'
+      && rail.getBoundingClientRect().left >= Math.max(...cards.map((card) => card.getBoundingClientRect().right)) + 8
+  })()`), '桌面时间轴应占独立列，不覆盖单据卡片')
+  assert(await cdp.eval(`(() => {
+    const sidebar = document.querySelector('.sidebar')
+    const active = sidebar?.querySelector('.sidebar-link.active')
+    return !!sidebar && !!active
+      && getComputedStyle(sidebar).backgroundColor === 'rgb(23, 107, 77)'
+      && getComputedStyle(active).color === 'rgb(23, 107, 77)'
+      && getComputedStyle(active).backgroundColor === 'rgb(240, 247, 242)'
+  })()`), '侧栏整块深绿，选中栏目使用浅底深绿字')
   await cdp.eval(`document.querySelector('[aria-label^="跳到 2026 年 5 月"]').click()`)
   await waitUntil(async () => cdp.eval(`document.querySelector('[data-month-key="2026-05"]')
     ?.getBoundingClientRect().top < innerHeight`), 'timeline scrolls to May')
@@ -320,9 +334,14 @@ c.commit()`, db, JSON.stringify(items.map((item, index) => [item.id, numbers[ind
   await cdp.send('Emulation.setDeviceMetricsOverride', {
     width: 390, height: 844, deviceScaleFactor: 1, mobile: true,
   })
-  assert(await cdp.eval(`document.documentElement.scrollWidth <= innerWidth + 1
-    && document.querySelectorAll('.month-tick').length === 2`),
-    '390px 窄屏月份时间轴应可见且没有横向溢出')
+  assert(await cdp.eval(`(() => {
+    const rail = document.querySelector('.month-rail')
+    const cards = [...document.querySelectorAll('.month-layout .icon-card')]
+    return document.documentElement.scrollWidth <= innerWidth + 1
+      && document.querySelectorAll('.month-tick').length === 2
+      && !!rail && cards.length > 0
+      && rail.getBoundingClientRect().left >= Math.max(...cards.map((card) => card.getBoundingClientRect().right)) + 4
+  })()`), '390px 窄屏时间轴应可见、与卡片分开且没有横向溢出')
   await cdp.send('Emulation.clearDeviceMetricsOverride')
 
   // PDF 展示实际原件页的缩略图；坏 PNG 保留明确占位。
@@ -483,6 +502,12 @@ db.close()`, db])
   await waitUntil(async () => cdp.eval(`!!document.querySelector('.tabs')`), 'ledger for long month index')
   await cdp.eval(clickByText('已完成'))
   await waitUntil(async () => cdp.eval(`!!document.querySelector('[aria-label^="跳到 2026 年 5 月"]')`), 'May month across pages')
+  assert(await cdp.eval(`(() => {
+    const rail = document.querySelector('.month-rail')
+    const cards = [...document.querySelectorAll('.month-layout .icon-card')]
+    return !!rail && cards.length === 20
+      && rail.getBoundingClientRect().left >= Math.max(...cards.map((card) => card.getBoundingClientRect().right)) + 8
+  })()`), '20 张卡片时月份时间轴仍不能盖住最后一列')
   const manyMonths = await api('/api/invoices/months?completed=true&order=invoice_date')
   assert(manyMonths.months.find((month) => month.key === '2026-05')?.offset === 22,
     `五月应位于首批 20 张之外：${JSON.stringify(manyMonths.months)}`)

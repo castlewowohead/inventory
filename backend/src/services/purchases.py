@@ -38,10 +38,11 @@ from __future__ import annotations
 
 import json
 import re
+from calendar import monthrange
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from decimal import Decimal
-from typing import Any, Final, Iterable
+from typing import Any, Callable, Final, Iterable
 
 from sqlalchemy.orm import Session
 
@@ -49,6 +50,8 @@ from src.db import Database
 from src.errors import AmountMismatchError, ConflictError, NotFoundError, ValidationError
 from src.models import (
     AMOUNT_SCALE,
+    CATEGORY_KIND_FOOD,
+    CATEGORY_KIND_SUPPLIES,
     DESCRIPTION_MAX_LENGTH,
     LINE_KIND_ADJUSTMENT,
     LINE_KIND_PURCHASE,
@@ -91,6 +94,23 @@ AMOUNT_TOLERANCE: Final[Decimal] = Decimal("0.05")
 # 币种白名单。只是标识，本轮不做汇率换算；不同币种不混算由步骤 09 负责。
 DEFAULT_CURRENCY: Final[str] = "USD"
 CURRENCIES: Final[tuple[str, ...]] = ("USD", "CNY")
+
+# 明细页上的「类型」。⚠️ **推出来的，不是存着的字段**：系统里没有"单据类型"这个
+# 概念，小计为负的那一组是退货 / 折让。编一个存起来会让它看着像经过确认的事实。
+TRANSACTION_KIND_BILL: Final[str] = "Bill 进货"
+TRANSACTION_KIND_CREDIT: Final[str] = "Vendor Credit 退货/折让"
+
+# 按类别费用报表（E04 版式）的两个上限。
+# 月份数与步骤 09 的 `MAX_MONTHS` 同一个量级：36 个月的列已经宽到要横着滚。
+EXPENSE_REPORT_MAX_MONTHS: Final[int] = 36
+# 一次报表最多取多少条采购记录。**触顶是报错，不是截断**——与步骤 09 的
+# `STATISTICS_ROW_LIMIT` 同一条：少了尾巴的总额看起来完全像个正常数字。
+EXPENSE_REPORT_ROW_LIMIT: Final[int] = 20_000
+
+# 每周进货成本报表（E03 版式）一次最多几周。53 周 = 一年，再长的区间横着滚到看不见
+# 列名——与 EXPENSE_REPORT_MAX_MONTHS 同一条理由。条数上限与费用报表共用
+# EXPENSE_REPORT_ROW_LIMIT：取数的查询是同一个。
+WEEKLY_REPORT_MAX_WEEKS: Final[int] = 53
 
 # 行类别。`purchase` 正常采购行，`adjustment` 退货 / 折让 / 其它调整行。
 # 取值常量定义在 `src/models.py`：迁移给既有行回填的也是这个字符串。
@@ -376,6 +396,66 @@ def _require_choice(value: Any, *, field: str, allowed: Iterable[str]) -> str:
     )
 
 
+# --- 月份区间（按类别费用报表用）---------------------------------------------
+#
+# ⚠️ `services/prices.py` 里有同名的 `month_start` / `month_end`，这里**没有复用**：
+# 那个模块 import 本模块，反向 import 就是循环。两边都只是对 `calendar.monthrange`
+# 的一行包装，不是"两份口径"。
+
+MONTH_PATTERN: Final[re.Pattern[str]] = re.compile(r"^(\d{4})-(\d{2})$")
+DAY_PATTERN: Final[re.Pattern[str]] = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def _parse_month(value: Any, *, field: str) -> date:
+    """`YYYY-MM` → 该月 1 号。只认这一种写法，理由见调用方。"""
+    if not isinstance(value, str):
+        raise ValidationError(
+            "请按 2026-11 这样的格式填写月份。", details={"field": field}
+        )
+    matched = MONTH_PATTERN.match(value.strip())
+    if matched is None:
+        raise ValidationError(
+            f"月份 {value!r} 格式不对，请写成 2026-11 这样。",
+            details={"field": field},
+        )
+    year, month = int(matched.group(1)), int(matched.group(2))
+    if not 1 <= month <= 12:
+        raise ValidationError(
+            f"月份 {value!r} 里的月不在 1—12 之间。", details={"field": field}
+        )
+    return _check_date_range(date(year, month, 1))
+
+
+def _next_month(day: date) -> date:
+    if day.month == 12:
+        return day.replace(year=day.year + 1, month=1, day=1)
+    return day.replace(month=day.month + 1, day=1)
+
+
+def _last_day_of_month(day: date) -> date:
+    return day.replace(day=monthrange(day.year, day.month)[1])
+
+
+def _parse_day(value: Any, *, field: str) -> date:
+    """`YYYY-MM-DD` → 日历日。
+
+    ⚠️ 先过一遍正则再交给 `date.fromisoformat`：3.11 起它还认 `20261102` 和
+    `2026-W45-1`，而「周报表的起始日写成一个周号」两边理解一定不一样。
+    """
+    if not isinstance(value, str) or DAY_PATTERN.match(value.strip()) is None:
+        raise ValidationError(
+            f"日期 {value!r} 格式不对，请写成 2026-11-02 这样。",
+            details={"field": field},
+        )
+    try:
+        parsed = date.fromisoformat(value.strip())
+    except ValueError as exc:
+        raise ValidationError(
+            f"{value!r} 不是一个真实存在的日期。", details={"field": field}
+        ) from exc
+    return _check_date_range(parsed)
+
+
 # --- 只读视图 ---------------------------------------------------------------
 
 
@@ -404,21 +484,30 @@ class PurchaseRevisionView:
 class SourceInvoiceView:
     """采购记录指回原始单据的最小引用（步骤 05 验收：能根据采购记录查到原始单据）。
 
-    只给三个值：单据 id、行 id 与行号。够前端拼出一个链接去
+    只给单据 id、行 id、行号与单号。前三个够前端拼出一个链接去
     `GET /api/invoices/<invoice_id>` 看原件，也不用在每条采购记录里重复一份单据头。
+
+    `invoice_number` 是**单据上印的那个单号**（可空：手写件常常没有）。它在这里而
+    不是让调用方自己再查一次单据，因为 E01 采购清单每一行都要它——一行一次查询
+    就是一次 N+1。
     """
 
     invoice_id: int
     invoice_line_id: int
     line_no: int
+    invoice_number: str | None
 
     @classmethod
     def of(cls, purchase: Purchase) -> "SourceInvoiceView | None":
         line = purchase.invoice_line
         if line is None:
             return None
+        invoice = line.invoice
         return cls(
-            invoice_id=line.invoice_id, invoice_line_id=line.id, line_no=line.line_no
+            invoice_id=line.invoice_id,
+            invoice_line_id=line.id,
+            line_no=line.line_no,
+            invoice_number=invoice.invoice_number if invoice is not None else None,
         )
 
 
@@ -481,6 +570,111 @@ class PurchaseView:
         )
 
 
+# --- 按类别费用报表（E04 版式）的只读视图 -----------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class ExpenseCategoryRow:
+    """报表上的一行：一个分类（或「调整」那一桶）在各个月的金额。
+
+    `kind` / `category_*` 全为 None 的那一行是**调整桶**（运费 / 折让 / 税 / 退货）。
+    它不混进任何分类——与步骤 10 收口面板的 `adjustment_total` 同一条：摆在一起的话，
+    一笔整单折让会让某个分类的成本看起来比实际低，而那一行看上去完全正常。
+    """
+
+    kind: str | None
+    category_id: int | None
+    category_name: str | None
+    category_name_zh: str | None
+    # 与 ExpenseReport.periods 一一对应，长度相同。
+    amounts: tuple[Decimal, ...]
+    total: Decimal
+
+
+@dataclass(frozen=True, slots=True)
+class ExpenseTransactionRow:
+    """明细页上的一行：**一张单据在一个分类上的小计**。
+
+    不是一行一条采购记录：E04 的明细页是「每个科目一行」的会计软件导出，一张发票
+    跨两个分类就是两行。所以分组键是（采购日期, 单据, 供应商, 分类）——手工录入的
+    记录没有单据，于是按（日期, 供应商, 分类）聚成一行。
+
+    ⚠️ `transaction_kind` 是**按小计金额的正负推出来的**，不是存着的字段：负数那行
+    是退货 / 折让（E04 的 `Vendor Credit`）。系统里没有"单据类型"这个概念，推不出
+    比编一个更诚实。
+    """
+
+    purchase_date: date
+    invoice_id: int | None
+    invoice_number: str | None
+    source_name: str | None
+    kind: str | None
+    category_name: str | None
+    category_name_zh: str | None
+    line_count: int
+    amount: Decimal
+    transaction_kind: str
+
+
+@dataclass(frozen=True, slots=True)
+class ExpenseReport:
+    """一份按类别摊开的费用报表（E04 两页的数据来源）。
+
+    `periods` 是 `YYYY-MM` 的月份列，按时间升序；`categories` 里每一行的 `amounts`
+    与它一一对应。`undated_count` 是**没有采购日期、因此一个月都进不了**的记录条数
+    ——报出来是为了让总额偏低这件事看得见（手写单常常不写日期）。
+    """
+
+    period_from: str
+    period_to: str
+    periods: tuple[str, ...]
+    currency: str | None
+    available_currencies: tuple[str, ...]
+    categories: tuple[ExpenseCategoryRow, ...]
+    adjustment: ExpenseCategoryRow | None
+    totals: tuple[Decimal, ...]
+    grand_total: Decimal
+    transactions: tuple[ExpenseTransactionRow, ...]
+    undated_count: int
+
+
+@dataclass(frozen=True, slots=True)
+class WeekSpan:
+    """一个自然周：周一到周日。
+
+    `label` 用 ISO 周号（`2026-W45`）而不是样例里的 `W1 / W2`：后者是「这个月的
+    第几周」，跨月导出时同一个标签会出现两次，而两次指的不是同一周。
+    """
+
+    label: str
+    start: date
+    end: date
+
+
+@dataclass(frozen=True, slots=True)
+class WeeklyCostReport:
+    """每周「食材 vs 杂货」进货成本（E03 版式的数据来源）。
+
+    与 `ExpenseReport` 共用 `ExpenseCategoryRow`：同一批钱、同一套分类，只是分桶
+    键从月换成了周，`amounts` 与 `weeks` 一一对应。
+
+    `food_totals` / `supplies_totals` 按 `Category.kind` 分别加总。⚠️ 两者之和
+    **不一定等于** `totals`：调整桶（运费 / 折让 / 税）不属于任何一边，类型异常的
+    分类也不并进去——硬凑成相等就得把它们塞进某一个小计，那个小计从此是假的。
+    """
+
+    weeks: tuple[WeekSpan, ...]
+    currency: str | None
+    available_currencies: tuple[str, ...]
+    categories: tuple[ExpenseCategoryRow, ...]
+    adjustment: ExpenseCategoryRow | None
+    food_totals: tuple[Decimal, ...]
+    supplies_totals: tuple[Decimal, ...]
+    totals: tuple[Decimal, ...]
+    grand_total: Decimal
+    undated_count: int
+
+
 @dataclass(frozen=True, slots=True)
 class PurchasePage:
     """一页采购记录。`total` 是符合条件的总条数，不是本页条数。"""
@@ -489,6 +683,181 @@ class PurchasePage:
     total: int
     limit: int
     offset: int
+
+
+# --- 按类别费用报表的聚合 ---------------------------------------------------
+
+
+def _period_of(day: date) -> str:
+    return f"{day.year:04d}-{day.month:02d}"
+
+
+def _week_of(day: date) -> str:
+    """这一天落在哪个 ISO 周（周一起算）。跨年那一周归 ISO 年，不归日历年。"""
+    iso = day.isocalendar()
+    return f"{iso.year:04d}-W{iso.week:02d}"
+
+
+def _kind_totals(
+    categories: Iterable[ExpenseCategoryRow], kind: str, width: int
+) -> tuple[Decimal, ...]:
+    """某一类（食材 / 杂货）每一期的小计。"""
+    rows = [row for row in categories if row.kind == kind]
+    return tuple(
+        sum((row.amounts[position] for row in rows), Decimal(0))
+        for position in range(width)
+    )
+
+
+def _category_key(purchase: Purchase) -> tuple[str, int] | None:
+    """这条记录归到哪个分类桶。`None` = 调整桶（运费 / 折让 / 税 / 退货）。
+
+    ⚠️ 判据是 `line_kind`，**不是金额的正负**：一条正数的运费行也是调整行，拿符号
+    判就会把它算进某个食材分类的成本里。食材为空的记录（整单折让）同样落调整桶。
+    """
+    if purchase.line_kind != LINE_KIND_PURCHASE:
+        return None
+    food = purchase.food_item
+    if food is None or food.category is None:
+        return None
+    return (food.category.kind, food.category.id)
+
+
+def _summarize_by_category(
+    rows: Iterable[Purchase],
+    periods: tuple[str, ...],
+    *,
+    period_of: Callable[[date], str] = _period_of,
+) -> tuple[tuple[ExpenseCategoryRow, ...], ExpenseCategoryRow | None, tuple[Decimal, ...], Decimal]:
+    """（分类行, 调整行, 各期合计, 总合计）。
+
+    `period_of` 决定一条记录落进哪一列：按月是 E04，按周是 E03。两张报表取的是
+    同一批钱、同一套分类，只有分桶键不同——复制一份聚合会让两张表慢慢对不上账。
+
+    排序：先食材、再杂货，组内按**总金额从大到小**（花得多的在上面，记账员先看那几行）；
+    金额相同时按分类名，免得同额的两行次序在两次导出之间跳。
+    """
+    index = {period: position for position, period in enumerate(periods)}
+    buckets: dict[tuple[str, int] | None, dict[str, Any]] = {}
+    for purchase in rows:
+        position = index.get(period_of(purchase.purchase_date))
+        if position is None:  # 区间已经在 SQL 里筛过，这里只是防御。
+            continue
+        key = _category_key(purchase)
+        bucket = buckets.get(key)
+        if bucket is None:
+            category = (
+                purchase.food_item.category
+                if key is not None and purchase.food_item is not None
+                else None
+            )
+            bucket = {
+                "kind": category.kind if category is not None else None,
+                "category_id": category.id if category is not None else None,
+                "name": category.name if category is not None else None,
+                "name_zh": category.name_zh if category is not None else None,
+                "amounts": [Decimal(0)] * len(periods),
+            }
+            buckets[key] = bucket
+        bucket["amounts"][position] += purchase.line_amount
+
+    adjustment: ExpenseCategoryRow | None = None
+    categories: list[ExpenseCategoryRow] = []
+    for key, bucket in buckets.items():
+        row = ExpenseCategoryRow(
+            kind=bucket["kind"],
+            category_id=bucket["category_id"],
+            category_name=bucket["name"],
+            category_name_zh=bucket["name_zh"],
+            amounts=tuple(bucket["amounts"]),
+            total=sum(bucket["amounts"], Decimal(0)),
+        )
+        if key is None:
+            adjustment = row
+        else:
+            categories.append(row)
+
+    kind_order = {CATEGORY_KIND_FOOD: 0, CATEGORY_KIND_SUPPLIES: 1}
+    categories.sort(
+        key=lambda row: (
+            kind_order.get(row.kind or "", 9),
+            -row.total,
+            row.category_name or "",
+        )
+    )
+
+    everything = categories + ([adjustment] if adjustment is not None else [])
+    totals = tuple(
+        sum((row.amounts[position] for row in everything), Decimal(0))
+        for position in range(len(periods))
+    )
+    return tuple(categories), adjustment, totals, sum(totals, Decimal(0))
+
+
+def _summarize_transactions(rows: Iterable[Purchase]) -> tuple[ExpenseTransactionRow, ...]:
+    """明细页：按（采购日期, 单据, 供应商, 分类）聚成一行，按日期升序。
+
+    一张发票跨两个分类就是两行——E04 的明细页本来就是「每个科目一行」的会计软件
+    导出。手工录入的记录没有单据，于是同一天同一来源同一分类聚成一行。
+    """
+    groups: dict[tuple[Any, ...], dict[str, Any]] = {}
+    for purchase in rows:
+        line = purchase.invoice_line
+        invoice = line.invoice if line is not None else None
+        key = _category_key(purchase)
+        group_key = (
+            purchase.purchase_date,
+            invoice.id if invoice is not None else None,
+            purchase.source_name or "",
+            key,
+        )
+        group = groups.get(group_key)
+        if group is None:
+            category = (
+                purchase.food_item.category
+                if key is not None and purchase.food_item is not None
+                else None
+            )
+            group = {
+                "purchase_date": purchase.purchase_date,
+                "invoice_id": invoice.id if invoice is not None else None,
+                "invoice_number": invoice.invoice_number if invoice is not None else None,
+                "source_name": purchase.source_name,
+                "kind": category.kind if category is not None else None,
+                "name": category.name if category is not None else None,
+                "name_zh": category.name_zh if category is not None else None,
+                "line_count": 0,
+                "amount": Decimal(0),
+            }
+            groups[group_key] = group
+        group["line_count"] += 1
+        group["amount"] += purchase.line_amount
+
+    ordered = sorted(
+        groups.values(),
+        key=lambda group: (
+            group["purchase_date"],
+            group["invoice_id"] or 0,
+            group["name"] or "",
+        ),
+    )
+    return tuple(
+        ExpenseTransactionRow(
+            purchase_date=group["purchase_date"],
+            invoice_id=group["invoice_id"],
+            invoice_number=group["invoice_number"],
+            source_name=group["source_name"],
+            kind=group["kind"],
+            category_name=group["name"],
+            category_name_zh=group["name_zh"],
+            line_count=group["line_count"],
+            amount=group["amount"],
+            transaction_kind=(
+                TRANSACTION_KIND_CREDIT if group["amount"] < 0 else TRANSACTION_KIND_BILL
+            ),
+        )
+        for group in ordered
+    )
 
 
 # --- 服务 -------------------------------------------------------------------
@@ -660,6 +1029,185 @@ class PurchaseService:
             if len(rows) > 10000:
                 raise ValidationError("一次最多导出 10000 条采购明细，请减少勾选的单据。")
             return tuple(PurchaseView.of(row) for row in rows)
+
+    # --- 按类别费用报表（E04 版式）---
+
+    def expense_report(
+        self, month_from: Any, month_to: Any, *, currency: Any = None
+    ) -> ExpenseReport:
+        """把一段月份区间内已入账的采购，按「类别 × 月」摊开，并给出可对回单据的明细。
+
+        口径（每一条都有既有先例，不是这一轮新发明的）：
+
+        - **只统计已入账的采购记录**，不含待确认的草稿行（它们还不在 `purchases` 里）
+          与已作废的记录。
+        - **调整行单列一桶**，不混进任何分类（步骤 10 收口面板同一条）。
+        - **不同币种不相加**：窗口内有多种币种且调用方没指定时报 400 并列出可选值
+          （步骤 09 同一条）。
+        - **没有采购日期的记录一条都进不来**，条数单独报出。
+        - **触顶报错不截断**：少了尾巴的总额看起来完全像个正常数字。
+        """
+        start, end, periods = self._require_month_window(month_from, month_to)
+
+        with self._database.unit_of_work() as session:
+            repository = PurchaseRepository(session)
+            rows = repository.for_expense_report(
+                date_from=start, date_to=end, limit=EXPENSE_REPORT_ROW_LIMIT + 1
+            )
+            if len(rows) > EXPENSE_REPORT_ROW_LIMIT:
+                raise ValidationError(
+                    f"这段区间内的采购记录超过 {EXPENSE_REPORT_ROW_LIMIT} 条，"
+                    "报表会算不全。请缩短月份区间后重试。",
+                    details={"field": "month_to", "max_rows": EXPENSE_REPORT_ROW_LIMIT},
+                )
+            available = tuple(sorted({row.currency for row in rows}))
+            chosen = self._require_report_currency(currency, available)
+            if chosen is not None:
+                rows = [row for row in rows if row.currency == chosen]
+            undated = repository.count_undated_in_window()
+
+        categories, adjustment, totals, grand_total = _summarize_by_category(rows, periods)
+        return ExpenseReport(
+            period_from=periods[0],
+            period_to=periods[-1],
+            periods=periods,
+            currency=chosen,
+            available_currencies=available,
+            categories=categories,
+            adjustment=adjustment,
+            totals=totals,
+            grand_total=grand_total,
+            transactions=_summarize_transactions(rows),
+            undated_count=undated,
+        )
+
+    # --- 每周进货成本报表（E03 版式）---
+
+    def weekly_cost_report(
+        self, date_from: Any, date_to: Any, *, currency: Any = None
+    ) -> WeeklyCostReport:
+        """把一段日期区间内已入账的采购，按「分类 × 自然周」摊开。
+
+        口径与 `expense_report` **逐条相同**（同一个查询、同一套分桶、同一条
+        多币种与未填日期的处理），差别只有两处：
+
+        - **分桶键是周不是月**，周一到周日；
+        - **区间向外对齐到完整的自然周**。起止日落在周中时，那半周的钱要么整周都算、
+          要么悄悄消失一半——选前者，并把真正导出的周范围写在表头上，看得见。
+        """
+        weeks = self._require_week_window(date_from, date_to)
+        labels = tuple(week.label for week in weeks)
+
+        with self._database.unit_of_work() as session:
+            repository = PurchaseRepository(session)
+            rows = repository.for_expense_report(
+                date_from=weeks[0].start,
+                date_to=weeks[-1].end,
+                limit=EXPENSE_REPORT_ROW_LIMIT + 1,
+            )
+            if len(rows) > EXPENSE_REPORT_ROW_LIMIT:
+                raise ValidationError(
+                    f"这段区间内的采购记录超过 {EXPENSE_REPORT_ROW_LIMIT} 条，"
+                    "报表会算不全。请缩短日期区间后重试。",
+                    details={"field": "date_to", "max_rows": EXPENSE_REPORT_ROW_LIMIT},
+                )
+            available = tuple(sorted({row.currency for row in rows}))
+            chosen = self._require_report_currency(currency, available)
+            if chosen is not None:
+                rows = [row for row in rows if row.currency == chosen]
+            undated = repository.count_undated_in_window()
+
+        categories, adjustment, totals, grand_total = _summarize_by_category(
+            rows, labels, period_of=_week_of
+        )
+        return WeeklyCostReport(
+            weeks=weeks,
+            currency=chosen,
+            available_currencies=available,
+            categories=categories,
+            adjustment=adjustment,
+            food_totals=_kind_totals(categories, CATEGORY_KIND_FOOD, len(labels)),
+            supplies_totals=_kind_totals(categories, CATEGORY_KIND_SUPPLIES, len(labels)),
+            totals=totals,
+            grand_total=grand_total,
+            undated_count=undated,
+        )
+
+    @staticmethod
+    def _require_week_window(date_from: Any, date_to: Any) -> tuple[WeekSpan, ...]:
+        """把起止日期对齐成一串完整的自然周（周一–周日）。"""
+        start = _parse_day(date_from, field="date_from")
+        end = _parse_day(date_to, field="date_to")
+        if end < start:
+            raise ValidationError(
+                "起始日期不能晚于结束日期。", details={"field": "date_from"}
+            )
+        cursor = start - timedelta(days=start.weekday())
+        last = end + timedelta(days=6 - end.weekday())
+        weeks: list[WeekSpan] = []
+        while cursor <= last:
+            if len(weeks) >= WEEKLY_REPORT_MAX_WEEKS:
+                raise ValidationError(
+                    f"一次最多导出 {WEEKLY_REPORT_MAX_WEEKS} 周。",
+                    details={"field": "date_to", "max": WEEKLY_REPORT_MAX_WEEKS},
+                )
+            weeks.append(
+                WeekSpan(_week_of(cursor), cursor, cursor + timedelta(days=6))
+            )
+            cursor += timedelta(days=7)
+        return tuple(weeks)
+
+    @staticmethod
+    def _require_month_window(
+        month_from: Any, month_to: Any
+    ) -> tuple[date, date, tuple[str, ...]]:
+        """把 `YYYY-MM` 的起止月解析成（区间首日, 区间末日, 月份列）。
+
+        ⚠️ **只认 `YYYY-MM`，不认 `YYYY-M` 也不认日期**：`2026-9` 与 `2026-09-01`
+        都会被拒。报表的列名直接是这个字符串，放宽格式就会出现同一个月两种写法。
+        """
+        start = _parse_month(month_from, field="month_from")
+        end = _parse_month(month_to, field="month_to")
+        if end < start:
+            raise ValidationError(
+                "起始月不能晚于结束月。", details={"field": "month_from"}
+            )
+        periods: list[str] = []
+        cursor = start
+        while cursor <= end:
+            periods.append(f"{cursor.year:04d}-{cursor.month:02d}")
+            if len(periods) > EXPENSE_REPORT_MAX_MONTHS:
+                raise ValidationError(
+                    f"一次最多导出 {EXPENSE_REPORT_MAX_MONTHS} 个月。",
+                    details={"field": "month_to", "max": EXPENSE_REPORT_MAX_MONTHS},
+                )
+            cursor = _next_month(cursor)
+        return start, _last_day_of_month(end), tuple(periods)
+
+    @staticmethod
+    def _require_report_currency(
+        currency: Any, available: tuple[str, ...]
+    ) -> str | None:
+        """报表用哪种币种。**多币种时不猜**——与步骤 09 的 `_select_currency` 同一条。"""
+        if currency is not None:
+            if not isinstance(currency, str):
+                raise ValidationError(
+                    "currency 必须是字符串。", details={"field": "currency"}
+                )
+            token = currency.strip().upper()
+            if token not in CURRENCIES:
+                raise ValidationError(
+                    f"币种 {currency!r} 不在支持范围内，可选值：{', '.join(CURRENCIES)}。",
+                    details={"field": "currency", "allowed": list(CURRENCIES)},
+                )
+            return token
+        if len(available) <= 1:
+            return available[0] if available else None
+        raise ValidationError(
+            f"这段区间内有 {len(available)} 种币种（{', '.join(available)}），"
+            "不能相加成一个费用总额。请用 currency 指定一种——本轮不做汇率换算。",
+            details={"field": "currency", "available": list(available)},
+        )
 
     def list_revisions(self, purchase_id: int) -> list[PurchaseRevisionView]:
         with self._database.unit_of_work() as session:
@@ -1051,6 +1599,16 @@ __all__ = [
     "SEARCH_KINDS",
     "CURRENCIES",
     "DEFAULT_CURRENCY",
+    "EXPENSE_REPORT_MAX_MONTHS",
+    "EXPENSE_REPORT_ROW_LIMIT",
+    "WEEKLY_REPORT_MAX_WEEKS",
+    "WeekSpan",
+    "WeeklyCostReport",
+    "ExpenseCategoryRow",
+    "ExpenseReport",
+    "ExpenseTransactionRow",
+    "TRANSACTION_KIND_BILL",
+    "TRANSACTION_KIND_CREDIT",
     "ENTRY_SOURCES",
     "ENTRY_SOURCE_MANUAL",
     "PACKAGING_UNIT_SYNONYMS",
