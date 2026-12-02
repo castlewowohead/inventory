@@ -27,5 +27,6 @@ npm run dev:h5
 
 - [结构说明](backend/docs/struct.md)
 - [服务器部署](backend/docs/deploy.md)
+- [手机访问](backend/docs/mobile_test.md)
 
 本仓库不包含本机 `.env`、数据库、上传原件和真实单据样本。
