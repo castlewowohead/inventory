@@ -297,6 +297,26 @@ export function recognitionNote(item: IntakeItem): string {
   return notes.join('；')
 }
 
+/**
+ * 这张纸**读不出来**的那几样：人不补，系统就只能空着。
+ *
+ * ⚠️ 与接口上的 `missing=` 不是一回事：那个筛的是「人还没定」，而**绝大多数卡片
+ * 一开始都没人定**（识别只给候选）。这里要的是另一件事——识别已经跑完了，而这一
+ * 维度连一条候选都没读出来。这种页等再久也不会自己变好，只能由人看着原件填。
+ *
+ * 识别还没跑到（`null` / `pending`）的页**不算**：它还没轮到，不是读不出来。
+ */
+export function unreadableFields(item: IntakeItem): ('purchase_date' | 'source_name')[] {
+  const reading = item.recognition.status
+  if (reading !== 'done' && reading !== 'failed') return []
+  const fields: ('purchase_date' | 'source_name')[] = []
+  const read = (field: 'purchase_date' | 'source_name') =>
+    item.candidates.some((candidate) => candidate.field === field && candidate.value)
+  if (item.decided_purchase_date === null && !read('purchase_date')) fields.push('purchase_date')
+  if (item.decided_source_name === null && !read('source_name')) fields.push('source_name')
+  return fields
+}
+
 /** 「演示识别结果」 belongs on anything a fake OCR produced. */
 export function isDemoReading(item: IntakeItem): boolean {
   return item.recognition.is_fake === true

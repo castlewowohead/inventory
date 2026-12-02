@@ -23,10 +23,14 @@ from sqlalchemy import text
 from src.db import Database
 from src.errors import ConflictError, NotFoundError, ValidationError
 from src.errors import AmountMismatchError
-from src.services.ingredients import PACKAGING_UNITS, FoodItemView, IngredientService
-from src.services.purchases import (
-    AMOUNT_TOLERANCE,
+from src.services.catalog.ingredients import (
     PACKAGING_UNIT_SYNONYMS,
+    PACKAGING_UNITS,
+    FoodItemView,
+    IngredientService,
+)
+from src.services.purchasing.purchases import (
+    AMOUNT_TOLERANCE,
     PurchaseService,
     format_decimal,
     format_money,
@@ -777,10 +781,10 @@ def test_no_normalized_price_is_produced(
 
 
 def test_recording_path_does_not_depend_on_the_units_module() -> None:
-    """录入路径不换算：`services/purchases.py` 不依赖步骤 09 的换算层。
+    """录入路径不换算：`services/purchasing/purchases.py` 不依赖步骤 09 的换算层。
 
     ⚠️ 这条用例**换过一次判据**。步骤 04—08 期间它断言的是
-    `import src.services.units` 抛 `ModuleNotFoundError`（那时换算还不该存在）；
+    `import src.services.catalog.units` 抛 `ModuleNotFoundError`（那时换算还不该存在）；
     步骤 09 把该模块建起来之后，原判据只能证明"文件还没写"，证不了它要守的那件事。
 
     要守的事没变：**采购记录的存取与换算无关**。原始数量、单位与金额是人工复核过
@@ -788,7 +792,7 @@ def test_recording_path_does_not_depend_on_the_units_module() -> None:
     出现"存进去的数被换算改过一次"这种无法追溯的情况。所以判据改成"录入模块的
     导入里没有 units"。
     """
-    import src.services.purchases as purchases_module
+    import src.services.purchasing.purchases as purchases_module
 
     source = Path(purchases_module.__file__).read_text(encoding="utf-8")
     import_lines = [

@@ -26,21 +26,23 @@
 ⚠️ **`/api/food-items` 与 `/api/food-items/suggest` 刻意是两个接口**，不是一个
 接口加开关。前者是食材库那一页（分页、稳定排序、找确定的某一条然后改它或删它），
 后者是选食材那一屏（容忍缩写、带命中理由、不分页）。理由写在
-`src/services/suggestions.py` 的模块文档里。
+`src/services/catalog/suggestions.py` 的模块文档里。
 """
 
 from __future__ import annotations
 
 from flask import Blueprint, Response, current_app, jsonify, request
 
-from src.api.schemas import (
+from src.api.schemas.catalog import (
     category_payload,
-    field,
     food_item_page_payload,
     food_item_payload,
     food_item_suggestions_payload,
-    json_object,
     merge_plan_payload,
+)
+from src.api.schemas.request import (
+    field,
+    json_object,
     query_bool,
     query_int,
     query_text,
@@ -49,9 +51,9 @@ from src.api.schemas import (
     require_present,
 )
 from src.factory import get_database
-from src.services.ingredients import DEFAULT_LIMIT, IngredientService
-from src.services.merging import MergeService
-from src.services.suggestions import DEFAULT_SUGGEST_LIMIT, SuggestionService
+from src.services.catalog.ingredients import DEFAULT_LIMIT, IngredientService
+from src.services.catalog.merging import MergeService
+from src.services.catalog.suggestions import DEFAULT_SUGGEST_LIMIT, SuggestionService
 
 ingredients_bp = Blueprint("ingredients", __name__, url_prefix="/api")
 
@@ -68,13 +70,13 @@ def service() -> IngredientService:
 
 def merges() -> MergeService:
     """步骤 10.3 的合并服务。同样与 `service()` 分开：合并要判断两个基础单位是不是
-    同一类计量，那是 `services/units.py` 的事，而它 import 词表模块。"""
+    同一类计量，那是 `services/catalog/units.py` 的事，而它 import 词表模块。"""
     return MergeService(get_database(current_app))
 
 
 def suggestions() -> SuggestionService:
     """步骤 10 的建议服务。与 `service()` 分开是因为依赖方向：建议依赖词表，
-    词表不依赖建议（见 `src/services/suggestions.py`）。"""
+    词表不依赖建议（见 `src/services/catalog/suggestions.py`）。"""
     return SuggestionService(get_database(current_app))
 
 

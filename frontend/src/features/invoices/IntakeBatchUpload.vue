@@ -214,7 +214,11 @@ onUnmounted(() => { stopped = true; stopGuard(); active?.abort(); if (poll) clea
         <!-- 主按钮是「开始填表」（2026-11-24 反馈，第 22 节）：文件传完了之后，这一页上
              要做的下一件事就是它；「继续选择文件」退成白色。App 的相机独占补充入口。
              原来那个名字「按日期和商家整理」
-             说的是下一页叫什么，不是点它要干什么。 -->
+             说的是下一页叫什么，不是点它要干什么。
+
+             ⚠️ 2026-12-02 起它**自己就是「开始识别」**：进整理页时日期和商家已经在读，
+             整理页会罩一层「正在自动分类」。以前点完还要在整理页再找一次
+             「开始/继续识别」，而那一步本来就没有第二种选择。 -->
         <button v-if="canShoot" class="ui-button secondary" :disabled="!canUpload || running || tableKey !== null" @click="shoot">再拍一张</button>
         <button v-if="canChooseFiles" class="ui-button secondary" :disabled="!canUpload || running || tableKey !== null" @click="choose">继续选择文件</button>
         <button class="ui-button" :disabled="running || tableKey !== null" @click="emit('organize', batch.id)">开始填表</button>

@@ -1,5 +1,7 @@
 # 多文件录入开发计划：按采购日期与商家整理
 
+> **2026-12-02 结构调整**：本文描述需求，其中提到的后端模块路径是提出需求时的写法。`src/services/` 与 `src/repositories/` 现已按 feature 分成子包，M02—M08 的模块都在`services/intake/` 与 `repositories/intake/` 下，`intake_` 前缀已去掉。同日 `src/api/schemas.py` 拆成了 `src/api/schemas/` 包，M02—M08 的响应序列化都在 `api/schemas/intake.py` 里。当前结构见 `struct.md`。
+
 > 2026-11-21 方案稿，供开发前审核。范围覆盖前端与后端；本文是计划，不表示功能已经实现。现有单据审核、采购确认和价格历史规则仍以 `imp_notes.md`、`stru_dev.md`、`struct.md`、`backend/README.md` 及代码为准。实施中的决定和验收结果按现有约定追加到 `impl_record.md`。
 
 ## 1. 本次要解决的问题与已确定的产品决定

@@ -15,7 +15,7 @@ from sqlalchemy.exc import IntegrityError
 
 from src.db import Database
 from src.models import ExtractionJob
-from src.repositories.invoices import InvoiceFileRepository
+from src.repositories.invoicing.invoices import InvoiceFileRepository
 
 
 def _upload(client: FlaskClient) -> dict:

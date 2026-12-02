@@ -25,7 +25,7 @@ pypdf 做本地计算——把它放进 `integrations/` 会让「哪些模块会
   会混进表头带。
 
 本包**不做**业务判断：不决定某个值能不能预填、不决定某行能不能确认，
-那些属于 `services/extraction.py` 与步骤 05 的审核规则。
+那些属于 `services/invoicing/extraction.py` 与步骤 05 的审核规则。
 """
 
 from __future__ import annotations

@@ -14,7 +14,7 @@ from sqlalchemy import text
 
 from src.db import Database
 from src.errors import ConflictError, NotFoundError, ValidationError
-from src.services.ingredients import (
+from src.services.catalog.ingredients import (
     BASE_UNITS,
     IngredientService,
     build_search_text,

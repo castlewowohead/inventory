@@ -16,7 +16,7 @@ import io
 
 from flask.testing import FlaskClient
 
-from src.services.intake import IntakeService
+from src.services.intake.batches import IntakeService
 from tests.test_intake_recognition import (
     INVOICE_PAGE,
     SECOND_PAGE,

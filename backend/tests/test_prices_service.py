@@ -20,10 +20,10 @@ from decimal import Decimal
 import pytest
 
 from src.errors import NotFoundError, ValidationError
-from src.services import prices as prices_module
-from src.services.ingredients import FoodItemView, IngredientService
-from src.services.invoices import ConfirmOption, UploadedFile
-from src.services.prices import (
+from src.services.purchasing import prices as prices_module
+from src.services.catalog.ingredients import FoodItemView, IngredientService
+from src.services.invoicing.invoices import ConfirmOption, UploadedFile
+from src.services.purchasing.prices import (
     COMPARISON_AVAILABLE,
     COMPARISON_BASE_PRICE_IS_ZERO,
     COMPARISON_NO_BASE_DATA,
@@ -41,7 +41,7 @@ from src.services.prices import (
     comparable_weeks,
     week_start,
 )
-from src.services.purchases import PurchaseService
+from src.services.purchasing.purchases import PurchaseService
 
 # --- 夹具与小工具 -----------------------------------------------------------
 

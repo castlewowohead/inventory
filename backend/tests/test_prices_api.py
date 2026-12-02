@@ -16,7 +16,7 @@ from typing import Any
 import pytest
 from flask.testing import FlaskClient
 
-from src.services.prices import month_start, previous_month_start, week_start
+from src.services.purchasing.prices import month_start, previous_month_start, week_start
 
 
 def this_month_day_one() -> str:

@@ -14,11 +14,11 @@ from __future__ import annotations
 import pytest
 
 from src.errors import ConflictError
-from src.services.ingredients import (
+from src.services.catalog.ingredients import (
     UNCATEGORIZED_NAME_NORMALIZED,
     IngredientService,
 )
-from src.services.matching import (
+from src.services.catalog.matching import (
     Keywords,
     extract_keywords,
     guess_category_key,

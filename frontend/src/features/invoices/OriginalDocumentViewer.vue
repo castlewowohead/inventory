@@ -37,7 +37,14 @@ const props = withDefaults(defineProps<{
   focus: { fileId: number | null; page: number | null } | null
   /** False while the narrow layout shows the form instead. */
   visible: boolean
-}>(), { invoiceId: null, eyebrow: '单据原件' })
+  /**
+   * 整张铺开，不在自己这一格里滚动。
+   *
+   * 填写页要的是**固定高度**：原件和表单并排，原件自己滚，表单不动。已完成的
+   * 回执没有表单可对照，那一格里再滚一遍就是白滚——人要的是一眼看完整张单。
+   */
+  fitContent?: boolean
+}>(), { invoiceId: null, eyebrow: '单据原件', fitContent: false })
 
 /**
  * Only an invoice file is read through the invoice endpoint; a batch content
@@ -294,7 +301,7 @@ defineExpose({ reload: render })
 </script>
 
 <template>
-  <view class="viewer">
+  <view class="viewer" :class="{ fit: fitContent }">
     <view class="viewer-head">
       <view class="head-text">
         <text class="eyebrow">{{ eyebrow }}</text>
@@ -331,7 +338,8 @@ defineExpose({ reload: render })
       <button v-if="current && (!reviewPages || reviewPages.length === pageCount)" class="ui-button secondary small" @click="downloadCurrent">下载原件</button>
     </view>
 
-    <scroll-view class="canvas" scroll-x scroll-y :scroll-top="scrollTop" :scroll-left="scrollLeft"
+    <scroll-view class="canvas" :class="{ fit: fitContent }" scroll-x :scroll-y="!fitContent"
+      :scroll-top="scrollTop" :scroll-left="scrollLeft"
       :scroll-with-animation="false" @scroll="rememberScroll">
       <view v-if="state === 'loading'" class="canvas-state" role="status" aria-live="polite">正在读取原件…</view>
       <view v-else-if="state === 'empty'" class="canvas-state">这张单据上没有文件，没有原件可看。</view>
@@ -372,6 +380,11 @@ defineExpose({ reload: render })
    plan sets 44×44 as the tap-target goal. Only the type and padding shrink. */
 .ui-button.small { min-height: 44px; min-width: 64px; padding: 6px 10px; font-size: 13px; font-weight: 500; }
 .canvas { flex: 1; min-height: 320px; background: #eaece6; border-top: 1px solid var(--line); }
+/* 整张铺开：自己不再是一个定高的滚动格子，由它撑开外面那一块。
+   `height` 盖掉 uni-scroll-view 自带的 `height: 100%`——父级没有确定高度时，
+   那条规则会让它塌成 0。 */
+.viewer.fit { height: auto; }
+.canvas.fit { flex: none; height: auto; min-height: 0; }
 .canvas-state { min-height: 320px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px; padding: 28px; text-align: center; }
 .unavailable-title { font-size: 15px; font-weight: 650; }
 .paper { display: block; }

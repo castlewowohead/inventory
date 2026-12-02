@@ -72,7 +72,7 @@ import mimetypes
 
 from flask import Blueprint, Response, current_app, jsonify, request, send_file
 
-from src.api.schemas import (
+from src.api.schemas.intake import (
     intake_alias_payload,
     intake_batch_payload,
     intake_file_payload,
@@ -84,6 +84,8 @@ from src.api.schemas import (
     intake_source_memory_payload,
     intake_suggestion_run_payload,
     intake_upload_payload,
+)
+from src.api.schemas.request import (
     json_object,
     query_bool,
     query_int,
@@ -95,13 +97,13 @@ from src.factory import (
     build_intake_suggestion_service,
     get_database,
 )
-from src.services.intake import IntakeService
-from src.services.intake_ingest import IntakeIngestService
-from src.services.intake_moves import IntakeMoveService
-from src.services.intake_recognition import IntakeRecognitionService
-from src.services.intake_reviews import IntakeReviewService
-from src.services.intake_suggestions import IntakeSuggestionService
-from src.services.invoices import UploadedFile
+from src.services.intake.batches import IntakeService
+from src.services.intake.ingest import IntakeIngestService
+from src.services.intake.moves import IntakeMoveService
+from src.services.intake.recognition import IntakeRecognitionService
+from src.services.intake.reviews import IntakeReviewService
+from src.services.intake.suggestions import IntakeSuggestionService
+from src.services.invoicing.invoices import UploadedFile
 
 intake_bp = Blueprint("intake", __name__, url_prefix="/api/intake-batches")
 

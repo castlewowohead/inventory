@@ -19,7 +19,7 @@ from alembic.script import ScriptDirectory
 from src.config import BASE_DIR
 from src.db import Database, check_sqlite_foreign_keys, set_sqlite_foreign_keys
 from src.models import Base
-from src.services.matching import UNCATEGORIZED_NAME_NORMALIZED
+from src.services.catalog.matching import UNCATEGORIZED_NAME_NORMALIZED
 
 ALEMBIC_INI = BASE_DIR / "alembic.ini"
 VERSIONS_DIR = BASE_DIR / "migrations" / "versions"

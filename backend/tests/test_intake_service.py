@@ -42,7 +42,7 @@ from src.models import (
     IntakeFile,
     IntakeItem,
 )
-from src.services.intake import (
+from src.services.intake.batches import (
     BATCH_STATUS_CLOSED,
     BATCH_STATUS_DISCARDED,
     BATCH_STATUS_OPEN,
@@ -50,9 +50,9 @@ from src.services.intake import (
     IntakeService,
     RegisteredFile,
 )
-from src.services.invoices import InvoiceService, UploadedFile
-from src.services.purchases import PurchaseService
-from src.services.spreadsheets import SpreadsheetService
+from src.services.invoicing.invoices import InvoiceService, UploadedFile
+from src.services.purchasing.purchases import PurchaseService
+from src.services.spreadsheets.service import SpreadsheetService
 
 
 def digest_of(label: str) -> str:

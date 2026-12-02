@@ -14,19 +14,19 @@ from decimal import Decimal
 import pytest
 
 from src.errors import ConflictError, NotFoundError, ValidationError
-from src.services.ingredients import IngredientService
-from src.services.invoices import ConfirmOption, InvoiceService, UploadedFile
-from src.services.matching import REASON_MERGED_FROM
-from src.services.merging import (
+from src.services.catalog.ingredients import IngredientService
+from src.services.invoicing.invoices import ConfirmOption, InvoiceService, UploadedFile
+from src.services.catalog.matching import REASON_MERGED_FROM
+from src.services.catalog.merging import (
     BLOCK_INCOMPATIBLE_BASE_UNIT,
     BLOCK_PACK_SPEC_CONFLICT,
     BLOCK_SELF_MERGE,
     MAX_MERGE_SOURCES,
     MergeService,
 )
-from src.services.prices import PriceService
-from src.services.purchases import PurchaseService
-from src.services.suggestions import SuggestionService
+from src.services.purchasing.prices import PriceService
+from src.services.purchasing.purchases import PurchaseService
+from src.services.catalog.suggestions import SuggestionService
 
 MEAT = 1
 OILS = 7

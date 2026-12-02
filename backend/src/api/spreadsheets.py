@@ -5,13 +5,14 @@ import json
 
 from flask import Blueprint, current_app, jsonify, request, send_file
 
-from src.api.schemas import invoice_payload, json_object, query_int, reject_unknown_fields
+from src.api.schemas.invoicing import invoice_payload
+from src.api.schemas.request import json_object, query_int, reject_unknown_fields
 from src.errors import ValidationError
 from src.factory import get_config, get_database, get_file_storage, get_recognizer
-from src.services.invoices import InvoiceService, UploadedFile
-from src.services.purchases import PurchaseService
-from src.services.spreadsheets import SpreadsheetService, template
-from src.services.intake_spreadsheets import IntakeSpreadsheetService
+from src.services.invoicing.invoices import InvoiceService, UploadedFile
+from src.services.purchasing.purchases import PurchaseService
+from src.services.spreadsheets.service import SpreadsheetService, template
+from src.services.intake.spreadsheets import IntakeSpreadsheetService
 
 spreadsheets_bp = Blueprint("spreadsheets", __name__, url_prefix="/api")
 

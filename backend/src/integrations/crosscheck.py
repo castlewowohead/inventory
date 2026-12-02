@@ -17,7 +17,7 @@
 ⚠️ TangFa p07 的单价纸面写作 `5 85`（即 5.85），`qwen-vl-ocr` 与 `qwen3.5-ocr`
 **都报成 `185`**——两个模型一致，而且一致地错，差 20 倍量级。所以「多模型一致」
 只是**预填的必要条件**，预填出来的值仍然带着「未经人工确认」的标记，而且手写件
-一律不预填（`services/extraction.py` 的 08.3h）。
+一律不预填（`services/invoicing/extraction.py` 的 08.3h）。
 
 ### 分歧率本身就是信息
 
@@ -33,7 +33,7 @@
 多出来的空行是看得见的噪声，漏掉的一行是看不见的损失。
 
 至于「模型凭空多报行」（`qwen-vl-ocr` 把印着 15 个行格的空表填满那次），
-挡它的是 `documents.grid` 的**行容量上限**，在 `services/extraction.py` 里施加，
+挡它的是 `documents.grid` 的**行容量上限**，在 `services/invoicing/extraction.py` 里施加，
 不在这里——那是一个可以逐像素复核的硬事实，比两个模型互相比对更可靠。
 """
 

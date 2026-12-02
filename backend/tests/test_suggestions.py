@@ -11,8 +11,8 @@ from datetime import date, timedelta
 import pytest
 
 from src.errors import ValidationError
-from src.services.ingredients import IngredientService
-from src.services.matching import (
+from src.services.catalog.ingredients import IngredientService
+from src.services.catalog.matching import (
     REASON_CONTAINS,
     REASON_EXACT,
     REASON_FREQUENT,
@@ -20,8 +20,8 @@ from src.services.matching import (
     REASON_PREFIX,
     REASON_RECENT,
 )
-from src.services.purchases import PurchaseService
-from src.services.suggestions import FREQUENT_WINDOW_DAYS, SuggestionService
+from src.services.purchasing.purchases import PurchaseService
+from src.services.catalog.suggestions import FREQUENT_WINDOW_DAYS, SuggestionService
 
 MEAT = 1
 VEGETABLES = 3

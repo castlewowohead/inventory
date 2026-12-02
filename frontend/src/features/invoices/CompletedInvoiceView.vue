@@ -188,7 +188,7 @@ async function reopenForEditing() {
       </view>
 
       <view v-if="originalExpanded && fileCount && invoice.entry_source !== 'import'" class="inline-original">
-        <OriginalDocumentViewer :invoice-id="invoice.id" :files="invoice.files" :sources="invoice.intake_sources" :is-fake="invoice.recognition.is_fake" :focus="null" :visible="originalExpanded" />
+        <OriginalDocumentViewer :invoice-id="invoice.id" :files="invoice.files" :sources="invoice.intake_sources" :is-fake="invoice.recognition.is_fake" :focus="null" :visible="originalExpanded" fit-content />
       </view>
 
       <view v-if="originalExpanded && invoice.entry_source === 'import' && fileCount" class="import-files">
@@ -275,7 +275,9 @@ async function reopenForEditing() {
 .summary-bar { display: flex; align-items: center; flex-wrap: wrap; gap: 10px 28px; min-height: 60px; padding: 10px 36px; background: #edf5ed; color: var(--ink); font-size: 15px; }
 .summary-bar strong { font-size: 18px; }
 .original-button { margin: 0 0 0 auto; padding: 8px 0; border: 0; background: transparent; color: var(--green); font-size: 16px; font-weight: 700; cursor: pointer; }
-.inline-original { height: min(72vh, 760px); min-height: 420px; margin: 20px 36px 0; overflow: hidden; border: 1px solid var(--line); border-radius: 8px; }
+/* 不设高度：原件整张铺在回执里，跟着页面一起滚。原来这里是 min(72vh, 760px)，
+   于是一张立着的收据只能露出上面三分之一，想看下半张要先在这个小格子里滚一遍。 */
+.inline-original { margin: 20px 36px 0; overflow: hidden; border: 1px solid var(--line); border-radius: 8px; }
 .import-files { display: flex; flex-wrap: wrap; gap: 8px; padding: 20px 36px 0; }
 .import-files .ui-button { max-width: 100%; overflow-wrap: anywhere; }
 .reconciliation-alert, .revision-note, .load-error { margin: 20px 36px 0; padding: 11px 14px; border-radius: 7px; background: #fff4df; color: #704007; font-size: 14px; line-height: 1.5; }
@@ -314,7 +316,7 @@ async function reopenForEditing() {
   .badges { justify-content: flex-start; margin: 0 0 4px; }
   .summary-bar { padding: 12px 20px; gap: 8px 17px; }
   .original-button { margin-left: 0; }
-  .inline-original { height: min(62vh, 620px); min-height: 380px; margin: 16px 20px 0; }
+  .inline-original { margin: 16px 20px 0; }
   .items-heading { padding: 24px 20px 12px; }
   .table-head { display: none; }
   .item-list { padding: 0 20px; }

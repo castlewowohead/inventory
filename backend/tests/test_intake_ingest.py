@@ -29,8 +29,8 @@ from src.models import (
     INTAKE_FILE_STATUS_READY,
     INTAKE_ITEM_KIND_PAGE,
 )
-from src.services.intake import IntakeService
-from src.services.intake_ingest import (
+from src.services.intake.batches import IntakeService
+from src.services.intake.ingest import (
     ERROR_BYTES_MISSING,
     ERROR_CONTENT_UNSUPPORTED,
     ERROR_IMAGE_UNREADABLE,
@@ -42,7 +42,7 @@ from src.services.intake_ingest import (
     IntakeIngestService,
     PageSource,
 )
-from src.services.invoices import InvoiceService, UploadedFile
+from src.services.invoicing.invoices import InvoiceService, UploadedFile
 
 
 # --- 合成样本 ---------------------------------------------------------------

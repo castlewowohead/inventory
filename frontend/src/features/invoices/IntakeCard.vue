@@ -65,6 +65,14 @@ const emit = defineEmits<{
    * 人工决定压过纸面候选，而卡片上以前只有「移到…」（它连日期一起要）。
    */
   editSource: []
+  /**
+   * 只改这一张的日期（2026-12-02 反馈）。
+   *
+   * ⚠️ 「只定了商家，还缺日期」那一组**没有日期可改**：组头上只有「修改商家」，
+   * 而卡片上原来唯一能写日期的路是「移到…」，它连商家一起要。于是一张读不出
+   * 日期的纸在这一页上无路可走。它和 `editSource` 是一对，所以并排站。
+   */
+  editDate: []
 }>()
 
 const decided = computed(() => decidedOf(props.item))
@@ -184,6 +192,11 @@ onUnmounted(() => detachGrip())
         <button v-if="form && form.action === 'refill'" class="ui-button ghost source"
           :aria-label="`查看 ${item.original_name} ${cardLocation(item)} 的单据`"
           @click.stop="emit('resume')">查看单据</button>
+        <!-- 改日期在改商家左边：缺日期的那一组组头上只有「修改商家」，这张卡片
+             自己得有一条写日期的路（2026-12-02 反馈）。 -->
+        <button v-if="!handedOff" class="ui-button ghost source"
+          :aria-label="`修改 ${item.original_name} ${cardLocation(item)} 的日期`"
+          @click.stop="emit('editDate')">改日期</button>
         <!-- 只改这一张的商家。放在卡片上而不是「更多」里：组上的「修改商家」一眼
              看得见，单张的那条路不该比它深一层（同第 13 节 ② 的理由）。 -->
         <button v-if="!handedOff" class="ui-button ghost source"

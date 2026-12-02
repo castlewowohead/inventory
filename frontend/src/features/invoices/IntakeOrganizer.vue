@@ -53,24 +53,32 @@ import OriginalDocumentViewer from './OriginalDocumentViewer.vue'
 import {
   alreadyThere, bucketKey, buildBoard, cardLocation, dropKey, handoffProblem, isHandedOff,
   isIsoDate, knownSourceOf, monthDayLabel, paperSourceOf, parseDropKey, recognitionNote,
-  sameSource, suggestionsOf, yearLabel,
+  sameSource, suggestionsOf, unreadableFields, yearLabel,
   zoneAction, zoneLabel, zoneTarget,
   type BoardTarget, type DropZone
 } from './intakeBoard'
 
-const props = withDefaults(defineProps<{ batchId?: number | null; active?: boolean }>(), { batchId: null, active: true })
+/**
+ * `autoRecognize` 是上传页「开始填表」按下的那一次：每按一次加一，整理页一打开
+ * 就自己开始识别（2026-12-02 反馈）。它是计数而不是布尔，因为同一个批次可能在
+ * 上传页和整理页之间来回走好几趟，布尔说不出「这是新的一次请求」。
+ */
+const props = withDefaults(defineProps<{ batchId?: number | null; active?: boolean; autoRecognize?: number }>(), { batchId: null, active: true, autoRecognize: 0 })
 const emit = defineEmits<{
   upload: []; ledger: []; opened: [id: number]; review: [invoiceIds: number[]]; finished: []
 }>()
 
 /** How many cards one page of a bucket holds. 加载更多 asks for the next page. */
 const PAGE_SIZE = 20
-/** Show individual cards immediately when the board is small enough to scan. */
-const AUTO_OPEN_MAX_GROUPS = 12
-const AUTO_OPEN_MAX_ITEMS = 30
 /** Groups per request; a batch with more than this many groups keeps paging. */
 const GROUP_PAGE = 100
 const MAX_GROUPS = 300
+/**
+ * 一次驱动识别队列读几页。与后端的 `RECOGNITION_WORKERS` 对齐：那几页在服务端是
+ * **同时读**的，所以一次要够它们一起跑；要一页一页地问，并发就白给了。
+ * 它也是遮罩的时长——第一轮读完就放人进来，所以不能太大。
+ */
+const RECOGNIZE_CHUNK = 4
 
 interface Bucket {
   items: IntakeItem[]
@@ -99,6 +107,19 @@ const notice = ref('')
 const moving = ref(false)
 const processing = ref(false)
 const recognizing = ref(false)
+/** 自动这一趟在等后台切页：识别要读的那几页还没切出来。 */
+const splitting = ref(false)
+/**
+ * 遮罩只罩到**第一批读完**为止，不是罩到整批读完。
+ *
+ * ⚠️ 这一条是 2026-12-02 反馈的落点：单页 10—18 秒是远端模型的时间，十几页就是
+ * 三四分钟。全程锁页等于把这三四分钟原样摆在人面前；而第一批读完，右边已经有
+ * 几组可以动手了，剩下的页在后台一轮一轮读、自己补到板子上——这正是加遮罩之前
+ * 「感觉挺快」的那个样子。
+ */
+const blocking = ref(false)
+/** 这一轮识别已经读完几项——**数出来的那个数**，不是编的百分比（同后端 README 5.6）。 */
+const recognizedCount = ref(0)
 const lastMove = ref<{ id: number; text: string } | null>(null)
 const failed = ref<{ key: string; zone: DropZone; items: IntakeItem[] } | null>(null)
 const preview = ref<IntakeItem | null>(null)
@@ -198,6 +219,15 @@ let poll: ReturnType<typeof setInterval> | null = null
 const board = computed(() => buildBoard(groups.value))
 const canMove = computed(() => batch.value?.status === 'open')
 /**
+ * 什么时候罩住整页：等切页、以及第一批页正在读。之后让人进来干活。
+ *
+ * ⚠️ `blocking` 后面**与 `recognizing` 相乘**，不是单看它自己（2026-12-02）：遮罩
+ * 说的是「正在读」，所以它不能活得比那次读更久。`recognize()` 任何一条提前返回
+ * 的路（批次换了、已经有一轮在跑、页面要走了）都因此不会把遮罩留在屏幕上——
+ * 这比「每条返回路上都记得清一次标志」可靠，漏一条就是一块撤不掉的遮罩。
+ */
+const busy = computed(() => splitting.value || (blocking.value && recognizing.value))
+/**
  * 还剩几项没填完——**问服务端的那个数**，不是数页面上的卡片。
  *
  * 整理页只加载展开了的那几组，一个收起来的组里还剩几项数不到，那样这个按钮会在
@@ -258,6 +288,62 @@ const knownSources = computed(() => {
 })
 const unsettledFiles = computed(() =>
   (batch.value?.files ?? []).filter((file) => file.status === 'pending' || file.status === 'failed'))
+
+/**
+ * 补填队列：**读完一页算一页**，读不出日期/商家的那张立刻排进来（2026-12-02）。
+ *
+ * ⚠️ 为什么要有这条队列：这些页等多久都不会自己变好——识别已经跑完了，纸上那一
+ * 格就是没读出来。后台还在读别的页，人这时候正好把它们补掉，两件事叠在一起走。
+ *
+ * 队列只进**没在填表**的页：已经送审的页要在填表页改分类，整理页动不了它。
+ */
+const fixQueue = ref<IntakeItem[]>([])
+/** 人点了「先不补了」。新来的页不再把它弹回来——那是打扰，不是提醒。 */
+const fixDismissed = ref(false)
+const fixOpen = ref(false)
+const fixDraft = ref<{ date: string; source: string }>({ date: '', source: '' })
+/** 格子里现在装的是哪一张卡片的值。换了卡片才重新取值，否则会冲掉正在打的字。 */
+let fixDraftFor: number | null = null
+/** 已经处理过的「开始填表」计数（见 `autoRecognizeIfAsked`）。声明放在这里，是因为
+ *  补填队列要用它判断「识别马上就要开始」，而那段代码在上面。 */
+let autoHandled = 0
+const fixSaving = ref(false)
+/**
+ * 人自己从卡片上点「改日期」挑的那一张（2026-12-02 反馈）。
+ *
+ * ⚠️ 它借的是补填队列**那一张面板**：对着原件填日期，和队列里做的是同一件事，
+ * 没有理由一个给整张原图、另一个给一个光秃秃的小对话框。区别只有两处：要填哪
+ * 几格是点的时候定的（队列里是「识别读不出来的那几格」），以及它不排队——填完
+ * 或取消就回到板子上。
+ */
+const fixPick = ref<{ item: IntakeItem; fields: ('purchase_date' | 'source_name')[] } | null>(null)
+const fixCurrent = computed(() => fixPick.value?.item ?? fixQueue.value[0] ?? null)
+const fixMissing = computed(() => fixPick.value
+  ? fixPick.value.fields
+  : (fixCurrent.value ? unreadableFields(fixCurrent.value) : []))
+/** 面板开着没有：队列开着，或者人自己挑了一张。 */
+const fixShown = computed(() => (fixOpen.value || fixPick.value !== null) && fixCurrent.value !== null)
+/** 面板上那一行大字：这张要你填什么。它是整页唯一的说明。 */
+const fixAsk = computed(() => {
+  // 自己点进来改一张已经有值的：说「改」才对得上他按的那个按钮。
+  const picked = fixPick.value
+  if (picked && picked.fields.length === 1) {
+    const date = picked.fields[0] === 'purchase_date'
+    const has = date ? picked.item.decided_purchase_date : picked.item.decided_source_name
+    return `请${has ? '修改' : '填写'}这张单据的${date ? '日期' : '商家'}`
+  }
+  if (fixMissing.value.length === 2) return '请填写这张单据的日期和商家'
+  if (fixMissing.value[0] === 'source_name') return '请填写这张单据的商家'
+  return '请填写这张单据的日期'
+})
+/** 这一张缺的那几格都填上了才算补完；只缺商家时不要求填日期，反之亦然。 */
+const fixReady = computed(() => {
+  const missing = fixMissing.value
+  if (!missing.length) return false
+  if (missing.includes('purchase_date') && !isIsoDate(fixDraft.value.date.trim())) return false
+  if (missing.includes('source_name') && !fixDraft.value.source.trim()) return false
+  return true
+})
 
 /**
  * ⚠️ Returns the bucket **read back out of the ref**, never the object that was
@@ -379,19 +465,26 @@ async function removeDateGroup() {
   finally { dateBusy.value = false }
 }
 
-/** Small boards expose their individual cards so a card can be dragged directly. */
+/**
+ * 每一组默认都是展开的，卡片直接露在外面。
+ *
+ * ⚠️ 原来只有小看板（≤12 组且 ≤30 项）才自动展开，再大一点就每组都要先点一下
+ * 「查看内容」（2026-12-02 反馈）。整理这件事要做的就是一张张看纸，收起来是
+ * 帮倒忙——而且组越多、纸越多，要点的次数越多，正好反了。「收起」按钮留着，
+ * 手动收起过的那几组仍然记着（`manuallyClosed`），刷新不会把它们弹回来。
+ *
+ * 代价是每次刷新按组各取一页（每页 20 张）：组多的时候请求也多，但都是小 JSON，
+ * 而且本来展开了就要取。
+ */
 async function reloadVisible() {
   const live = new Set(groups.value.map((group) =>
     bucketKey({ purchaseDate: group.purchase_date, sourceName: group.source_name })))
   expanded.value = expanded.value.filter((key) => live.has(key))
   const visibleGroups = groups.value.filter((group) =>
     group.purchase_date !== null || group.source_name !== null)
-  if (visibleGroups.length <= AUTO_OPEN_MAX_GROUPS
-    && visibleGroups.reduce((total, group) => total + group.item_count, 0) <= AUTO_OPEN_MAX_ITEMS) {
-    expanded.value = [...new Set([...expanded.value, ...visibleGroups
-      .map((group) => bucketKey({ purchaseDate: group.purchase_date, sourceName: group.source_name }))
-      .filter((key) => !manuallyClosed.has(key))])]
-  }
+  expanded.value = [...new Set([...expanded.value, ...visibleGroups
+    .map((group) => bucketKey({ purchaseDate: group.purchase_date, sourceName: group.source_name }))
+    .filter((key) => !manuallyClosed.has(key))])]
   const targets: BoardTarget[] = [PENDING]
   for (const group of groups.value) {
     const target = { purchaseDate: group.purchase_date, sourceName: group.source_name }
@@ -405,7 +498,8 @@ async function refresh(showSpinner = false) {
   if (showSpinner) loading.value = true
   try {
     const [current] = await Promise.all([
-      getIntakeBatch(batch.value.id), loadGroups(batch.value.id), loadFailedCount(batch.value.id)])
+      getIntakeBatch(batch.value.id), loadGroups(batch.value.id), loadFailedCount(batch.value.id),
+      reloadFixQueue(batch.value.id)])
     if (stopped) return
     batch.value = current
     await loadFallbackCounts(current)
@@ -425,7 +519,8 @@ async function boot() {
     if (stopped) return
     batch.value = opened
     emit('opened', opened.id)
-    await Promise.all([loadGroups(opened.id), loadFailedCount(opened.id), loadFallbackCounts(opened)])
+    await Promise.all([loadGroups(opened.id), loadFailedCount(opened.id), loadFallbackCounts(opened),
+      reloadFixQueue(opened.id)])
     await reloadVisible()
   } catch (reason) {
     if (reason instanceof ApiError && reason.status === 404 && props.batchId === null) batch.value = null
@@ -433,6 +528,7 @@ async function boot() {
   } finally {
     loading.value = false
   }
+  void autoRecognizeIfAsked()
 }
 
 /** Page splitting runs in the background, so a pending file is worth re-reading. */
@@ -449,26 +545,40 @@ async function process() {
   }
 }
 
-/** Recognition is an explicit action: scanned pages may be sent to the configured OCR provider. */
+/**
+ * Recognition sends scanned pages to the configured OCR provider. 它由两处发起：
+ * 上传页的「开始填表」（`autoRecognize`，进这一页就跑）和工具栏上的
+ * 「开始/继续识别」——后者留着，是因为自动那一趟会被关页面、断网打断，
+ * 失败项也要有地方重试。两条路跑的是同一个循环。
+ */
 async function recognize(retryFailed = false) {
-  if (!batch.value || recognizing.value) return
+  // 没跑起来就别留着遮罩（与 `busy` 那条乘法互为双保险）。
+  if (!batch.value || recognizing.value) { blocking.value = false; return }
   const batchId = batch.value.id
   recognizing.value = true
+  recognizedCount.value = 0
   notice.value = '正在读取日期和商家；扫描页可能需要几分钟。'
   try {
     let count = 0
     let failedCount = 0
     for (;;) {
-      const result = await recognizeIntakeBatch(batchId, retryFailed, retryFailed ? 50 : 1)
+      const result = await recognizeIntakeBatch(batchId, retryFailed, retryFailed ? 50 : RECOGNIZE_CHUNK)
       if (stopped || batch.value?.id !== batchId) return
       if (!result.results.length) break
       count += result.results.length
+      recognizedCount.value = count
       failedCount += result.results.filter((item) => item.outcome === 'failed').length
+      // 第一批读完就撤遮罩：右边已经有东西可以动手了，剩下的页继续在后台读。
+      blocking.value = false
+      // ⚠️ 一轮读一次板子，**不是一页读一次**。一次 refresh 是 12—13 个请求
+      // （2026-12-02 本机日志实测），一页一次时它们整整齐齐夹在两次模型调用之间，
+      // 而遮罩盖着的那一轮还没人看得见。
       await refresh()
       notice.value = `已读取 ${count} 项；可在右侧核对和修改建议分组。`
       // A failed item stays eligible for retry. Never retry it in a tight loop.
       if (retryFailed) break
     }
+    await refresh()
     notice.value = count
       ? `本次读取 ${count} 项${failedCount ? `，其中 ${failedCount} 项失败，可重试` : ''}。可在右侧核对和修改建议分组。`
       : '没有待识别的内容；已有建议会显示在右侧。'
@@ -476,7 +586,167 @@ async function recognize(retryFailed = false) {
     if (!stopped) error.value = errorMessage(reason)
   } finally {
     recognizing.value = false
+    // 出错、批次换掉、页面离开时也要把人放出来，不能把遮罩留在屏幕上。
+    blocking.value = false
   }
+}
+
+/**
+ * 重算补填队列。每读完一轮叫一次，所以它要**便宜**：只问「人还没定日期或商家」
+ * 的那些页（服务端筛掉大半），读不出来的判断在本地做——接口上的 `missing=` 回答
+ * 不了「识别有没有读出候选」。
+ *
+ * 已经在队列里的页保持原来的位置：一张卡片在人填着的时候跳到别处就填错了。
+ */
+async function reloadFixQueue(batchId: number) {
+  try {
+    const page = await getIntakeItems(batchId, 200, 0, { missing: 'any' })
+    if (stopped || batch.value?.id !== batchId) return
+    const waiting = page.items.filter((item) => !isHandedOff(item) && unreadableFields(item).length)
+    const order = new Map(fixQueue.value.map((item, index) => [item.id, index]))
+    fixQueue.value = waiting.sort((left, right) =>
+      (order.get(left.id) ?? Number.MAX_SAFE_INTEGER) - (order.get(right.id) ?? Number.MAX_SAFE_INTEGER))
+    if (!fixQueue.value.length) { fixOpen.value = false; return }
+    // 第一张排进来就弹出来——除非人已经说过「先不补了」，或者遮罩还盖着。
+    //
+    // ⚠️ `autoPending`：刚从上传页按着「开始填表」进来、识别**马上就要开始**时也
+    // 先不弹。那一刻 `boot` 已经读到上一轮留下的读不出的页，而遮罩还没升起来，
+    // 于是面板会先弹出来、再被遮罩盖住——2026-12-02 实际遇到的就是这一幕。
+    //
+    // 人正对着自己挑的那一张填（`fixPick`）时也不动：换走他手里的纸就是填错。
+    const autoPending = props.autoRecognize !== autoHandled
+    if (fixPick.value) return
+    if (!fixDismissed.value && !busy.value && !autoPending && canMove.value && !fixOpen.value) openFix()
+    else if (fixOpen.value) loadFixDraft()
+  } catch {
+    // 补填队列是帮忙的，读不到就安静退场：页头的「刷新」仍然能把它带回来。
+  }
+}
+
+/**
+ * 把手里这张卡片的现有值放进格子里。
+ *
+ * ⚠️ **同一张卡片不重放一次**：后台每读完一轮就 `refresh` 一次（十几秒一轮），
+ * 那时候人正一位一位地敲日期——重放等于每十几秒把他打的字清一遍。只有换了
+ * 卡片才重新取值。
+ */
+function loadFixDraft() {
+  const item = fixCurrent.value
+  if (item && fixDraftFor === item.id) return
+  fixDraftFor = item?.id ?? null
+  fixDraft.value = {
+    date: item?.decided_purchase_date ?? '',
+    source: item ? knownSourceOf(item) ?? '' : ''
+  }
+}
+
+function openFix() {
+  if (!fixQueue.value.length) return
+  fixDismissed.value = false
+  fixOpen.value = true
+  loadFixDraft()
+}
+
+function closeFix() {
+  // ⚠️ 取消一张**自己挑的**卡片不等于说「先不补了」：那会把识别读不出来的那一队
+  // 也一起按下去，而他根本没看过它们。
+  if (fixPick.value) {
+    fixPick.value = null
+    fixDraftFor = null
+    loadFixDraft()
+    return
+  }
+  fixOpen.value = false
+  fixDismissed.value = true
+}
+
+/** 这张先放着：排到队尾，不写任何决定（跳过不是「填错了也认」）。 */
+function skipFix() {
+  if (fixQueue.value.length < 2) { closeFix(); return }
+  fixQueue.value = [...fixQueue.value.slice(1), fixQueue.value[0]]
+  loadFixDraft()
+}
+
+/**
+ * 补填这一张：走的是**同一条 `/moves` 命令**（第 4 节），不另开写路径——拖拽、
+ * 多选批量、点目标组、这里，四条路进同一个版本检查、同一个幂等键、同一本撤销账。
+ */
+async function saveFix() {
+  const item = fixCurrent.value
+  if (!item || !fixReady.value || fixSaving.value) return
+  // ⚠️ 自己挑的那一张**只写他点的那一格**：点「改日期」就只发日期。格子里的商家
+  // 是为了显示才填上的，顺手把它写成人工决定就是一次没人要的覆盖（第 17 节 ②）。
+  // 队列那条路不受影响：它要填的就是识别读不出来的那几格。
+  const fields = fixPick.value?.fields ?? null
+  const date = !fields || fields.includes('purchase_date') ? fixDraft.value.date.trim() : ''
+  const source = !fields || fields.includes('source_name') ? fixDraft.value.source.trim() : ''
+  const zone: DropZone = date && source
+    ? { kind: 'group', purchaseDate: date, sourceName: source }
+    : date ? { kind: 'date', purchaseDate: date } : { kind: 'source', sourceName: source }
+  fixSaving.value = true
+  try {
+    // confirmed：人正看着这一页的原件在填它自己的商家，不是把它拖进别人家的组。
+    await dispatchMove(zone, [item], undefined, true)
+  } finally {
+    fixSaving.value = false
+  }
+  if (stopped) return
+  // 自己挑的那一张填完就回板子上，不接着往下排队。
+  if (fixPick.value?.item.id === item.id) {
+    fixPick.value = null
+    fixDraftFor = null
+    loadFixDraft()
+    return
+  }
+  // dispatchMove 末尾会 refresh，队列随之重算；这张填完了就不在队列里了。
+  if (fixCurrent.value?.id === item.id) skipFix()
+  else loadFixDraft()
+  if (!fixQueue.value.length) fixOpen.value = false
+}
+
+const delay = (ms: number) => new Promise<void>((resolve) => { setTimeout(resolve, ms) })
+
+/**
+ * 切页在后台跑。这时候开始识别，只会读到已经切出来的那几页，剩下的留在
+ * 「等待识别」里——而自动这一趟跑完就不会再有第二趟，没人会去点那个按钮。
+ * 所以先等切页落定，最多约两分钟；等不到就照常开始，工具栏上还有
+ * 「开始/继续识别」和「重试文件处理」。
+ */
+async function waitForSplit() {
+  const pending = () => batch.value?.files.some((file) => file.status === 'pending') ?? false
+  if (!pending()) return
+  splitting.value = true
+  try {
+    for (let tries = 0; tries < 40; tries += 1) {
+      await delay(3000)
+      if (stopped || !batch.value) return
+      await refresh()
+      if (stopped || !pending()) return
+    }
+  } finally {
+    splitting.value = false
+  }
+}
+
+/**
+ * 上传页的「开始填表」按下就是「开始识别」（2026-12-02 反馈）：人到这一页时
+ * 识别已经在跑，不必再找工具栏上那个按钮。
+ *
+ * ⚠️ 只认**新的一次**请求：`autoHandled` 记下已经处理过的计数，所以在整理页里
+ * 刷新、切到财务表格再切回来都不会再发一轮 OCR 调用。
+ */
+async function autoRecognizeIfAsked() {
+  const token = props.autoRecognize
+  if (!token || token === autoHandled) return
+  autoHandled = token
+  if (!batch.value || batch.value.status !== 'open' || recognizing.value) return
+  await waitForSplit()
+  if (stopped || !batch.value || batch.value.status !== 'open') return
+  // 自动这一趟才罩遮罩，而且只罩到第一批读完：人是刚从上传页按着「开始填表」
+  // 进来的，这时候板子还是空的，没什么可做。手动点识别时板子上已经有东西，
+  // 罩住只会把人挡在自己的活儿外面。
+  blocking.value = true
+  await recognize(false)
 }
 
 // --- 选择 -------------------------------------------------------------------
@@ -939,6 +1209,32 @@ function openSourceEdit(item: IntakeItem) {
   error.value = ''
 }
 
+/**
+ * 只改这一张卡片的日期（2026-12-02 反馈）。
+ *
+ * ⚠️ 弹的是**补填队列那一张面板**，不是一个小对话框（同日第二次反馈）：日期就
+ * 写在纸上，不给原件就只能凭记忆填。两条路因此共用同一块界面，区别只有「要填
+ * 哪一格是点的时候定的」。保存走 `action: "date"`，只写日期——「只定了商家，还缺
+ * 日期」那一组的商家是人定的，别被一次补日期顺手改掉。
+ */
+function openDateEdit(item: IntakeItem) {
+  cardMenu.value = null
+  if (!canMove.value) { conflict.value = '这个批次已经结束，不能再修改日期。'; return }
+  if (isHandedOff(item)) {
+    conflict.value = '这一项正在填表，整理页不能改它的日期；可在填表页修改，或先「撤回填表」。'
+    return
+  }
+  const paper = item.candidates.find(
+    (candidate) => candidate.field === 'purchase_date' && candidate.value)?.value ?? null
+  fixPick.value = { item, fields: ['purchase_date'] }
+  fixDraftFor = item.id
+  fixDraft.value = {
+    date: item.decided_purchase_date ?? paper ?? '',
+    source: knownSourceOf(item) ?? ''
+  }
+  error.value = ''
+}
+
 function saveGroupEdit() {
   const edit = groupEdit.value
   if (!edit) return
@@ -1043,14 +1339,20 @@ async function confirmDelete() {
 }
 
 /** The viewer reads batch bytes through the content's own reference. */
-const previewSource = computed<IntakeSource[]>(() => {
-  const item = preview.value
+function viewerSource(item: IntakeItem | null): IntakeSource[] {
   if (!item) return []
   return [{
     batch_id: item.batch_id, item_id: item.id, batch_file_id: item.batch_file_id,
     version: item.version, kind: item.kind, page_no: item.page_no, row_no: item.row_no,
     original_name: item.original_name, content_type: null
   }]
+}
+const previewSource = computed<IntakeSource[]>(() => viewerSource(preview.value))
+const fixSource = computed<IntakeSource[]>(() => viewerSource(fixCurrent.value))
+/** 补填面板里能直接点的商家名：这张纸自己读出的，加上这一批已经有的。 */
+const fixChoices = computed(() => {
+  const paper = fixCurrent.value ? paperSourceOf(fixCurrent.value) : null
+  return [...new Set([...(paper ? [paper] : []), ...knownSources.value])]
 })
 
 watch(() => props.batchId, (next, previous) => {
@@ -1066,6 +1368,8 @@ watch(() => props.batchId, (next, previous) => {
 watch(() => props.active, (active) => {
   if (active && batch.value) void refresh()
 })
+// 组件已经挂着、只是从上传页又按了一次「开始填表」时，`boot` 不会重跑。
+watch(() => props.autoRecognize, () => { if (!loading.value) void autoRecognizeIfAsked() })
 
 function bindSticker() {
   detachSticker()
@@ -1118,7 +1422,7 @@ onUnmounted(() => {
           </view>
         </view>
       </view>
-      <text class="muted">点「开始/继续识别」读取日期和商家建议。扫描页可能发送到已配置的 OCR 服务；系统建议和人工修改会分别标明。</text>
+      <text class="muted">从上传页「开始填表」进来会自动读取日期和商家建议；中途离开过就点「开始/继续识别」接着读。扫描页可能发送到已配置的 OCR 服务；系统建议和人工修改会分别标明。</text>
       <view class="actions">
         <button class="ui-button secondary" @click="emit('upload')">返回上传</button>
         <button class="ui-button secondary" :disabled="loading || moving" @click="refresh(true)">刷新</button>
@@ -1126,13 +1430,20 @@ onUnmounted(() => {
         <!-- 没有失败项时这个按钮什么也做不了，所以干脆不出现（第 18 节 ①）。 -->
         <button v-if="failedCount > 0" class="ui-button secondary" :disabled="!batch || recognizing || processing"
           @click="recognize(true)">重试识别失败项（{{ failedCount }}）</button>
+        <!-- 点了「先不补了」之后，补填队列从这里回来（没有队列时不出现，同第 18 节 ①）。 -->
+        <button v-if="fixQueue.length && !fixOpen" class="ui-button secondary" :disabled="!canMove"
+          @click="openFix">补填读不出的日期/商家（{{ fixQueue.length }}）</button>
         <button v-if="lastMove" class="ui-button secondary" :disabled="moving" @click="undoLast">撤销上一步</button>
       </view>
       <text v-if="batch" class="muted counts">
         待归类 {{ board.pendingCount }} 项 · 右侧已整理 {{ groupedTotal }} 项 · 共 {{ contentTotal }} 项
       </text>
       <text v-if="batch && !canMove" class="warn-text">这个批次已经结束，只能查看，不能再移动内容。</text>
-      <text v-if="recognizing" class="muted" role="status">正在识别，请等待结果；刷新不会启动识别。</text>
+      <!-- 后台还在读时，这一行是唯一的说法：人已经可以动手了，所以它要说「可以照常
+           干活」，而不是「请等待」（2026-12-02 反馈）。 -->
+      <text v-if="recognizing" class="muted" role="status">
+        正在后台继续识别（已读取 {{ recognizedCount }} 项）：可以照常整理和填表，读好的页会自己补到右边；刷新不会启动识别。
+      </text>
     </view>
 
     <view v-if="unsettledFiles.length" class="ui-card notice">
@@ -1197,7 +1508,7 @@ onUnmounted(() => {
               @toggle="toggle(item)" @preview="openPreview(item)" @menu="openCardMenu(item)"
               @drag="beginDrag(item, $event)" @confirm-date="confirmSuggestedDate(item, $event)"
               @resume="resumeForm(item)" @withdraw="askWithdraw([item])" @refill="askRefill(item)" @start="startOne(item, null, null)"
-              @edit-source="openSourceEdit(item)" />
+              @edit-source="openSourceEdit(item)" @edit-date="openDateEdit(item)" />
             <button v-if="pendingBucket.items.length < pendingBucket.total" class="ui-button secondary"
               :disabled="pendingBucket.loading" @click="loadBucket(PENDING, true)">
               加载更多（还有 {{ pendingBucket.total - pendingBucket.items.length }} 项）
@@ -1285,7 +1596,7 @@ onUnmounted(() => {
                   @drag="beginDrag(item, $event)" @confirm-date="confirmSuggestedDate(item, $event)"
                   @resume="resumeForm(item)" @withdraw="askWithdraw([item])" @refill="askRefill(item)"
                   @start="startOne(item, section.purchaseDate, group.sourceName)"
-                  @edit-source="openSourceEdit(item)" />
+                  @edit-source="openSourceEdit(item)" @edit-date="openDateEdit(item)" />
                 <button
                   v-if="(buckets[bucketKey({ purchaseDate: section.purchaseDate, sourceName: group.sourceName })]?.items.length ?? 0)
                     < (buckets[bucketKey({ purchaseDate: section.purchaseDate, sourceName: group.sourceName })]?.total ?? 0)"
@@ -1322,7 +1633,7 @@ onUnmounted(() => {
                   @drag="beginDrag(item, $event)" @confirm-date="confirmSuggestedDate(item, $event)"
                   @resume="resumeForm(item)" @withdraw="askWithdraw([item])" @refill="askRefill(item)"
                   @start="startOne(item, null, group.sourceName)"
-                  @edit-source="openSourceEdit(item)" />
+                  @edit-source="openSourceEdit(item)" @edit-date="openDateEdit(item)" />
               </view>
             </view>
           </view>
@@ -1554,8 +1865,76 @@ onUnmounted(() => {
       </view>
     </view>
 
+    <!--
+      补填面板。盖住板子是故意的：手里这一张纸填完才看得清下一张（2026-12-02）。
+      后台还在读别的页，所以这里只管「这一张读不出来的」，不打断识别。
+
+      ⚠️ 这一页上**只有两样东西**：原图，和下面要填的那一格（2026-12-02 反馈）。
+      原来还有文件名、页号、识别失败原因、「商家已读出」、一句「填好的值算人工
+      已确认」，加上查看器自己那一排（文件名、第几页、上一页/下一页、缩放、下载）
+      ——十来行字围着一个空格子，人反而不知道自己要干什么。要填什么写在最上面
+      一行，大字；其余全部拿掉，查看器的头和工具条用 CSS 收起来。
+    -->
+    <!-- ⚠️ `!busy`：遮罩和这张面板**永不同时在屏幕上**（2026-12-02 实际遇到过——
+         识别的转圈盖在正要填的日期格子上）。遮罩起来时它暂时让位，遮罩撤走后
+         自己回来，填了一半的值也还在。 -->
+    <view v-if="fixShown && fixCurrent && !busy" class="overlay" @click.self="closeFix">
+      <view class="ui-card fix-card" role="dialog" aria-modal="true" :aria-label="fixAsk">
+        <view class="fix-head">
+          <!-- 队列是竖着排的，手里永远是最上面那一张，所以只说「还剩几张」。
+               自己从卡片上点进来的那一张不排队，这里改说它是哪一页。 -->
+          <text class="muted fix-count">{{ fixPick
+            ? `${fixPick.item.original_name} ${cardLocation(fixPick.item)}`
+            : `还有 ${fixQueue.length} 张要补` }}</text>
+        </view>
+        <OriginalDocumentViewer class="fix-viewer" :files="[]" :sources="fixSource" eyebrow="批次原件"
+          :is-fake="fixCurrent.recognition.is_fake === true" :focus="null" :visible="true" />
+        <!-- 这行大字挨着格子，不在页顶（2026-12-02 反馈）：要填什么和在哪儿填是
+             同一件事，隔着一整张原图就又要人自己把两头连起来。 -->
+        <text class="fix-ask">{{ fixAsk }}</text>
+        <view class="fix-fill">
+          <DateFieldInput v-if="fixMissing.includes('purchase_date')" class="fix-date"
+            v-model="fixDraft.date" label="采购日期" :disabled="fixSaving" />
+          <input v-if="fixMissing.includes('source_name')" v-model="fixDraft.source"
+            class="ui-input fix-source" placeholder="商家名称" aria-label="商家名称" :disabled="fixSaving" />
+          <button class="ui-button fix-save" :disabled="!fixReady || fixSaving || moving" @click="saveFix">
+            {{ fixSaving ? '正在保存…' : !fixPick && fixQueue.length > 1 ? '保存并看下一张' : '保存' }}
+          </button>
+        </view>
+        <!-- 商家靠点的比打字快，所以这几个名字留着；只在真缺商家时出现。 -->
+        <view v-if="fixMissing.includes('source_name') && fixChoices.length" class="choices fix-choices">
+          <button v-for="name in fixChoices" :key="name" class="choice"
+            :class="{ active: sameSource(fixDraft.source, name) }"
+            @click="fixDraft.source = name">{{ name }}</button>
+        </view>
+        <!-- 自己挑的那一张没有队列可跳，所以只给一个「取消」。 -->
+        <view class="fix-later">
+          <button v-if="!fixPick" class="ui-button secondary" :disabled="fixSaving" @click="skipFix">这张先跳过</button>
+          <button class="ui-button ghost" :disabled="fixSaving" @click="closeFix">
+            {{ fixPick ? '取消' : '先不补了' }}
+          </button>
+        </view>
+      </view>
+    </view>
+
     <view v-if="dragging" class="drag-ghost" :style="{ left: `${dragging.x}px`, top: `${dragging.y}px` }">
       <text>{{ hoverKey === CREATE_DROP_KEY ? '松手填写日期和商家' : `${dragging.count} 项` }}</text>
+    </view>
+
+    <!-- 识别一页十几秒，这段时间里右边的分组自己在变。整页先停住，转着的那圈和
+         「已读取 N 项」说明它在做什么。**没有百分比**：后端给的是一项一项的结果，
+         拿它编一条进度条就是编数字（同 F05 识别任务卡的口径）。 -->
+    <view v-if="busy" class="overlay busy" role="status" aria-live="polite" aria-busy="true"
+      aria-label="正在自动分类">
+      <view class="ui-card busy-card">
+        <view class="spinner" aria-hidden="true"><view class="ring"></view></view>
+        <text class="sheet-title">{{ splitting ? '正在拆分文件' : '正在自动分类' }}</text>
+        <text class="muted">
+          {{ splitting
+            ? '文件还在按页切开，切完就接着读日期和商家。'
+            : `正在同时读 ${RECOGNIZE_CHUNK} 页的日期和商家，扫描页通常一页十几秒。` }}
+        </text>
+      </view>
     </view>
   </view>
 </template>
@@ -1635,6 +2014,45 @@ onUnmounted(() => {
 .preview-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
 .preview-text { min-width: 0; display: flex; flex-direction: column; gap: 4px; }
 .preview-viewer { flex: 1; min-height: 0; border: 1px solid var(--line); border-radius: 8px; }
+/* 补填面板：一行大字说要填什么，中间整张原图，下面那一格。没有第四样东西。 */
+.fix-card { width: min(100%, 860px); height: min(88vh, 880px); display: flex; flex-direction: column; gap: 10px; padding: 16px 20px 20px; }
+/* 页顶只剩这一个计数，所以它靠右站着。 */
+.fix-head { display: flex; align-items: baseline; justify-content: flex-end; gap: 12px; }
+/*
+ * 整页唯一的说明，所以它比标题还大一号：人一眼要知道自己在干什么。
+ * 它紧挨着下面那一行格子（上面留白、下面不留），两者看上去是一组。
+ */
+.fix-ask { margin-top: 6px; font-size: 22px; font-weight: 700; }
+.fix-count { white-space: nowrap; font-weight: 650; }
+.fix-viewer { flex: 1; min-height: 0; border: 1px solid var(--line); border-radius: 8px; }
+/*
+ * 查看器自己那一排（文件名、第几页、上一页/下一页、缩放、下载）在这里全部收起来：
+ * 手里就这一页，它们回答的都不是「这张是哪一天」。⚠️ 这是**只在补填面板里**的收
+ * 起，填写页与预览里那些按钮照常——所以用 :deep 作用在这一个容器上，而不是改
+ * OriginalDocumentViewer 本身。
+ */
+.fix-viewer :deep(.viewer-head),
+.fix-viewer :deep(.toolbar),
+.fix-viewer :deep(.file-tabs) { display: none; }
+.fix-viewer :deep(.canvas) { height: 100%; }
+/* 要填的那一格和「保存」挨在一起，在原图正下方：视线从纸上落下来就是它。 */
+.fix-fill { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }
+.fix-date :deep(.box) { min-height: 52px; font-size: 20px; font-weight: 650; border-color: var(--green); }
+.fix-date :deep(.box.year) { width: 108px; }
+.fix-date :deep(.box.part) { width: 76px; }
+.fix-source { flex: 1 1 220px; min-height: 52px; font-size: 18px; }
+.fix-save { min-height: 52px; padding: 0 22px; font-size: 16px; }
+.fix-choices { margin: 0; }
+/* 「先跳过」「先不补了」退到最下面一行：它们是出口，不是这一页要做的事。 */
+.fix-later { display: flex; flex-wrap: wrap; gap: 10px; }
+/* 挡住整页：z-index 要在浮动贴片（11）、底部选择栏（12）和别的浮层（20）之上。 */
+.busy { z-index: 24; }
+.busy-card { width: min(100%, 360px); display: flex; flex-direction: column; align-items: center; gap: 10px; padding: 24px; text-align: center; }
+.spinner { width: 44px; height: 44px; }
+.ring { width: 100%; height: 100%; border: 4px solid #e6f1e9; border-top-color: var(--green); border-radius: 50%; animation: organizer-spin 900ms linear infinite; }
+@keyframes organizer-spin { to { transform: rotate(360deg); } }
+/* 关掉动效的系统里仍要看得出它在动，但慢到不会引起不适。 */
+@media (prefers-reduced-motion: reduce) { .ring { animation-duration: 2400ms; } }
 .drag-ghost { position: fixed; z-index: 30; margin: 8px 0 0 8px; padding: 6px 12px; border-radius: 8px; background: var(--green); color: #fff; font-size: 13px; font-weight: 700; pointer-events: none; box-shadow: 3px 3px 0 0 rgba(23, 59, 46, .35), 6px 6px 0 0 rgba(23, 59, 46, .18); }
 @media (max-width: 899px) {
   .head { padding: 16px; }

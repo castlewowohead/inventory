@@ -22,9 +22,9 @@ from src.models import (
     EXTRACTION_STATUS_SUCCEEDED,
     ExtractionJob,
 )
-from src.repositories.extraction import ExtractionJobRepository
-from src.services.extraction import ExtractionService
-from src.services.invoices import InvoiceService, UploadedFile
+from src.repositories.invoicing.extraction import ExtractionJobRepository
+from src.services.invoicing.extraction import ExtractionService
+from src.services.invoicing.invoices import InvoiceService, UploadedFile
 from src.worker import ExtractionWorker
 
 

@@ -29,15 +29,15 @@ from src.db import Database
 from src.errors import register_error_handlers
 from src.integrations.file_storage import LocalFileStorage
 from src.integrations.ocr import Recognizer, build_recognizer
-from src.services.extraction import ExtractionService
-from src.services.intake import IntakeService
-from src.services.intake_ingest import IngestScheduler, IntakeIngestService
-from src.services.intake_recognition import (
+from src.services.invoicing.extraction import ExtractionService
+from src.services.intake.batches import IntakeService
+from src.services.intake.ingest import IngestScheduler, IntakeIngestService
+from src.services.intake.recognition import (
     IntakeRecognitionProcessor,
     IntakeRecognitionService,
 )
-from src.services.intake_suggestions import IntakeSuggestionService
-from src.services.invoices import InvoiceService
+from src.services.intake.suggestions import IntakeSuggestionService
+from src.services.invoicing.invoices import InvoiceService
 
 LOG_FORMAT = "%(asctime)s %(levelname)s [%(name)s] %(message)s"
 
@@ -234,7 +234,7 @@ def build_intake_services(
     """造出整理批次的三个服务（多文件计划 M02 + M03 + M05）。
 
     三者是**分层**而不是互相需要：摄入与识别都调用 `IntakeService` 落库，反过来
-    不会——M02 那一层不读磁盘、不认识 PDF、不调模型（见 `services/intake.py` 的
+    不会——M02 那一层不读磁盘、不认识 PDF、不调模型（见 `services/intake/batches.py` 的
     模块说明）。所以这里不需要 `build_services` 那种「先各造一个、再把钩子装上」。
 
     **摄入服务拿到的处理器只负责排队**（`IntakeRecognitionProcessor`）：切完页写一

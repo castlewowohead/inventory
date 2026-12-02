@@ -22,7 +22,7 @@ from pypdf import PdfWriter
 from sqlalchemy import func, select
 
 from src.models import IntakeItem, Purchase
-from src.services.invoices import UploadedFile
+from src.services.invoicing.invoices import UploadedFile
 
 
 def _pdf(pages: int) -> bytes:

@@ -6,7 +6,7 @@ import json
 from datetime import date
 from types import SimpleNamespace
 
-from src.services.intake_projection import project_items
+from src.services.intake.projection import project_items
 
 
 def candidate(field: str, value: str, *, raw: str | None = None,

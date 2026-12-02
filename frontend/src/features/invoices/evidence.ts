@@ -2,7 +2,7 @@
  * Reading a draft line's `raw_fields`.
  *
  * `raw_fields` is handed over by the backend exactly as the extraction wrote it
- * (`backend/src/api/schemas.py`: "原样给前端"), so it is free-form JSON here and
+ * (`backend/src/api/schemas/invoicing.py`: "原样给前端"), so it is free-form JSON here and
  * every read has to be defensive. Three shapes reach this file:
  *
  * | Where the line came from | What `raw_fields` holds |

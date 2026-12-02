@@ -17,7 +17,7 @@
    `Path.resolve()` 之后，根目录内指向外部的链接同样越不过去。
 
 替换为对象存储时只需实现同一组方法；上层拿到的仍是 `StoredFile` 与 `key`。
-文件大小上限与类型白名单属于**步骤 05 的上传通路**（见 `services/invoices.py` 与
+文件大小上限与类型白名单属于**步骤 05 的上传通路**（见 `services/invoicing/invoices.py` 与
 配置项 `UPLOAD_MAX_BYTES`）：那里才知道业务上允许什么，本模块只管存字节。多页 PDF
 的拆页与归并属于步骤 08。
 """

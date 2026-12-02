@@ -18,7 +18,7 @@
 
 1. **数值一律用字符串传递。** 响应里的 `quantity` / `unit_price` / `line_amount`
    是字符串，请求也应该用字符串；传 JSON 小数会被明确拒绝（见
-   `services/purchases.py` 的 `parse_decimal`）。整数可以直接传。
+   `services/purchasing/purchases.py` 的 `parse_decimal`）。整数可以直接传。
 2. **`DELETE` 是作废而不是删除**，所以返回 200 加一句说明，而不是 204：它改变了
    记录的状态（`voided_at`），记录本身还在，`include_voided=true` 能查到。
 
@@ -36,12 +36,14 @@ from __future__ import annotations
 
 from flask import Blueprint, Response, current_app, jsonify, request
 
-from src.api.schemas import (
-    field,
-    json_object,
+from src.api.schemas.purchasing import (
     purchase_page_payload,
     purchase_payload,
     purchase_revisions_payload,
+)
+from src.api.schemas.request import (
+    field,
+    json_object,
     query_bool,
     query_int,
     query_kind,
@@ -51,7 +53,7 @@ from src.api.schemas import (
     require_present,
 )
 from src.factory import get_database
-from src.services.purchases import (
+from src.services.purchasing.purchases import (
     DEFAULT_LIMIT,
     LINE_KIND_PURCHASE,
     PurchaseService,

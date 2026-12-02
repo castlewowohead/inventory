@@ -25,7 +25,7 @@
 金额与数量的精确存储**已在步骤 04 解决**：三个数值列用 `DecimalAsInteger` 按整数
 最小单位存，进出都是精确整数运算，不经 `float`。直接用 `Numeric` 被实测否决的原因写在
 该类的文档字符串里。食材的 `base_unit` 仍然只是一个字符串标识，**不含换算能力**——
-单位换算与标准化价格是步骤 09 的 `services/units.py`。
+单位换算与标准化价格是步骤 09 的 `services/catalog/units.py`。
 """
 
 from __future__ import annotations
@@ -61,7 +61,7 @@ NAMING_CONVENTION: dict[str, str] = {
     "pk": "pk_%(table_name)s",
 }
 
-# 字段长度上限。与 src/services/ingredients.py 的输入校验共用，避免"校验放过、
+# 字段长度上限。与 src/services/catalog/ingredients.py 的输入校验共用，避免"校验放过、
 # 入库被截断"这类两头不一致。
 NAME_MAX_LENGTH = 120
 CATEGORY_NAME_MAX_LENGTH = 80
@@ -162,7 +162,7 @@ class Category(Base, TimestampMixin):
     采购**的归类立刻跟着对。挂在食材上就会出现同一个分类下一半食材算食材、一半算
     杂货——而那种不一致在导出的小计里看起来完全正常。
 
-    ⚠️ **刻意不加 CHECK 约束**，取值由 `services/ingredients.py` 校验。SQLite 改
+    ⚠️ **刻意不加 CHECK 约束**，取值由 `services/catalog/ingredients.py` 校验。SQLite 改
     CHECK 要批处理重建整张表，而 `categories.name_normalized` 上有唯一约束，重建
     时的代价远大于一条 CHECK（与 `IntakeItem.recognition_status` 同一条）。
 
@@ -198,7 +198,7 @@ class FoodItem(Base, TimestampMixin):
     而是保存在步骤 04 的采购记录上并指向本表，于是"同一食材的不同叫法"由采购历史
     记录下来，而不是先建一张别名表。
 
-    三个 `*_normalized` / `search_text` 列都由 `src/services/ingredients.py` 在写入时
+    三个 `*_normalized` / `search_text` 列都由 `src/services/catalog/ingredients.py` 在写入时
     生成，不要手工拼：
 
     - `name_normalized` / `name_zh_normalized`：唯一约束的落点，防止同一个名字
@@ -207,7 +207,7 @@ class FoodItem(Base, TimestampMixin):
       多个 NULL 并存，正是需要的语义。
     - `search_text`：英文名 + 中文名 + 规格的规范化拼接，基础搜索对它做一次 LIKE
       就能同时命中中英文与规格。模糊匹配、最近/常用在步骤 10 加入，
-      落在 `services/suggestions.py`（本列不变，模糊层把这一列取回内存打分）。
+      落在 `services/catalog/suggestions.py`（本列不变，模糊层把这一列取回内存打分）。
     """
 
     __tablename__ = "food_items"
@@ -256,7 +256,7 @@ class FoodItemMerge(Base):
 
     所以这张表存的是「**这个名字现在归谁了**」：
 
-    - `services/suggestions.py` 搜索时会查它，命中就给出合并后的那条食材，
+    - `services/catalog/suggestions.py` 搜索时会查它，命中就给出合并后的那条食材，
       理由是 `merged_from`。10.6 的「保存过的纠正能够辅助下一次匹配」由此成立；
     - 合并了几条采购记录、几行草稿、几条箱规也记下来，老板事后能核对这次合并
       到底动了多少东西。
@@ -325,7 +325,7 @@ QUANTITY_SCALE = 4
 UNIT_PRICE_SCALE = 4
 AMOUNT_SCALE = 2
 
-# 整数部分的位数上限。校验在 services/purchases.py，这里只是同一处来源，
+# 整数部分的位数上限。校验在 services/purchasing/purchases.py，这里只是同一处来源，
 # 避免「校验放过、入库溢出」。SQLite 的 INTEGER 是 64 位，12 + 4 位远在范围内。
 MAX_INTEGER_DIGITS = 12
 
@@ -365,7 +365,7 @@ class DecimalAsInteger(TypeDecorator[Decimal]):
     进出都是精确整数运算，**全程不经 float**：
 
     - 写入：拒绝非 Decimal、拒绝 NaN / Infinity、拒绝小数位数超过 scale 的值
-      （由 services/purchases.py 先给出可读的 400，这里是最后一道防线）；
+      （由 services/purchasing/purchases.py 先给出可读的 400，这里是最后一道防线）；
     - 读出：用 Decimal((sign, digits, -scale)) 直接构造，不做除法、不受
       decimal 上下文精度影响，因此 1234567.89 原值进原值出。
     """
@@ -444,7 +444,7 @@ class Purchase(Base, TimestampMixin):
       用到它，靠符号推断意味着漏写一处就静默污染一个均价。
     - food_item_id **可空**，但只对调整行可空。整单折让（「本单让 $20」）在单据上
       不指向任何一种食材，强行挂到某个食材上会污染那个食材的采购历史。正常采购行
-      必须有食材，这条由 services/purchases.py 校验——数据库层面放宽是为了能表达
+      必须有食材，这条由 services/purchasing/purchases.py 校验——数据库层面放宽是为了能表达
       整单级调整，不是放弃这条规则。
 
     **本表刻意没有的列**：normalized_unit_price（换算后的标准化价格是派生值，
@@ -933,7 +933,7 @@ class ExtractionJob(Base, TimestampMixin):
     ⚠️ **提取永远不写采购记录。** 采购记录的唯一入口是老板对某一行点确认
     （步骤 05 的口径）。所以「提取重试不导致采购重复入账」（08.6）在结构上就成立：
     重试最多影响草稿行，碰不到 `purchases`。重试与已确认行的关系另有一道闸门，
-    见 `services/extraction.py` 的 `_check_rerun_allowed`。
+    见 `services/invoicing/extraction.py` 的 `_check_rerun_allowed`。
     """
 
     __tablename__ = "extraction_jobs"
@@ -1044,7 +1044,7 @@ class OcrRoute(Base, TimestampMixin):
 # 本步骤**只加这两张表**，而且都不存派生值。
 #
 # `purchases` 上刻意**没有**加 `normalized_unit_price` 列：标准化价格是派生值，
-# 由 `services/prices.py` 在查询时算（决定与理由见 docs/stru_dev.md 步骤 09）。
+# 由 `services/purchasing/prices.py` 在查询时算（决定与理由见 docs/stru_dev.md 步骤 09）。
 # 落一列回填的话，箱规一改、采购记录一改，那列就悄悄过期——而它看起来仍然像个
 # 可信的数字。这正是本项目反复防的那一类错误。
 
@@ -1086,7 +1086,7 @@ class PackSpec(Base, TimestampMixin):
 
     `source_name_normalized` **可空**，表示「不限来源」：步骤 04 允许采购来源留空
     （老板直接去超市也要能录），那些记录只能靠不限来源的箱规。查找顺序是**先精确
-    来源、再不限来源**，由 `repositories/prices.py` 实现。
+    来源、再不限来源**，由 `repositories/purchasing/prices.py` 实现。
 
     ⚠️ **代价要说明白**：改一条箱规会让**历史**标准化价格跟着变。这与步骤 04 已定的
     口径一致（「统计按当前值算，所以改过数值之后上个月的均价会跟着变——修正后的值
@@ -1115,7 +1115,7 @@ class PackSpec(Base, TimestampMixin):
         DecimalAsInteger(PACK_SIZE_SCALE), nullable=False
     )
     # 基础单位 token（lb / g / ml / each……）。不能是包装单位，否则「1 箱 = 6 箱」
-    # 这种循环定义会存进来；由 services/units.py 的 require_measurement_unit 校验。
+    # 这种循环定义会存进来；由 services/catalog/units.py 的 require_measurement_unit 校验。
     pack_unit: Mapped[str] = mapped_column(
         String(BASE_UNIT_MAX_LENGTH), nullable=False
     )
@@ -1170,7 +1170,7 @@ class PriceAlertSettings(Base, TimestampMixin):
     阈值。要加的时候是另建一张 `(food_item_id → 阈值)` 的覆盖表，不是改这一行，
     所以现在不预留那个可空外键（步骤 04.8 的「不预留悬空外键」同一条）。
 
-    阈值的含义固定为「与基期相比的上涨百分比」，基期由 `services/prices.py` 的
+    阈值的含义固定为「与基期相比的上涨百分比」，基期由 `services/purchasing/prices.py` 的
     可比期间口径决定（本月截至今日 vs 上月同样天数）。阈值只管上涨：**跌价不提醒**
     ——老板要的是"别悄悄涨价"，跌价不需要提醒他去确认。
     """
@@ -1265,7 +1265,7 @@ INTAKE_CANDIDATE_FIELDS = (
 # 候选的依据，对应 docs/multifiles.md 第 3.2 节分的四层线索。
 # ⚠️ 这个词表**没有数据库 CHECK 约束**：它是 M05 / M07 的识别与建议逻辑在扩展的
 # 词表，加一个依据不该要求重建一张表（SQLite 改 CHECK 必须批处理重建）。取值由
-# services/intake.py 用上面这组常量校验，越界直接报错而不是静默写进去。
+# services/intake/batches.py 用上面这组常量校验，越界直接报错而不是静默写进去。
 INTAKE_CANDIDATE_BASIS_MAX_LENGTH = 24
 INTAKE_CANDIDATE_BASIS_PAPER = "paper"
 """纸面直接读出（第一层）：带原文与页码证据。"""
@@ -1290,7 +1290,7 @@ INTAKE_CANDIDATE_BASES = (
 # 批次时就只能把所有没候选的内容再送一遍模型——那是对同一页重复收费。
 #
 # 与 `intake_batch_files.status` 同一条：**状态本身就是队列**，没有第二张任务表
-# （理由见 repositories/intake.py 的 `list_waiting`）。NULL = 还没排到它。
+# （理由见 repositories/intake/batches.py 的 `list_waiting`）。NULL = 还没排到它。
 INTAKE_RECOGNITION_STATUS_MAX_LENGTH = 16
 INTAKE_RECOGNITION_STATUS_PENDING = "pending"
 """内容已登记、日期/商家识别还没跑。"""
@@ -1322,7 +1322,7 @@ LAYOUT_FINGERPRINT_MAX_LENGTH = 200
 
 # 一条来源别名是怎么来的（多文件计划 M07）。
 # ⚠️ 与 `INTAKE_CANDIDATE_BASES` 一样**没有数据库 CHECK**：这是建议层在扩展的
-# 词表，加一种来历不该要求重建一张表。取值由 services/intake_suggestions.py 校验。
+# 词表，加一种来历不该要求重建一张表。取值由 services/intake/suggestions.py 校验。
 INTAKE_ALIAS_BASIS_MAX_LENGTH = 32
 INTAKE_ALIAS_BASIS_CONFIRMED_READING = "confirmed_paper_reading"
 """人在某一页上确认了商家，而这一页**纸面读出来的写法**与确认的写法不同。
@@ -1411,7 +1411,7 @@ class IntakeFile(Base):
     「一份文件的不同页属于不同组」，两者的约束方向相反，所以**不去放宽
     `invoice_files` 的唯一索引**：放宽它会让旧单张上传路径的重复拦截失效，而那是
     一条有测试、有文档、老板每天在用的规则。批次路径与旧上传路径的跨路径重复
-    因此只作**提示**（services/intake.py 的 `register_file` 会报出同摘要的旧单据
+    因此只作**提示**（services/intake/batches.py 的 `register_file` 会报出同摘要的旧单据
     id），不互相阻断。
 
     没有 updated_at：字节只新增与删除，不修改（与 `invoice_files` 同一条）。
@@ -1558,7 +1558,7 @@ class IntakeItem(Base, TimestampMixin):
     # ⚠️ 这一列**没有 CHECK 约束**，与 `IntakeItemCandidate.basis` 同一条理由：
     # SQLite 改 CHECK 必须批处理重建整张表，而这张表上有两条带 WHERE 的局部唯一
     # 索引（`uq_intake_items_page` / `uq_intake_items_row`），重建时把 WHERE 丢掉
-    # 的代价远大于一条 CHECK 带来的好处。取值由 services/intake.py 校验。
+    # 的代价远大于一条 CHECK 带来的好处。取值由 services/intake/batches.py 校验。
     recognition_status: Mapped[Optional[str]] = mapped_column(
         String(INTAKE_RECOGNITION_STATUS_MAX_LENGTH), index=True
     )
@@ -1605,7 +1605,7 @@ class IntakeItem(Base, TimestampMixin):
     # 的输入是不可变的字节。
     #
     # ⚠️ **版式相同不证明商家相同**（docs/multifiles.md 第 2 节的两篇研究）。
-    # 这一列只够把读不出商家的页聚成一堆待人确认，`services/intake_suggestions.py`
+    # 这一列只够把读不出商家的页聚成一堆待人确认，`services/intake/suggestions.py`
     # 一个字都不会据此写进 `decided_*`。NULL = 还没量过（量不出来的页也留 NULL，
     # 原因写在 `layout_features.problem` 里，于是「没量过」与「量不出来」分得开）。
     layout_fingerprint: Mapped[Optional[str]] = mapped_column(
@@ -1622,7 +1622,7 @@ class IntakeItem(Base, TimestampMixin):
     # 这一页/这一行正在哪张填表草稿里（M08 建的链接，至多一条）。
     # ⚠️ `viewonly` + `selectin`：它只是**读出来给界面用**的——整理页要能从卡片
     # 直接回到那张草稿继续填（否则退出填表页就再也找不到入口），而建链接、删链接
-    # 一律走 services/intake_reviews.py 的事务，不经这个关系。
+    # 一律走 services/intake/reviews.py 的事务，不经这个关系。
     review_link: Mapped[Optional["IntakeReviewLink"]] = relationship(
         viewonly=True, uselist=False, lazy="selectin",
     )

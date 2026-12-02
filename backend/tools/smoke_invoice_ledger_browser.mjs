@@ -378,6 +378,34 @@ c.commit()`, db, JSON.stringify(items.map((item, index) => [item.id, numbers[ind
     `按创建时间：后录入的 may 在前，得到 ${JSON.stringify(byCreation)}`)
   assert(byCreation.join() !== byDate.join(), '两种排序必须真的不同，否则测不出区别')
 
+  // ④b 按采购商家排序：分段标题换成商家名，最近买过的那家排最前，组内按日期从近到远。
+  await cdp.eval(`document.querySelector('.sort-toggle').click()`)
+  await waitUntil(async () => cdp.eval(`!!document.querySelector('.sort-menu')`), 'sort menu again')
+  await cdp.eval(clickByText('按采购商家排序', '.sort-item'))
+  const bySource = await waitUntil(async () => {
+    const headings = await cdp.eval(`[...document.querySelectorAll('.month-heading')]
+      .map((node) => node.innerText.replace(/\\s+/g, ' ').trim())`)
+    return headings.length === 2 ? headings : null
+  }, 'sorted by merchant')
+  assert(bySource.join('|') === 'Other Market|May Market',
+    `分段标题应是商家名，最近买过的在前：${JSON.stringify(bySource)}`)
+  const sourceOrder = (await readCards()).map(idOf)
+  assert(sourceOrder.join() === [july.invoice_ids[0], may.id].join(),
+    `按商家排序：07-02 的 Other Market 整组在前，得到 ${JSON.stringify(sourceOrder)}`)
+  const sourceTicks = await cdp.eval(`[...document.querySelectorAll('.month-tick')]
+    .map((node) => node.getAttribute('title'))`)
+  assert(sourceTicks.join('|') === 'Other Market · 1 张|May Market · 1 张',
+    `时间轴上也换成商家名：${JSON.stringify(sourceTicks)}`)
+  await cdp.eval(`document.querySelector('[aria-label^="跳到 May Market"]').click()`)
+  await waitUntil(async () => cdp.eval(`document.querySelector('[aria-label^="跳到 May Market"]')
+    ?.getAttribute('aria-current') === 'location'`), 'timeline jumps to a merchant')
+  // 回到按创建时间排序，后面几步沿用原来的状态。
+  await cdp.eval(`document.querySelector('.sort-toggle').click()`)
+  await waitUntil(async () => cdp.eval(`!!document.querySelector('.sort-menu')`), 'sort menu back')
+  await cdp.eval(clickByText('按创建时间排序', '.sort-item'))
+  await waitUntil(async () => (await readCards()).map(idOf).join() === byCreation.join(),
+    'back to creation order')
+
   // ⑤ 「选定时间范围」：一个按钮展开起止两格，按单据上的采购日期筛。
   await cdp.eval(clickByText('选定时间范围', '.chip'))
   await waitUntil(async () => cdp.eval(`!!document.querySelector('.range-panel')`), 'range panel')
@@ -401,7 +429,7 @@ c.commit()`, db, JSON.stringify(items.map((item, index) => [item.id, numbers[ind
   assert(chips.length === 1, `已完成页签只该有一个 chip，得到 ${JSON.stringify(chips)}`)
 
   // 导出先进入勾选模式，只允许选择已完成的单据。
-  await cdp.eval(clickByText('导入表格 / 导出明细'))
+  await cdp.eval(clickByText('导入表格 / 导出清单'))
   await waitUntil(async () => cdp.eval(`[...document.querySelectorAll('button,uni-button')]
     .some((node) => node.textContent.trim() === '下载单据')`), 'download invoice entry')
   await cdp.eval(clickByText('下载单据'))

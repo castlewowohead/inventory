@@ -15,9 +15,9 @@ from src.errors import ValidationError, ConflictError
 from src.factory import create_app
 from src.integrations.spreadsheets import Cell, read_table
 from src.models import FoodItem, Invoice, InvoiceFile, InvoiceLine, Purchase
-from src.services.invoices import ConfirmOption, UploadedFile
-from src.services.spreadsheet_parsing import options_for, parse_date, parse_number
-from src.services.spreadsheets import (
+from src.services.invoicing.invoices import ConfirmOption, UploadedFile
+from src.services.spreadsheets.parsing import options_for, parse_date, parse_number
+from src.services.spreadsheets.service import (
     SpreadsheetService, TEMPLATE_HEADERS, WEEKLY_SHEET_NAME,
 )
 
@@ -392,7 +392,7 @@ def test_downloadable_templates(migrated_client, extension):
 
 
 def test_import_creation_rolls_back_all_rows_and_removes_orphan_file(spreadsheets, migrated_database, storage, monkeypatch):
-    from src.repositories.invoices import InvoiceLineRepository
+    from src.repositories.invoicing.invoices import InvoiceLineRepository
     original = InvoiceLineRepository.add
     def broken(self, line):
         if line.line_no == 2:

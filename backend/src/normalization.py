@@ -8,8 +8,8 @@
 而这种不一致不会报错。OCR 单据日期可单独启用两位年份转换：本应用只接受
 2000 年起的采购日期，且月/日顺序能确定时才转换；表格导入的默认规则保持严格。
 
-于是把纯文本的那部分抽到这里，`services/spreadsheet_parsing.py` 与
-`services/extraction.py` 都调它。步骤 04 的 `parse_decimal` 仍是最后一道闸门
+于是把纯文本的那部分抽到这里，`services/spreadsheets/parsing.py` 与
+`services/invoicing/extraction.py` 都调它。步骤 04 的 `parse_decimal` 仍是最后一道闸门
 （scale 超限**拒绝而不是舍入**），本模块只负责「把人写的写法变成 parse_decimal
 认得的写法」。
 
@@ -102,7 +102,7 @@ _CURRENCY_SYMBOL = re.compile(r"^[$¥€£￥]\s*")
 #
 # ⚠️ **这张表必须覆盖项目认识的全部单位写法**，由
 # `tests/test_normalization.py::test_trailing_unit_words_cover_the_unit_vocabulary`
-# 断言（它把这里与 `services/ingredients.py` 的两张单位表逐项比对）。
+# 断言（它把这里与 `services/catalog/ingredients.py` 的两张单位表逐项比对）。
 #
 # 为什么要有这条断言：步骤 09 的真实数据实跑暴露了漏项的后果——
 # `samples/real/sample_grocery_supplier_invoices.pdf` 的数量格里写着 `72 heads`、
@@ -110,7 +110,7 @@ _CURRENCY_SYMBOL = re.compile(r"^[$¥€£￥]\s*")
 # 只有 lb / kg / g / each 那几个，于是 **29 行真实单据里有 7 行的数量被判成"认不出"**，
 # 价格一条也算不出来。这不是报错，是悄悄少了 7 行——正是本项目最该防的那一类。
 #
-# 不从 `services/ingredients.py` import 过来，是因为本模块被 `documents/` 与
+# 不从 `services/catalog/ingredients.py` import 过来，是因为本模块被 `documents/` 与
 # 表格解析使用，它们都不该经由服务层把数据库依赖拉进来。一致性靠测试保证，
 # 不靠人记得（同 `units.py` 的 `PACKAGING_UNIT_TOKENS`）。
 _TRAILING_UNIT_WORDS: Final[tuple[str, ...]] = (

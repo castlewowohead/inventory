@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import io
 import json
+import threading
 from datetime import datetime, timezone
 from typing import Sequence
 
@@ -53,10 +54,10 @@ from src.models import (
     INTAKE_RECOGNITION_STATUS_FAILED,
     INTAKE_RECOGNITION_STATUS_PENDING,
 )
-from src.services.extraction import ExtractionService
-from src.services.intake import IntakeService
-from src.services.intake_ingest import IntakeIngestService
-from src.services.intake_recognition import (
+from src.services.invoicing.extraction import ExtractionService
+from src.services.intake.batches import IntakeService
+from src.services.intake.ingest import IntakeIngestService
+from src.services.intake.recognition import (
     DATE_ORDER_FROM_CONFIRMED_SOURCE,
     DATE_ORDER_FROM_DEFAULT,
     ERROR_BYTES_MISSING,
@@ -71,7 +72,7 @@ from src.services.intake_recognition import (
     IntakeRecognitionProcessor,
     IntakeRecognitionService,
 )
-from src.services.invoices import UploadedFile
+from src.services.invoicing.invoices import UploadedFile
 
 # --- 合成样本 ---------------------------------------------------------------
 
@@ -357,7 +358,7 @@ def intake_spreadsheet_service(migrated_database, storage: LocalFileStorage):
     M04 自己的用例走 HTTP（`tests/test_intake_spreadsheets.py`），这里只需要
     「把合成 CSV 变成批次里的行」这一步，所以直接装一个 Service。
     """
-    from src.services.intake_spreadsheets import IntakeSpreadsheetService
+    from src.services.intake.spreadsheets import IntakeSpreadsheetService
 
     return IntakeSpreadsheetService(migrated_database, storage, max_bytes=5_000_000)
 
@@ -1128,3 +1129,106 @@ def test_re_recognising_after_a_retry_replaces_candidates_instead_of_piling_them
     assert results[0].source_candidates == ("Restaurant Depot",)
     assert results[0].date_candidates == ("2026-11-10",)
     assert len(results[0].item.candidates) == 2  # 不是 4 条
+
+
+# --- 队列并发（2026-12-02）-------------------------------------------------
+
+
+def scans(
+    intake_ingest_service: IntakeIngestService,
+    intake_service: IntakeService,
+    count: int,
+) -> tuple[int, list[int]]:
+    """一个批次里 `count` 张扫描图：每张都要真的调一次模型（没有文字层可抄）。"""
+    batch = intake_service.create_batch()
+    items: list[int] = []
+    for index in range(count):
+        outcome = intake_ingest_service.upload(
+            batch.id, upload_of(f"scan-{index}.jpg", jpeg_bytes(120 + index, 160))
+        )
+        assert outcome.ingested is not None
+        items.extend(item.id for item in outcome.ingested.items)
+    return batch.id, items
+
+
+class BarrierRecognizer(StubRecognizer):
+    """只有**真的几页同时在读**才会返回的识别器。
+
+    并发不能靠「跑得比较快」断言——那种断言在慢机器上会红，在串行代码上偶尔会绿。
+    这里用一道栅栏：`parties` 页必须同时站到栅栏前才放行，串行实现一定超时。
+    """
+
+    def __init__(self, *, parties: int) -> None:
+        super().__init__()
+        self.barrier = threading.Barrier(parties, timeout=15)
+        self.peak = 0
+        self._live = 0
+        self._lock = threading.Lock()
+
+    def recognize(self, request: RecognitionRequest) -> RecognitionResult:
+        with self._lock:
+            self._live += 1
+            self.peak = max(self.peak, self._live)
+        try:
+            self.barrier.wait()
+            return super().recognize(request)
+        finally:
+            with self._lock:
+                self._live -= 1
+
+
+def test_the_queue_reads_several_pages_at_the_same_time(
+    intake_ingest_service: IntakeIngestService,
+    intake_service: IntakeService,
+    migrated_database,
+    storage: LocalFileStorage,
+) -> None:
+    """**整理页等待时长的唯一杠杆**：单页 10—18 秒是远端模型的时间（README 第 4
+    节的实测），排成一队就是把十几页的三四分钟原样摆在人面前。所以一次驱动里
+    几页一起读。
+
+    栅栏保证这不是「碰巧快了点」：四页必须同时站在模型调用里。
+    """
+    recognizer = BarrierRecognizer(parties=4)
+    service = IntakeRecognitionService(
+        intake_service,
+        database=migrated_database,
+        file_storage=storage,
+        recognizer=recognizer,
+        workers=4,
+    )
+    batch_id, items = scans(intake_ingest_service, intake_service, 4)
+
+    results = service.recognize_waiting(batch_id=batch_id)
+
+    assert recognizer.peak == 4
+    assert [item.item.id for item in results] == items  # 队列顺序，不是完成顺序
+    assert [item.outcome for item in results] == [OUTCOME_RECOGNIZED] * 4
+    assert len(recognizer.calls) == 4  # 一页一次：并发没让谁被读两遍
+
+
+def test_parallel_draining_still_costs_nothing_the_second_time(
+    intake_ingest_service: IntakeIngestService,
+    intake_service: IntakeService,
+    migrated_database,
+    storage: LocalFileStorage,
+    stub: StubRecognizer,
+) -> None:
+    """并发之后「不对同一页重复收费」仍然要是**可断言的事实**，不是一句承诺。"""
+    service = IntakeRecognitionService(
+        intake_service,
+        database=migrated_database,
+        file_storage=storage,
+        recognizer=stub,
+        workers=4,
+    )
+    batch_id, items = scans(intake_ingest_service, intake_service, 4)
+
+    first = service.recognize_waiting(batch_id=batch_id)
+    calls_after_first_pass = len(stub.calls)
+    second = service.recognize_waiting(batch_id=batch_id)
+
+    assert sorted(item.item.id for item in first) == sorted(items)
+    assert calls_after_first_pass == 4
+    assert second == ()
+    assert len(stub.calls) == calls_after_first_pass

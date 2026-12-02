@@ -108,7 +108,7 @@ def test_trailing_unit_words_cover_the_unit_vocabulary() -> None:
     所以一致性由这条断言保证，不靠人记得——漏一项的后果是某种写法的数量被静默
     判成"认不出"，而那一行的价格就这么没了。
     """
-    from src.services.ingredients import (
+    from src.services.catalog.ingredients import (
         BASE_UNIT_SYNONYMS,
         BASE_UNITS,
         PACKAGING_UNITS,

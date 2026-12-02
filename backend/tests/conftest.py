@@ -29,15 +29,15 @@ from src.db import Database
 from src.factory import create_app
 from src.integrations.file_storage import LocalFileStorage
 from src.integrations.ocr import FakeRecognizer
-from src.services.ingredients import FoodItemView, IngredientService
-from src.services.intake import IntakeService
-from src.services.intake_ingest import IntakeIngestService
-from src.services.intake_recognition import IntakeRecognitionService
-from src.services.intake_suggestions import IntakeSuggestionService
-from src.services.invoices import InvoiceService
-from src.services.prices import PriceService
-from src.services.purchases import PurchaseService
-from src.services.suggestions import SuggestionService
+from src.services.catalog.ingredients import FoodItemView, IngredientService
+from src.services.intake.batches import IntakeService
+from src.services.intake.ingest import IntakeIngestService
+from src.services.intake.recognition import IntakeRecognitionService
+from src.services.intake.suggestions import IntakeSuggestionService
+from src.services.invoicing.invoices import InvoiceService
+from src.services.purchasing.prices import PriceService
+from src.services.purchasing.purchases import PurchaseService
+from src.services.catalog.suggestions import SuggestionService
 
 # 测试专用配置。SECRET_KEY 是显式标注的测试值，不是真实密钥。
 # 这里的 DATABASE_URL / FILE_STORAGE_DIR 用相对路径，是为了覆盖「相对路径按

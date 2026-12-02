@@ -225,7 +225,7 @@ def inspect_pdf(content: bytes) -> PdfInspection:
     """逐页统计客观事实，并给出整体类型。
 
     ⚠️ 这里**不判断**「要不要调 OCR」。那个决定由「文字层到底解析出东西了没有」
-    给出，见 `documents.textlayer` 与 `services/extraction.py`。
+    给出，见 `documents.textlayer` 与 `services/invoicing/extraction.py`。
     """
     reader = _open(content)
     notes: list[str] = []

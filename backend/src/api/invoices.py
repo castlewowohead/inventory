@@ -35,8 +35,9 @@
 3. **列表按采购日期筛，不按上传时间。** `date_from` / `date_to` 是闭区间的
    `YYYY-MM-DD`，界面上选定的时间范围落到这一对参数上（区间排除没有日期的
    单据）。`order` 选 `created_at`（默认，录入时间
-   倒序）或 `invoice_date`（单据上的采购日期倒序，日期待填排最前）——六月一日
-   补录一张五月二十二日的单子，两者差着十天。
+   倒序）、`invoice_date`（单据上的采购日期倒序，日期待填排最前）或 `source_name`
+   （按采购商家成组，最近买过的那家排最前）——六月一日补录一张五月二十二日的
+   单子，前两者差着十天。
 4. **数值一律是字符串**（与步骤 04 一致）：JSON 的小数是双精度浮点，前端
    `JSON.parse` 会把 `1234567.89` 变成 double。请求也请用字符串，传 JSON 小数会被
    明确拒绝。
@@ -48,14 +49,16 @@ import mimetypes
 
 from flask import Blueprint, Response, current_app, jsonify, request, send_file
 
-from src.api.schemas import (
+from src.api.schemas.invoicing import (
     confirm_outcome_payload,
-    field,
     invoice_line_payload,
     invoice_page_payload,
     invoice_payload,
-    json_object,
     match_candidates_payload,
+)
+from src.api.schemas.request import (
+    field,
+    json_object,
     query_bool,
     query_int,
     query_text,
@@ -64,10 +67,10 @@ from src.api.schemas import (
 )
 from src.errors import ValidationError
 from src.factory import build_services
-from src.services.extraction import ExtractionService
-from src.repositories.invoices import ORDER_BY_CREATED_AT
-from src.services.invoices import ConfirmOption, InvoiceService, UploadedFile
-from src.services.ingredients import DEFAULT_LIMIT, UNSET
+from src.services.invoicing.extraction import ExtractionService
+from src.services.invoicing.invoices import ORDER_BY_CREATED_AT
+from src.services.invoicing.invoices import ConfirmOption, InvoiceService, UploadedFile
+from src.services.catalog.ingredients import DEFAULT_LIMIT, UNSET
 
 invoices_bp = Blueprint("invoices", __name__, url_prefix="/api")
 

@@ -20,8 +20,8 @@ import pytest
 
 from src.errors import ConflictError, NotFoundError, ValidationError
 from src.integrations.file_storage import LocalFileStorage
-from src.services.ingredients import FoodItemView, IngredientService
-from src.services.invoices import (
+from src.services.catalog.ingredients import FoodItemView, IngredientService
+from src.services.invoicing.invoices import (
     INVOICE_STATUS_COMPLETED,
     INVOICE_STATUS_DRAFT,
     INVOICE_STATUS_IN_REVIEW,
@@ -37,7 +37,7 @@ from src.services.invoices import (
     InvoiceView,
     UploadedFile,
 )
-from src.services.purchases import PurchaseService
+from src.services.purchasing.purchases import PurchaseService
 
 PHOTO = b"\x89PNG\r\n\x1a\n fake photo bytes for tests"
 OTHER_PHOTO = b"\x89PNG\r\n\x1a\n a different photo"
@@ -1962,15 +1962,55 @@ def test_month_index_matches_completed_list_order_and_range(
 
     months = invoice_service.invoice_months(completed=True, order="invoice_date")
     assert months == [
-        {"key": "2026-06", "offset": 0, "count": 1},
-        {"key": "2026-05", "offset": 1, "count": 1},
+        {"key": "2026-06", "offset": 0, "count": 1, "label": None},
+        {"key": "2026-05", "offset": 1, "count": 1, "label": None},
     ]
     assert [row.id for row in invoice_service.search_invoices(
         completed=True, order="invoice_date"
     ).items] == [second.id, first.id]
     assert invoice_service.invoice_months(
         completed=True, order="invoice_date", date_from="2026-06-01"
-    ) == [{"key": "2026-06", "offset": 0, "count": 1}]
+    ) == [{"key": "2026-06", "offset": 0, "count": 1, "label": None}]
+
+
+def test_source_order_groups_by_merchant_with_the_latest_purchase_first(
+    invoice_service: InvoiceService,
+) -> None:
+    """按采购商家排序：组与组按「这家最近一次采购」排，组内按日期从近到远。
+
+    `COSTCO` 与 `Costco` 必须落在同一组——规范化后同名就是同一家，分成两段会让
+    同一个商家在页面上出现两次。
+
+    ⚠️ 没填来源的那些**也是一组**，照样按最近一次采购参与排序，不被钉在最后：
+    规则只有「哪一组最近买过」一条。要让它永远垫底就得再加一条例外，而那条例外
+    会把刚传进来、还没填来源的单据推到翻不到的地方。
+    """
+    plan = (
+        ("Costco", "2026-05-20"),
+        ("COSTCO", "2026-06-10"),
+        ("Restaurant Depot", "2026-06-29"),
+        (None, "2026-07-01"),
+    )
+    created = []
+    for index, (source, day) in enumerate(plan):
+        invoice = invoice_service.create_invoice(
+            [upload(content=f"photo {index}".encode(), name=f"p{index}.png")]
+        )
+        invoice_service.update_invoice(invoice.id, source_name=source, invoice_date=day)
+        created.append(invoice.id)
+    costco_old, costco_new, depot, unsourced = created
+
+    order = [row.id for row in invoice_service.search_invoices(
+        order="source_name", limit=50
+    ).items]
+
+    assert order == [unsourced, depot, costco_new, costco_old]
+    assert invoice_service.invoice_months(order="source_name") == [
+        {"key": "unsourced", "offset": 0, "count": 1, "label": None},
+        {"key": "restaurant depot", "offset": 1, "count": 1,
+         "label": "Restaurant Depot"},
+        {"key": "costco", "offset": 2, "count": 2, "label": "COSTCO"},
+    ]
 
 
 def test_pagination_reports_the_full_total(invoice_service: InvoiceService) -> None:

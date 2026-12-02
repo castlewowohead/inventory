@@ -15,8 +15,17 @@ Repository 只接收已有 Session，自己不提交、不回滚、不创建 Ses
 Service 之间互相调用时，把 Session 传给 `unit_of_work(session)` 加入外层事务，
 不提前提交半个业务操作。详见 src/db.py。
 
-ingredients.py 在步骤 03，采购记录在步骤 04，invoices.py 在步骤 05，
-units.py 与 prices.py 在步骤 09，intake.py（混合上传的整理批次）在多文件计划 M02，
-intake_ingest.py（图片/PDF 摄入）在 M03，intake_spreadsheets.py（表格摄入）在 M04，
-intake_recognition.py（日期/商家候选与日期解析）在 M05。
+**按 feature 分包，不按技术角色分。** 每个子包一个业务上下文，包的
+`__init__.py` 写明它装什么、以及它依赖谁：
+
+    shared -> catalog -> purchasing -> invoicing -> spreadsheets -> intake
+
+这个顺序是**单向**的：右边的包可以 import 左边的，反过来不行。它不是规划出来的，
+而是量出来的——分包之前这些模块之间的依赖本来就构成这个链，分包只是把它写明。
+唯一一条当时逆行的边（`units.py` 用 `purchases.py` 的包装单位同义词表，靠一行
+「局部导入避免环」兜着）在分包时修掉了：那张表是**词表**，词表的 owner 是
+`catalog/ingredients.py`。
+
+旧版本的模块都在 `src/services/*.py` 平铺，`intake_` 前缀当命名空间用；
+历史对应关系见 `docs/impl_record.md`，当前结构见 `docs/struct.md`。
 """

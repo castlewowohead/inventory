@@ -16,7 +16,7 @@
 
 ### 请求里的 `content_type` 是**权威**媒体类型
 
-⚠️ 调用方（`services/extraction.py`）负责先把文件解码好：HEIC 转成 JPEG、
+⚠️ 调用方（`services/invoicing/extraction.py`）负责先把文件解码好：HEIC 转成 JPEG、
 EXIF 方向摆正，然后把**解码后的字节**与**嗅探出来的真实媒体类型**放进
 `RecognitionRequest`。适配器不再自己猜格式，也**绝不**统一写死 `image/jpeg`——
 步骤 07 实测写死会让 PNG 被按错格式解码。认不出的媒体类型直接拒绝调用。

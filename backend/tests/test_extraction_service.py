@@ -31,7 +31,7 @@ from src.contracts import (
     RecognizedPage,
 )
 from src.db import Database
-from src.api.schemas import invoice_payload
+from src.api.schemas.invoicing import invoice_payload
 from src.documents.grid import detect_grid
 from src.errors import ConflictError, NotFoundError
 from src.integrations.crosscheck import combine
@@ -43,12 +43,12 @@ from src.models import (
     EXTRACTION_STATUS_FAILED,
     EXTRACTION_STATUS_SUCCEEDED,
 )
-from src.services.extraction import (
+from src.services.invoicing.extraction import (
     PREFILL_CROSSCHECK,
     PREFILL_SUPPRESSED_HANDWRITTEN,
     ExtractionService,
 )
-from src.services.invoices import InvoiceService, UploadedFile
+from src.services.invoicing.invoices import InvoiceService, UploadedFile
 from tests.conftest import UPLOAD_MAX_BYTES_FOR_TESTS
 
 from datetime import datetime, timezone
@@ -500,7 +500,7 @@ def test_rerunning_after_a_line_was_confirmed_is_refused(
     invoices, extraction = _services(migrated_database, storage, recognizer, config)
     view = _upload(invoices, _printed_page(), "printed.jpg")
 
-    from src.services.invoices import ConfirmOption
+    from src.services.invoicing.invoices import ConfirmOption
 
     outcome = invoices.confirm_lines(
         view.id,

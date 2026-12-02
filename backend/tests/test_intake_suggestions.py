@@ -41,17 +41,17 @@ from src.models import (
     INTAKE_CANDIDATE_BASIS_SIMILAR_LAYOUT,
     INTAKE_CANDIDATE_FIELD_SOURCE_NAME,
 )
-from src.services.intake import CandidateInput, IntakeService
-from src.services.intake_ingest import IntakeIngestService
-from src.services.intake_moves import IntakeMoveService
-from src.services.intake_suggestions import (
+from src.services.intake.batches import CandidateInput, IntakeService
+from src.services.intake.ingest import IntakeIngestService
+from src.services.intake.moves import IntakeMoveService
+from src.services.intake.suggestions import (
     SCORE_HISTORY_ALIAS,
     SCORE_HISTORY_EXACT,
     SCORE_SAME_FILE,
     SCORE_SIMILAR_LAYOUT,
     IntakeSuggestionService,
 )
-from src.services.invoices import UploadedFile
+from src.services.invoicing.invoices import UploadedFile
 
 # --- 合成样本 ---------------------------------------------------------------
 
@@ -573,7 +573,7 @@ def test_layout_is_measured_once_and_the_queue_resumes(
     intake_service, intake_ingest_service, intake_suggestion_service, monkeypatch
 ):
     """指纹本身就是队列：一次量不完下次接着量，量过的不再量。"""
-    import src.services.intake_suggestions as module
+    import src.services.intake.suggestions as module
 
     calls: list[int] = []
     original = module.profile_page_layout

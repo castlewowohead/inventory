@@ -1,4 +1,4 @@
-"""文本匹配原语的测试（步骤 10 的 `services/matching.py`）。
+"""文本匹配原语的测试（步骤 10 的 `services/catalog/matching.py`）。
 
 **用例里的写法全部来自真实样本**，不是构造出来的：`samples/real/ground_truth/`
 的 48 行真实商品描述（NewMoys 肉铺 13 行、Kunkee 1 行、4 张零售小票 34 行）。
@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import pytest
 
-from src.services.matching import (
+from src.services.catalog.matching import (
     SUGGEST_MIN_SCORE,
     content_tokens,
     coverage,

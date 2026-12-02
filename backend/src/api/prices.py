@@ -39,25 +39,27 @@ from __future__ import annotations
 
 from flask import Blueprint, Response, current_app, jsonify, request
 
-from src.api.schemas import (
+from src.api.schemas.purchasing import (
     alert_settings_payload,
     alerts_payload,
-    json_object,
     monthly_prices_payload,
-    weekly_prices_payload,
     pack_spec_page_payload,
     pack_spec_payload,
     pending_pack_spec_payload,
     price_history_payload,
+    source_comparison_payload,
+    weekly_prices_payload,
+)
+from src.api.schemas.request import (
+    json_object,
     query_int,
     query_text,
     reject_unknown_fields,
     require_present,
-    source_comparison_payload,
 )
 from src.factory import get_database
-from src.services.ingredients import DEFAULT_LIMIT, MAX_LIMIT
-from src.services.prices import DEFAULT_MONTHS, DEFAULT_WEEKS, PriceService
+from src.services.catalog.ingredients import DEFAULT_LIMIT, MAX_LIMIT
+from src.services.purchasing.prices import DEFAULT_MONTHS, DEFAULT_WEEKS, PriceService
 
 prices_bp = Blueprint("prices", __name__, url_prefix="/api/prices")
 

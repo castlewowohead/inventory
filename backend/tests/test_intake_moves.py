@@ -8,9 +8,9 @@ import pytest
 
 from src.errors import ConflictError
 from src.models import IntakeItem, utcnow
-from src.services.intake import IntakeService
-from src.services.intake import CandidateInput
-from src.services.intake_moves import IntakeMoveService
+from src.services.intake.batches import IntakeService
+from src.services.intake.batches import CandidateInput
+from src.services.intake.moves import IntakeMoveService
 
 
 def _items(intake: IntakeService, count: int = 4):

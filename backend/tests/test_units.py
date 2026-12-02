@@ -11,9 +11,9 @@ from decimal import Decimal
 
 import pytest
 
-from src.services.ingredients import BASE_UNITS, normalize_unit_token
-from src.services.purchases import PACKAGING_UNIT_SYNONYMS
-from src.services.units import (
+from src.services.catalog.ingredients import BASE_UNITS, normalize_unit_token
+from src.services.catalog.ingredients import PACKAGING_UNIT_SYNONYMS
+from src.services.catalog.units import (
     DIMENSION_COUNT,
     DIMENSION_MASS,
     DIMENSION_VOLUME,
@@ -132,7 +132,7 @@ def test_count_units_convert_between_each_and_dozen() -> None:
 def test_non_terminating_conversion_keeps_enough_precision() -> None:
     """g → lb 除不尽：保留足够有效位，再换回去仍然是原值量级。
 
-    舍入是**输出那一步**的事（`services/prices.py::quantize_price`），
+    舍入是**输出那一步**的事（`services/purchasing/prices.py::quantize_price`），
     换算本身不提前量化。
     """
     grams = convert(Decimal("1"), "lb", "g")

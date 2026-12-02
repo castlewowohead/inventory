@@ -10,7 +10,7 @@ from sqlalchemy import func, select
 
 from src.models import Purchase
 from src.factory import create_app
-from src.repositories.intake_spreadsheets import IntakeSpreadsheetRepository
+from src.repositories.intake.spreadsheets import IntakeSpreadsheetRepository
 
 
 HEADERS = ["商品描述", "数量", "采购日期", "采购来源"]

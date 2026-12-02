@@ -1,4 +1,4 @@
-/** Wire types mirror backend/src/api/schemas.py. Decimal values stay as strings. */
+/** Wire types mirror backend/src/api/schemas/ (one module per feature). Decimal values stay as strings. */
 export type DecimalText = string | null
 
 export interface IntakeBatchFile {
@@ -325,6 +325,8 @@ export interface Invoice {
   id: number
   status: 'draft' | 'in_review' | 'ready_to_complete' | 'completed' | 'voided'
   source_name: string | null
+  /** 分组键（规范化来源名，没填来源时是 `unsourced`）。显示一律用 source_name。 */
+  source_key: string
   invoice_number: string | null
   invoice_date: string | null
   currency: string | null

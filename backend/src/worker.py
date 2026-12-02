@@ -51,8 +51,8 @@ from src.errors import AppError
 from src.factory import configure_log_output
 from src.integrations.file_storage import LocalFileStorage
 from src.integrations.ocr import build_recognizer
-from src.services.extraction import ExtractionService
-from src.services.invoices import InvoiceService
+from src.services.invoicing.extraction import ExtractionService
+from src.services.invoicing.invoices import InvoiceService
 
 logger = logging.getLogger(__name__)
 
@@ -196,7 +196,7 @@ def start_intake_ingest(app) -> "BackgroundIngest":
     恢复批次时顺手调一次即可。
     """
     from src.factory import INGEST_SCHEDULER_KEY  # 延迟导入：避免与工厂互相 import
-    from src.services.intake_ingest import BackgroundIngest
+    from src.services.intake.ingest import BackgroundIngest
 
     scheduler = BackgroundIngest()
     app.config[INGEST_SCHEDULER_KEY] = scheduler

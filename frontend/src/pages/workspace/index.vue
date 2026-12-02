@@ -47,6 +47,13 @@ const reviewQueue = ref<number[]>([])
  * the way out.
  */
 const reviewOrigin = ref<'invoices' | 'organize' | 'ledger'>('invoices')
+/**
+ * 上传页按一次「开始填表」就加一，整理页据此自动开始识别（2026-12-02 反馈：
+ * 那个按钮要做的事就是「开始识别」，不该让人进了整理页再点一次）。
+ * 侧栏「接着整理」和直接打开 `?view=organize` **不**加——那两条路进来的批次多半
+ * 已经识别过，每次打开都再发一轮 OCR 调用是白花钱。
+ */
+const organizeAutoRecognize = ref(0)
 const uploadPickError = ref('')
 let stopHistory = () => {}
 let stopUnload = () => {}
@@ -183,6 +190,7 @@ async function openOrganize(id: number) {
   if (!await confirmLeave()) return
   batchFiles.value = []
   if (await openBatchId(id) === null) { go({ view: 'invoices', invoiceId: null }); return }
+  organizeAutoRecognize.value += 1
   go({ view: 'organize', invoiceId: null, batchId: id })
 }
 
@@ -370,7 +378,7 @@ onUnmounted(() => { stopHistory(); stopUnload() })
         <InvoiceUpload v-if="location.view === 'upload'" mode="create" :initial-files="uploadFiles" :auto-start="true" @uploaded="finishedUpload" @open-existing="finishedUpload" @open-batch="openBatchFromLegacy" @close="navigate('invoices')" />
         <IntakeBatchUpload v-if="location.view === 'batch'" :batch-id="location.batchId" :initial-files="batchFiles" @opened="batchOpened" @list="navigate('invoices')" @organize="openOrganize" />
         <view v-if="!boardRoutePending && (location.view === 'organize' || location.view === 'ledger')" class="intake-views">
-          <IntakeOrganizer v-if="seenOrganize" v-show="location.view === 'organize'" :active="location.view === 'organize'" :batch-id="location.batchId" @opened="batchOpened" @upload="backToBatchUpload" @ledger="switchIntakeView('ledger')" @review="openReviewSelection" @finished="finishedOrganizing" />
+          <IntakeOrganizer v-if="seenOrganize" v-show="location.view === 'organize'" :active="location.view === 'organize'" :batch-id="location.batchId" :auto-recognize="organizeAutoRecognize" @opened="batchOpened" @upload="backToBatchUpload" @ledger="switchIntakeView('ledger')" @review="openReviewSelection" @finished="finishedOrganizing" />
           <IntakeLedger v-if="seenLedger" v-show="location.view === 'ledger'" :active="location.view === 'ledger'" :batch-id="location.batchId" @opened="batchOpened" @upload="backToBatchUpload" @cards="switchIntakeView('organize')" @review="openReview($event, 'ledger')" />
         </view>
         <InvoiceList v-show="location.view === 'invoices'" ref="invoiceList" @open="openReview" @upload="openDocumentUpload" />
