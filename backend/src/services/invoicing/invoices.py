@@ -691,6 +691,23 @@ def _review_metadata(line: InvoiceLine) -> dict:
     return json.loads(line.review_metadata) if line.review_metadata else {}
 
 
+def _intake_pack_decision(line: InvoiceLine, source_name: str | None) -> dict | None:
+    """Reuse the package choice made while creating this ingredient, if the draft still matches."""
+    from src.services.catalog.units import canonical_packaging_unit
+
+    saved = _review_metadata(line).get("intake_pack_spec") or {}
+    decision = saved.get("decision")
+    if not isinstance(decision, dict) or line.food_item_id != saved.get("food_item_id"):
+        return None
+    if normalize_name(line.description or "") != saved.get("description_normalized"):
+        return None
+    if normalize_name(source_name or "") != saved.get("source_name_normalized"):
+        return None
+    if canonical_packaging_unit(line.purchase_unit) != saved.get("purchase_unit"):
+        return None
+    return decision
+
+
 def _inherited(line: InvoiceLine, invoice: Invoice, field: str):
     # 表格中明确写过的值（包括异常值后来被人工清空）不回退成另一个日期或币种。
     if field in _review_metadata(line).get("overrides", []):
@@ -2427,6 +2444,8 @@ class InvoiceService:
                             "purchase_unit": line.purchase_unit,
                             "source_name": line.source_name or invoice.source_name,
                             "description": line.description,
+                            "pack_spec_decision": _intake_pack_decision(
+                                line, line.source_name or invoice.source_name),
                         })
                         continue
                     needs += 1
@@ -2546,6 +2565,7 @@ class InvoiceService:
                     # 这一行会永远停在「待建食材」上。记号落在 10.C 已经在用的
                     # 那个地方，不另开列。
                     review = _review_metadata(line)
+                    review.pop("intake_pack_spec", None)
                     review["food_item_match"] = {
                         "reason": FOOD_ITEM_FROM_INTAKE_PAGE,
                         "food_item_id": food_item_id,
@@ -2570,6 +2590,7 @@ class InvoiceService:
     ) -> FoodItemIntakeView:
         """Create item, preferred package, and draft assignments atomically."""
         from src.services.purchasing.prices import PriceService
+        from src.services.catalog.units import canonical_packaging_unit
         ids = sorted({int(value) for value in invoice_ids})
         key = require_text(description_normalized, field="description_normalized",
                            max_length=DESCRIPTION_MAX_LENGTH)
@@ -2590,6 +2611,21 @@ class InvoiceService:
                         continue
                     line.food_item_id = created.id
                     review = _review_metadata(line)
+                    review.pop("intake_pack_spec", None)
+                    source_name = line.source_name or invoice.source_name
+                    if (pack_spec is not None
+                            and canonical_packaging_unit(line.purchase_unit) is not None
+                            and canonical_packaging_unit(line.purchase_unit)
+                            == canonical_packaging_unit(pack_spec.get("purchase_unit"))
+                            and normalize_name(source_name or "")
+                            == normalize_name(pack_spec.get("source_name") or "")):
+                        review["intake_pack_spec"] = {
+                            "decision": pack_spec,
+                            "food_item_id": created.id,
+                            "description_normalized": key,
+                            "source_name_normalized": normalize_name(source_name or ""),
+                            "purchase_unit": canonical_packaging_unit(line.purchase_unit),
+                        }
                     review["food_item_match"] = {
                         "reason": FOOD_ITEM_FROM_INTAKE_PAGE,
                         "food_item_id": created.id,
@@ -2631,6 +2667,7 @@ class InvoiceService:
                     if (review.get("food_item_match") or {}).get("reason") != FOOD_ITEM_FROM_INTAKE_PAGE:
                         continue
                     line.food_item_id = None
+                    review.pop("intake_pack_spec", None)
                     review.pop("food_item_match", None)
                     line.review_metadata = json.dumps(review, ensure_ascii=False)
                     line.version += 1
@@ -2676,6 +2713,8 @@ class InvoiceService:
         results: list[ConfirmResult] = []
         pack_specs = pack_specs or {}
         ready_ids = {line["line_id"] for line in view.ready_lines}
+        saved_decisions = {line["line_id"]: line["pack_spec_decision"]
+                           for line in view.ready_lines if line["pack_spec_decision"] is not None}
         if set(pack_specs) - ready_ids:
             raise ValidationError("包装规格里有当前不能入库的行。", details={"field": "pack_specs"})
         for invoice_id in ids:
@@ -2684,7 +2723,8 @@ class InvoiceService:
             )
             if options:
                 results.extend(
-                    self._confirm_one(invoice_id, replace(option, pack_spec=pack_specs.get(option.line_id)))
+                    self._confirm_one(invoice_id, replace(
+                        option, pack_spec=pack_specs.get(option.line_id, saved_decisions.get(option.line_id))))
                     for option in options
                 )
         booked = sum(1 for result in results if result.ok)

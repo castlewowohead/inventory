@@ -270,20 +270,15 @@ try {
     uploadSize: (() => { const box = document.querySelector('.upload-primary').getBoundingClientRect();
       return { width: box.width, height: box.height } })()
   })`)
-  assert(JSON.stringify(findings.navigation.sidebar) === JSON.stringify(['单据库', '多张单据整理', '食材']),
-    `侧栏应该只有三个栏目：${JSON.stringify(findings.navigation)}`)
+  // ⚠️ U10 把「接着整理 / 多张单据整理」从侧栏撤了：没做完的那一批是单据库
+  // 「待处理」里的文件夹卡片（下面第 ① 节末尾走的就是那条路）。这里原本断言三个
+  // 栏目、还点一次已经不存在的那一项，是 U10 漏改的一处。
+  assert(JSON.stringify(findings.navigation.sidebar) === JSON.stringify(['单据库', '食材']),
+    `侧栏应该只有两个栏目：${JSON.stringify(findings.navigation)}`)
   assert(findings.navigation.uploadSize.width >= 240 && findings.navigation.uploadSize.height >= 82,
     `单据库上传主按钮应醒目：${JSON.stringify(findings.navigation.uploadSize)}`)
-  await cdp.click('多张单据整理', `document.querySelector('.sidebar')`)
-  await waitUntil(async () => (await cdp.eval('location.search')).includes('view=batch'),
-    'sidebar opens a new batch entry')
-  await waitUntil(async () => (await cdp.text()).includes('当前没有正在整理的批次'),
-    'new batch entry is ready')
   assert((await api('/api/intake-batches/current', { allowError: true })).status === 404,
-    '打开多张单据整理不应无操作就创建空批次')
-  await cdp.click('返回单据库')
-  await waitUntil(async () => (await cdp.eval('location.search')).includes('view=invoices'),
-    'new batch entry returns to library')
+    '进单据库不应无操作就创建空批次')
   await cdp.click('食材', `document.querySelector('.sidebar')`)
   await waitUntil(async () => (await cdp.eval('location.search')).includes('view=ingredients'), 'sidebar ingredients')
   await cdp.click('单据库', `document.querySelector('.sidebar')`)
@@ -399,7 +394,9 @@ try {
 
   findings.head_lines = await cdp.eval(`[...document.querySelectorAll('.head .muted')]
     .map((node) => node.innerText.trim()).filter((text) => !text.startsWith('待归类'))`)
-  assert(findings.head_lines.length === 1 && findings.head_lines[0].startsWith('点「开始/继续识别」'),
+  // ⚠️ 这里守的是「说明只留一行」，不是那一行的原话——识别入口后来搬到了上传页的
+  // 「开始/继续填表」，原来写死的「点「开始/继续识别」」是上一轮漏改的。
+  assert(findings.head_lines.length === 1 && findings.head_lines[0].includes('开始/继续填表'),
     `说明文字只留那一行：${JSON.stringify(findings.head_lines)}`)
   await cdp.eval(`document.querySelector('.head .title-row .caret').click()`)
   findings.view_menu = await waitUntil(async () => {
@@ -613,9 +610,17 @@ try {
       node.dispatchEvent(new Event('change', { bubbles: true })); };
     set('商品名称', 'Pork Spare Rib Cube 靓排粒'); set('数量', '2'); set('采购单位', 'lb');
     set('单价', '3.00'); set('金额', '6.00'); return true })()`)
-  await waitUntil(async () => (await cdp.text()).includes('保存这一行'), 'line is dirty')
-  await cdp.click('保存这一行')
-  await waitUntil(async () => (await cdp.text()).includes('没有未保存的修改'), 'line saved')
+  // ⚠️ U15/U16：没有「保存这一行」那个按钮了——改完一格、光标离开那一格就存，
+  // 一次把这一行上所有改过的格子一起发出去。所以这里改成「吹掉最后一格的焦点，
+  // 再等服务端收到」，不再等界面上那句「没有未保存的修改」（同样已经撤掉）。
+  await cdp.eval(`(() => { const found = document.querySelector('[aria-label="金额"]');
+    const node = found.tagName === 'INPUT' ? found : found.querySelector('input');
+    node.dispatchEvent(new Event('blur', { bubbles: true })); return true })()`)
+  findings.line_autosaved = await waitUntil(async () => {
+    const line = (await api(`/api/invoices/${refilled}`)).data.lines[0]
+    return line && line.description && line.unit_price ? { description: line.description,
+      quantity: line.quantity, unit_price: line.unit_price, line_amount: line.line_amount } : null
+  }, 'the line autosaved when the cell lost focus')
   findings.bilingual_food_preview = await cdp.eval(`(() => {
     const read = (label) => { const found = document.querySelector('[aria-label="' + label + '"]');
       return found?.tagName === 'INPUT' ? found.value : found?.querySelector('input')?.value }
@@ -752,10 +757,12 @@ try {
     .querySelectorAll('button,uni-button')].map((node) => ({ text: node.innerText.trim(),
       background: getComputedStyle(node).backgroundColor }))`)
   {
-    const start = findings.upload_actions.find((item) => item.text === '开始填表')
+    // ⚠️ 守的是「主按钮是那一个、而且是绿的」：按钮后来改叫「开始/继续填表」
+    // （中途离开还能接着读），原来写死的「开始填表」是上一轮漏改的。
+    const start = findings.upload_actions.find((item) => item.text.includes('开始'))
     const choose = findings.upload_actions.find((item) => item.text === '继续选择文件')
     assert(start && start.background === 'rgb(23, 107, 77)',
-      `上传页的主按钮该是绿色的「开始填表」：${JSON.stringify(findings.upload_actions)}`)
+      `上传页的主按钮该是绿色的「开始/继续填表」：${JSON.stringify(findings.upload_actions)}`)
     assert(choose && choose.background === 'rgb(255, 255, 255)',
       `「继续选择文件」该退成白色：${JSON.stringify(findings.upload_actions)}`)
     assert(!findings.upload_actions.some((item) => item.text === '按日期和商家整理'),
@@ -957,19 +964,27 @@ try {
   // ① 卡片上的「改商家」：只改这一张，日期不动。
   // ⚠️ 等**这张卡片**的那个按钮，而不是等页面上出现「改商家」三个字：组内卡片是
   // 移动之后重新读进来的，别的卡片早就带着这三个字了。
-  const editSourceButton = `([...document.querySelectorAll('[aria-label^="修改"]')]
+  // ⚠️ 结尾也要卡死「的商家」：同一张卡片上「改日期」的 aria-label 同样以「修改」
+  // 开头，而且排在前面，只按开头找会先摸到它。
+  const editSourceButton = `([...document.querySelectorAll('[aria-label^="修改"][aria-label$="的商家"]')]
     .find((node) => node.getAttribute('aria-label').includes('dated-invoice.pdf')))`
   await waitUntil(() => cdp.eval(`!!${editSourceButton}`), 'the per-card supplier button')
   await cdp.eval(`${editSourceButton}.click()`)
+  // 2026-12-07 反馈：改一张的商家弹的是**带原件的补填面板**，和改日期同一块界面，
+  // 不再是那个只有一排名字的小对话框。
   findings.card_source_sheet = await waitUntil(async () => {
-    const text = await cdp.eval(`document.querySelector('.overlay')?.innerText ?? ''`)
-    return text.includes('的商家') ? text.replace(/\s+/g, ' ').trim() : null
-  }, 'the one-card supplier sheet')
+    const text = await cdp.eval(`document.querySelector('.fix-card')?.innerText ?? ''`)
+    // ⚠️ 「修改」还是「填写」看这一张自己有没有定过商家——这里它还没定过
+    // （上一步特意保住了「商家不跟着走」），所以只认后半句。
+    return text.includes('这张单据的商家') ? text.replace(/\s+/g, ' ').trim() : null
+  }, 'the one-card supplier panel')
+  findings.card_source_has_original = await cdp.eval(
+    `!!document.querySelector('.fix-card .fix-viewer')`)
   assert(findings.card_source_sheet.includes('dated-invoice.pdf')
-    && findings.card_source_sheet.includes('采购日期不动'),
-    `这张面板该说清楚它只改一张：${findings.card_source_sheet}`)
-  await cdp.click('Smoke Market', `document.querySelector('.overlay')`)
-  await cdp.click('保存', `document.querySelector('.overlay')`)
+    && findings.card_source_has_original,
+    `改一张的商家该对着原件改：${findings.card_source_sheet}`)
+  await cdp.click('Smoke Market', `document.querySelector('.fix-card')`)
+  await cdp.click('保存', `document.querySelector('.fix-card')`)
   const renamed = await waitUntil(async () => {
     const row = (await api(`/api/intake-batches/${batch.id}/items`)).data.items
       .find((item) => item.id === datedItem.id)

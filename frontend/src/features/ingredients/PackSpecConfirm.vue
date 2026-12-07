@@ -28,6 +28,22 @@ let requestSerial = 0
 
 const units = computed(() => catalog.value?.dimensions.flatMap(group => group.units.map(unit => unit.unit)) ?? [])
 const packaging = computed(() => context.value?.is_packaging ?? false)
+function unitLabel(token: string | null | undefined): string {
+  if (!token) return '所选单位'
+  return catalog.value?.dimensions.flatMap(group => group.units).find(unit => unit.unit === token)?.label || token
+}
+const purchaseLabel = computed(() => {
+  const raw = props.purchaseUnit?.trim()
+  const token = context.value?.purchase_unit
+  return raw && raw.toLowerCase() !== token?.toLowerCase() ? raw : unitLabel(token)
+})
+const incompatibleChoice = computed(() => {
+  if (chosen.value?.mode !== 'confirmed' || !chosen.value.pack_unit || !context.value?.base_unit) return false
+  const contents = chosen.value.pack_unit
+  const base = context.value.base_unit
+  const group = catalog.value?.dimensions.find(item => item.units.some(unit => unit.unit === contents))
+  return !group?.units.some(unit => unit.unit === base) || (group.name === 'package' && contents !== base)
+})
 
 async function load() {
   const serial = ++requestSerial
@@ -103,22 +119,23 @@ function useExisting() { select({ mode: 'existing', purchase_unit: context.value
     <view v-else-if="failure" class="pack-error" role="alert">{{ failure }} <button class="pack-link" @click="load">重试</button></view>
     <template v-else-if="context">
       <text v-if="!context.purchase_unit" class="pack-muted">采购单位尚未被单位目录识别；请核对原文。</text>
-      <text v-else-if="!packaging" class="pack-muted">发票按 {{ context.purchase_unit }} 买；目前按 {{ context.base_unit || '所选单位' }} 比价。若每包还有重量，先把食材的基础单位选为 g 或 kg，再确认包装内容量。</text>
+      <text v-else-if="!packaging" class="pack-muted">发票按 {{ purchaseLabel }} 买；目前按 <strong class="pack-compare-unit">{{ unitLabel(context.base_unit) }}</strong> 比价。若每包还有重量，先把食材的基础单位选为克或千克，再确认包装内容量。</text>
       <template v-else>
-        <text class="pack-muted">发票按 <strong>{{ context.purchase_unit }}</strong> 买，保留原始数量和每 {{ context.purchase_unit }} 单价；以后按 <strong>{{ context.base_unit }}</strong> 比价。</text>
-        <text v-if="context.existing" class="pack-muted">现有适用规格：1 {{ context.purchase_unit }} = {{ context.existing.pack_size }} {{ context.existing.pack_unit }}{{ context.existing.source_name ? `（${context.existing.source_name}）` : '' }}</text>
-        <text v-if="context.candidate" class="pack-muted">原文候选：{{ context.candidate.spec_text }} → 1 {{ context.purchase_unit }} = {{ context.candidate.pack_size }} {{ context.candidate.pack_unit }}。需由你确认。</text>
-        <text v-if="chosen?.mode === 'confirmed'" class="pack-success" role="status">本次采用：1 {{ context.purchase_unit }} = {{ chosen.pack_size }} {{ chosen.pack_unit }}；保存时写入这笔采购。</text>
-        <text v-else-if="chosen?.mode === 'unknown'" class="pack-muted" role="status">本次内容量待补；仍可入库，暂不生成每 {{ context.base_unit }} 价格。</text>
+        <text class="pack-muted">发票按 <strong>{{ purchaseLabel }}</strong> 买，保留原始数量和每 {{ purchaseLabel }} 单价；比价单位选的是 <strong class="pack-compare-unit">{{ unitLabel(context.base_unit) }}</strong>。</text>
+        <text v-if="context.existing" class="pack-muted">现有适用规格：1 {{ purchaseLabel }} = {{ context.existing.pack_size }} {{ unitLabel(context.existing.pack_unit) }}{{ context.existing.source_name ? `（${context.existing.source_name}）` : '' }}</text>
+        <text v-if="context.candidate" class="pack-muted">原文候选：{{ context.candidate.spec_text }} → 1 {{ purchaseLabel }} = {{ context.candidate.pack_size }} {{ unitLabel(context.candidate.pack_unit) }}。需由你确认。</text>
+        <text v-if="chosen?.mode === 'confirmed'" class="pack-success" role="status">本次采用：1 {{ purchaseLabel }} = {{ chosen.pack_size }} {{ unitLabel(chosen.pack_unit) }}；保存时写入这笔采购。</text>
+        <text v-else-if="chosen?.mode === 'unknown'" class="pack-muted" role="status">本次内容量待补；仍可入库，暂不生成每 {{ unitLabel(context.base_unit) }} 价格。</text>
         <text v-else-if="chosen?.mode === 'existing'" class="pack-success" role="status">本次采用现有规格；保存时写入这笔采购。</text>
         <text v-else-if="context.existing && !context.needs_confirmation" class="pack-success">本次将沿用现有规格，无须重复确认。</text>
+        <text v-if="incompatibleChoice" class="pack-error" role="status">内容单位是{{ unitLabel(chosen?.pack_unit) }}，比价单位是{{ unitLabel(context.base_unit) }}；两者不能直接换算，入库后暂不生成每{{ unitLabel(context.base_unit) }}价格。请检查基础单位或本次规格。</text>
         <template v-if="(context.needs_confirmation && !chosen) || editing">
           <view class="pack-row">
-            <text>1 {{ context.purchase_unit }} =</text>
+            <text>1 {{ purchaseLabel }} =</text>
             <input v-model="size" class="ui-input pack-number" aria-label="每包装内容量" inputmode="decimal" placeholder="例如 600" />
             <select v-model="innerUnit" class="ui-input pack-select" aria-label="包装内容单位">
               <option value="">选择单位</option>
-              <option v-for="unit in units.filter(value => value !== context?.purchase_unit)" :key="unit" :value="unit">{{ unit }}</option>
+              <option v-for="unit in units.filter(value => value !== context?.purchase_unit)" :key="unit" :value="unit">{{ unitLabel(unit) }}</option>
             </select>
           </view>
           <input v-model="evidence" class="ui-input" aria-label="规格原文" placeholder="原文依据，可不填" />
@@ -142,6 +159,7 @@ function useExisting() { select({ mode: 'existing', purchase_unit: context.value
 .pack-title { font-weight: 700; }
 .pack-muted { color: var(--muted); font-size: 13px; line-height: 1.5; }
 .pack-success { color: #176b4d; font-size: 13px; }
+.pack-compare-unit { font-weight: 700; text-decoration: underline; text-underline-offset: 3px; }
 .pack-error { color: var(--error); font-size: 13px; }
 .pack-row, .pack-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .pack-number { width: 120px; }.pack-select { width: 140px; }

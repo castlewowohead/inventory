@@ -1075,6 +1075,40 @@ def test_the_page_dedupes_by_normalized_description_across_invoices(
     assert invoice_service.book_ready_lines([first, second])["booked"] == 2
 
 
+def test_creating_food_with_pack_spec_also_confirms_this_purchase_after_reload(
+    invoice_service: InvoiceService, migrated_database: Database,
+) -> None:
+    invoice_id = handwritten_invoice(migrated_database, amounts=["20"], total="20")
+    line = invoice_service.get_invoice(invoice_id).lines[0]
+    description = "Shrimp Balls 20*250g"
+    complete_line(invoice_service, invoice_id, line, description=description)
+    invoice_service.update_line(invoice_id, line.id, purchase_unit="袋", source_name="Vendor A")
+    other_invoice_id = handwritten_invoice(migrated_database, amounts=["30"], total="30")
+    other_line = invoice_service.get_invoice(other_invoice_id).lines[0]
+    complete_line(invoice_service, other_invoice_id, other_line, description=description)
+    invoice_service.update_line(other_invoice_id, other_line.id,
+                                purchase_unit="袋", source_name="Vendor B")
+
+    page = invoice_service.create_and_assign_food_item(
+        [invoice_id, other_invoice_id], description_normalized=normalized(description),
+        item={"name": "Shrimp Balls", "name_zh": None, "category_id": 1,
+              "base_unit": "g", "specification": None},
+        pack_spec={"mode": "confirmed", "purchase_unit": "bag", "pack_size": "500",
+                   "pack_unit": "g", "spec_text": "500g", "source_name": "Vendor A"},
+    )
+    assert page.ready_line_count == 2
+    assert page.ready_lines[0]["pack_spec_decision"]["pack_size"] == "500"
+    assert page.ready_lines[1]["pack_spec_decision"] is None
+    assert invoice_service.food_item_intake([invoice_id]).ready_lines[0]["pack_spec_decision"]["pack_size"] == "500"
+
+    assert invoice_service.book_ready_lines([invoice_id])["booked"] == 1
+    with migrated_database.unit_of_work() as session:
+        purchase = session.get(Invoice, invoice_id).lines[0].purchases[0]
+        assert purchase.pack_size == Decimal("500")
+        assert purchase.pack_unit == "g"
+        assert purchase.pack_spec_provenance == "confirmed"
+
+
 def test_the_page_does_not_block_the_lines_that_are_ready(
     invoice_service: InvoiceService, migrated_database: Database,
     food_item: FoodItemView, other_food_item: FoodItemView,

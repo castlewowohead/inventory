@@ -475,6 +475,8 @@ export interface FoodItemIntake {
     invoice_id: number; line_id: number; food_item_id: number | null
     base_unit: string | null; purchase_unit: string | null
     source_name: string | null; description: string | null
+    /** The choice already made while creating this ingredient for this purchase. */
+    pack_spec_decision: PackDecision | null
   }>
   needs_food_item_line_count: number
   incomplete_line_count: number
@@ -591,7 +593,7 @@ export interface PriceUnits {
   dimensions: Array<{
     name: string
     label: string
-    units: Array<{ unit: string; per_reference_unit: string | null; aliases: string[] }>
+    units: Array<{ unit: string; label: string; per_reference_unit: string | null; aliases: string[] }>
   }>
   packaging_units: string[]
   rules: string[]

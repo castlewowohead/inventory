@@ -1183,12 +1183,6 @@ watch(() => props.invoiceId, () => {
         <button class="ui-button ghost delete-invoice" :disabled="actionBusy" @click="cancelInvoice">删除本张单据</button>
       </view>
     </view>
-    <view v-if="foodIntakeOpen && invoice" class="overlay" @click.self="foodIntakeOpen = false">
-      <view class="ui-card food-intake-sheet" role="dialog" aria-modal="true" aria-label="入库前确认食材">
-        <FoodItemIntakePage :invoice-id="invoice.id" @back="foodIntakeOpen = false"
-          @booked="void finishAfterFoodIntake($event.booked, $event.waiting, $event.priceSummary)" />
-      </view>
-    </view>
     <view v-if="state === 'loading'" class="state-card" role="status" aria-live="polite">正在读取单据详情…</view>
     <view v-else-if="state === 'error'" class="state-card" role="alert"><text>单据详情读取失败：{{ failure }}</text><button v-if="invoiceId !== null" class="ui-button secondary" @click="load">重试读取</button></view>
     <template v-else-if="invoice">
@@ -1318,6 +1312,13 @@ watch(() => props.invoiceId, () => {
       </view>
 
       <view class="review-grid">
+        <view v-if="foodIntakeOpen" v-show="formVisible" class="food-intake-overlay" @click.self="foodIntakeOpen = false">
+          <view class="ui-card food-intake-sheet" role="dialog" aria-modal="false" aria-label="入库前确认食材">
+            <text v-if="narrow" class="intake-mobile-hint">核对原件时可点上方「原件」，再点「填写」继续。</text>
+            <FoodItemIntakePage :invoice-id="invoice.id" @back="foodIntakeOpen = false"
+              @booked="void finishAfterFoodIntake($event.booked, $event.waiting, $event.priceSummary)" />
+          </view>
+        </view>
         <view v-show="documentVisible" class="ui-card document-pane">
           <view v-if="invoice.entry_source === 'import'" class="section">
             <text class="section-title">原始表格</text>
@@ -1340,7 +1341,7 @@ watch(() => props.invoiceId, () => {
           </OriginalDocumentViewer>
         </view>
 
-        <view v-show="formVisible" class="form-pane">
+        <view v-show="formVisible && !(narrow && foodIntakeOpen)" class="form-pane" :aria-hidden="foodIntakeOpen ? 'true' : undefined">
           <!-- 主角：识别出来的东西。 -->
           <LineTable
             :invoice="invoice"
@@ -1571,9 +1572,12 @@ watch(() => props.invoiceId, () => {
 .panel-tabs button.active { background: #fff; color: var(--ink); font-weight: 700; }
 /* Desktop: original and form side by side, each with its own scroll, so
    switching lines never scrolls the original back to the top. */
-.review-grid { min-width: 0; height: max(520px, calc(100vh - 104px)); display: grid; grid-template-columns: minmax(0, 45fr) minmax(0, 55fr); align-items: start; gap: 20px; }
-.document-pane { min-width: 0; height: 100%; overflow: hidden; padding: 0; }
-.form-pane { min-width: 0; height: 100%; display: flex; flex-direction: column; gap: 16px; overflow-y: auto; }
+.review-grid { min-width: 0; height: max(520px, calc(100vh - 104px)); display: grid; grid-template-columns: minmax(0, 45fr) minmax(0, 55fr); grid-template-rows: minmax(0, 1fr); align-items: start; gap: 20px; }
+.document-pane { grid-column: 1; grid-row: 1; min-width: 0; height: 100%; overflow: hidden; padding: 0; }
+.form-pane { grid-column: 2; grid-row: 1; min-width: 0; height: 100%; display: flex; flex-direction: column; gap: 16px; overflow-y: auto; }
+.food-intake-overlay { grid-column: 2; grid-row: 1; z-index: 20; display: flex; align-items: stretch; min-width: 0; min-height: 0; height: 100%; padding: 10px; overflow: hidden; background: rgba(17, 24, 20, 0.45); }
+.food-intake-sheet { width: 100%; height: 100%; min-width: 0; min-height: 0; overflow: auto; padding: 0; }
+.intake-mobile-hint { display: block; padding: 12px 16px 0; color: var(--muted); font-size: 13px; }
 .section { display: flex; flex-direction: column; gap: 16px; padding: 22px; min-width: 0; }
 .section-heading { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
 .section-title { font-size: 18px; font-weight: 650; }
@@ -1596,9 +1600,8 @@ watch(() => props.invoiceId, () => {
 /* U01b 的提示与 U01a 的归档说明：同一种信息卡，琥珀色，不是错误红——
    它们都不阻断任何操作。 */
 .hint-card, .archived-card { gap: 8px; border-left: 4px solid #d79a3c; }
-/* U03 的那一页，单张单据版。整批版在整理页上。 */
+/* 整屏弹层只留给管理原件；食材确认占右栏，左栏原件可继续操作。 */
 .overlay { position: fixed; inset: 0; z-index: 40; display: flex; align-items: center; justify-content: center; padding: 16px; background: rgba(17, 24, 20, 0.45); }
-.food-intake-sheet { width: min(760px, 100%); max-height: 86vh; overflow: auto; padding: 0; }
 .hint-title { font-size: 15px; font-weight: 600; color: #704007; }
 /* U02 的整页对账。对平是绿的（这一页可以一下放行），对不平是琥珀色。 */
 .page-check { gap: 8px; border-left: 4px solid var(--line); }
@@ -1651,6 +1654,8 @@ watch(() => props.invoiceId, () => {
 .check-line[aria-checked="true"] .check-box { border-color: var(--green); background: var(--green); color: #fff; }
 /* Narrow: one pane at a time, both kept mounted (see the component comment). */
 .detail-layout.narrow .review-grid { display: block; height: auto; }
+.detail-layout.narrow .food-intake-overlay { height: auto; padding: 0; overflow: visible; background: transparent; }
+.detail-layout.narrow .food-intake-sheet { height: auto; overflow: visible; }
 /* ⚠️ The narrow pane keeps a bounded height on purpose. With `height: auto` the
    original scrolls the *page* instead of the pane, and the page scroll is shared
    with the form — so coming back from 填写 would drop the user wherever the form

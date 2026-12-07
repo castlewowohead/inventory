@@ -76,6 +76,8 @@ const createPackDecision = ref<PackDecision | null>(null)
 const createPackPending = ref(false)
 const linePackDecisions = ref<Record<number, PackDecision>>({})
 const pendingPackLines = ref<Record<number, boolean>>({})
+const visiblePackLines = computed(() => (intake.value?.ready_lines ?? []).filter(line =>
+  !line.pack_spec_decision && (pendingPackLines.value[line.line_id] || linePackDecisions.value[line.line_id])))
 const savedPrices = ref<string[]>([])
 
 /**
@@ -121,12 +123,14 @@ const categoryBusy = ref(false)
 const unitGroups = ref<Array<{
   name: string
   label: string
-  units: Array<{ unit: string; aliases: string[] }>
+  units: Array<{ unit: string; label: string; aliases: string[] }>
 }>>([])
 const packagingUnits = ref<string[]>([])
 const unitsError = ref('')
 /** 原件上的采购单位用不了时记在这儿，用来说明「箱」去哪了。 */
 const droppedUnit = ref('')
+const newBaseUnitLabel = computed(() => unitGroups.value.flatMap(group => group.units)
+  .find(unit => unit.unit === newBaseUnit.value)?.label || newBaseUnit.value)
 
 const entries = computed(() => intake.value?.entries ?? [])
 const readyCount = computed(() => intake.value?.ready_line_count ?? 0)
@@ -663,7 +667,7 @@ async function book() {
                 aria-haspopup="listbox" :aria-expanded="openMenu === 'unit'" aria-label="基础单位"
                 :disabled="!unitGroups.length" @click="toggleMenu('unit')">
                 <text :class="{ 'select-placeholder': !newBaseUnit }">
-                  {{ newBaseUnit || (unitsError ? '单位目录没读到' : '请选择基础单位') }}
+                  {{ newBaseUnitLabel || (unitsError ? '单位目录没读到' : '请选择基础单位') }}
                 </text>
                 <text class="select-caret" aria-hidden="true">{{ openMenu === 'unit' ? '▲' : '▼' }}</text>
               </button>
@@ -683,7 +687,7 @@ async function book() {
                     <button v-for="item in group.units" :key="item.unit" class="select-option"
                       :class="{ chosen: item.unit === newBaseUnit }"
                       :aria-pressed="item.unit === newBaseUnit"
-                      @click="chooseUnit(item.unit)">{{ item.unit }}</button>
+                      @click="chooseUnit(item.unit)">{{ item.label }}</button>
                   </template>
                 </scroll-view>
                 <!--
@@ -693,7 +697,7 @@ async function book() {
                   需要知道的事。
                 -->
                 <view v-if="packagingUnits.length" class="select-foot">
-                  <text class="muted small">发票按箱或包购买，基础单位可以选 g、kg、ml 或瓶等实际比价单位；下面确认「1 箱/包 = 多少」后，本笔采购仍保留原始每箱/包价格。</text>
+                  <text class="muted small">发票按箱或包购买，基础单位可以选克、千克、毫升或瓶等实际比价单位；下面确认「1 箱/包 = 多少」后，本笔采购仍保留原始每箱/包价格。</text>
                 </view>
               </view>
             </view>
@@ -713,11 +717,12 @@ async function book() {
         </view>
       </view>
 
-      <view v-if="intake.ready_lines.length" class="ui-card entry">
-        <text class="entry-name">本次采购的包装规格</text>
-        <view v-for="line in intake.ready_lines" :key="line.line_id" class="field">
+      <view v-if="intake.ready_lines.length" v-show="visiblePackLines.length" class="ui-card entry">
+        <text class="entry-name">还需确认的采购包装</text>
+        <text class="muted">这些采购的包装内容量尚未确认，或原文与常用规格不同。上面新建食材时确认过的规格会直接用于入库。</text>
+        <view v-for="line in intake.ready_lines" v-show="!line.pack_spec_decision && (pendingPackLines[line.line_id] || linePackDecisions[line.line_id])" :key="line.line_id" class="field">
           <text class="field-label">{{ line.description || `第 ${line.line_id} 行` }} · {{ line.source_name || '未填供应商' }}</text>
-          <PackSpecConfirm :purchase-unit="line.purchase_unit" :food-item-id="line.food_item_id"
+          <PackSpecConfirm v-if="!line.pack_spec_decision" :purchase-unit="line.purchase_unit" :food-item-id="line.food_item_id"
             :base-unit="line.base_unit" :description="line.description" :source-name="line.source_name"
             :ready="true" @decision="value => { if (value) linePackDecisions[line.line_id] = value; else delete linePackDecisions[line.line_id] }"
             @pending="value => pendingPackLines[line.line_id] = value" />

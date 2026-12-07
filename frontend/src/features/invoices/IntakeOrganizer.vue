@@ -45,7 +45,6 @@ import {
   refillIntakeForm, setIntakeItemNotPurchase, undoIntakeMove, withdrawIntakeForms,
   type IntakeBatch, type IntakeGroup, type IntakeItem, type IntakeSource, type Invoice
 } from '../../shared/api'
-import FoodItemIntakePage from './FoodItemIntakePage.vue'
 import { isNarrowViewport, watchViewport } from '../../shared/platform/viewport'
 import { attachFloatingHandle, boardDragSupported, cancelBoardDrag, startBoardDrag } from '../../shared/platform/dragBoard'
 import DateFieldInput from './DateFieldInput.vue'
@@ -125,8 +124,6 @@ const lastMove = ref<{ id: number; text: string } | null>(null)
 const failed = ref<{ key: string; zone: DropZone; items: IntakeItem[] } | null>(null)
 const preview = ref<IntakeItem | null>(null)
 const cardMenu = ref<IntakeItem | null>(null)
-/** U03：入库前的食材页。整批一页，所以入口在这里而不在每张草稿上。 */
-const foodIntakeOpen = ref(false)
 /** U01a：归档成「不是进货单」的那几页，以及它们那一折的开合与出错提示。 */
 const ARCHIVED_PAGE = 50
 const archived = ref<IntakeItem[]>([])
@@ -155,12 +152,13 @@ interface MovePanel {
 }
 const panel = ref<MovePanel | null>(null)
 /**
- * 改日期/改商家的那张小面板。`single` 为真时改的是**一张卡片**（第 17 节 ①），
- * `choices` 是可以直接点的商家名：这张纸自己读出的，加上这一批里已经有的。
+ * 改**一整组**日期/商家的那张小面板。
+ *
+ * ⚠️ 单张卡片不走这里：改一张的日期或商家都弹补填面板，对着原件改
+ * （`openDateEdit` / `openSourceEdit`）。
  */
 const groupEdit = ref<{
   kind: 'date' | 'source'; items: IntakeItem[]; value: string
-  single: boolean; choices: string[]
 } | null>(null)
 const loadingGroupEdit = ref(false)
 /**
@@ -1308,7 +1306,7 @@ async function openGroupEdit(kind: 'date' | 'source', targets: BoardTarget[], va
     if (pages.some((page) => page.total > 200)) { error.value = '这一组超过 200 项，请分批修改。'; return }
     const items = pages.flatMap((page) => page.items)
     if (!items.length) { error.value = '组内没有可修改的内容，请刷新。'; return }
-    groupEdit.value = { kind, items, value, single: false, choices: [] }
+    groupEdit.value = { kind, items, value }
     error.value = ''
   } catch (reason) { error.value = errorMessage(reason) }
   finally { loadingGroupEdit.value = false }
@@ -1318,8 +1316,12 @@ async function openGroupEdit(kind: 'date' | 'source', targets: BoardTarget[], va
  * 只改这一张卡片的商家（第 17 节 ①）。
  *
  * 用的是组上「修改商家」那条同一个命令（`action: "source"`，带版本检查与撤销
- * 记录），只是作用在一项上，日期一个字不动。面板上先给两类现成的名字：**这张纸
- * 自己读出的**（放错组之后它仍然在候选里，只是不再显示），和这一批里已有的商家。
+ * 记录），只是作用在一项上，日期一个字不动。
+ *
+ * ⚠️ 弹的是**补填队列那一张面板**，和「改日期」一样（2026-12-07 反馈）：商家名
+ * 也印在纸上，光一个小对话框加一排名字，人只能凭记忆认。可点的名字面板自己
+ * 有（`fixChoices`：这张纸读出的，加这一批已有的），所以这里只管把现有的值放
+ * 进格子。
  */
 function openSourceEdit(item: IntakeItem) {
   cardMenu.value = null
@@ -1328,12 +1330,11 @@ function openSourceEdit(item: IntakeItem) {
     conflict.value = '这一项正在填表，整理页不能改它的商家；可在填表页修改，或先「撤回填表」。'
     return
   }
-  const paper = paperSourceOf(item)
-  const choices = [...new Set([...(paper ? [paper] : []), ...knownSources.value])]
-    .filter((name) => !sameSource(name, item.decided_source_name))
-  groupEdit.value = {
-    kind: 'source', items: [item], value: item.decided_source_name ?? paper ?? '',
-    single: true, choices
+  fixPick.value = { item, fields: ['source_name'] }
+  fixDraftFor = item.id
+  fixDraft.value = {
+    date: item.decided_purchase_date ?? '',
+    source: item.decided_source_name ?? paperSourceOf(item) ?? ''
   }
   error.value = ''
 }
@@ -1765,13 +1766,6 @@ onUnmounted(() => {
               </view>
             </view>
           </view>
-          <!-- U03：入库前的食材页。**整批一页**，所以入口在这里（最后一组下面、
-               收口按钮上面），不在每张草稿上——那正是这一步要从逐行入账里拆出来的
-               东西。 -->
-          <view v-if="canMove" class="ui-card food-intake-entry">
-            <text class="muted">数字填完之后，在这里确认食材并入库。只问第一次出现的商品。</text>
-            <button class="ui-button" @click="foodIntakeOpen = true">入库前确认食材</button>
-          </view>
           <!-- U01a：归档成「不是进货单」的那几页。它们不在任何一组里，所以单独
                列在这里——归档是可撤销的，撤不回来的归档就是删除。 -->
           <view v-if="archived.length" class="ui-card archived">
@@ -1835,19 +1829,9 @@ onUnmounted(() => {
     <view v-if="groupEdit" class="overlay" @click.self="groupEdit = null">
       <view class="ui-card sheet">
         <text class="sheet-title">
-          {{ groupEdit.single
-            ? `修改「${groupEdit.items[0].original_name} ${cardLocation(groupEdit.items[0])}」的商家`
-            : `修改这 ${groupEdit.items.length} 项的${groupEdit.kind === 'date' ? '日期' : '商家'}` }}
+          修改这 {{ groupEdit.items.length }} 项的{{ groupEdit.kind === 'date' ? '日期' : '商家' }}
         </text>
-        <text class="muted">
-          {{ groupEdit.single
-            ? '只改这一张；它的采购日期不动。改完它会落到那一天的这家商家下面。'
-            : '系统建议尚未写成人工决定；这里的修改会应用到这一组的所有内容。' }}
-        </text>
-        <view v-if="groupEdit.choices.length" class="choices">
-          <button v-for="name in groupEdit.choices" :key="name" class="choice"
-            :class="{ active: groupEdit.value === name }" @click="groupEdit.value = name">{{ name }}</button>
-        </view>
+        <text class="muted">系统建议尚未写成人工决定；这里的修改会应用到这一组的所有内容。</text>
         <DateFieldInput v-if="groupEdit.kind === 'date'" v-model="groupEdit.value" label="新日期" />
         <input v-else v-model="groupEdit.value" class="ui-input" placeholder="商家名称" aria-label="新商家名称" />
         <view class="sheet-actions">
@@ -1923,12 +1907,6 @@ onUnmounted(() => {
           <button class="ui-button" :disabled="dateBusy" @click="removeDateGroup">删除类别</button>
           <button class="ui-button secondary" @click="dateToDelete = null">取消</button>
         </view>
-      </view>
-    </view>
-
-    <view v-if="foodIntakeOpen && batch" class="overlay" @click.self="foodIntakeOpen = false">
-      <view class="ui-card sheet wide food-intake-sheet" role="dialog" aria-modal="true" aria-label="入库前确认食材">
-        <FoodItemIntakePage :batch-id="batch.id" @back="foodIntakeOpen = false" @booked="refresh()" />
       </view>
     </view>
 
@@ -2198,9 +2176,6 @@ onUnmounted(() => {
    ⚠️ `.ui-card` 自己不带 padding（`tokens.css`），每处自己给：漏了这一行，
    标题和文件名就直接贴在卡片边框上。值与 `.notice` 取齐。 */
 .archived { gap: 8px; padding: 14px 18px; }
-/* U03 的入口与那一页。整批一页，所以它和收口按钮在同一列上。 */
-.food-intake-entry { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
-.food-intake-sheet { max-height: 86vh; overflow: auto; padding: 0; }
 .archived-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
 .archived-title { font-size: 15px; font-weight: 600; }
 .archived-rows { display: flex; flex-direction: column; gap: 8px; margin-top: 6px; }

@@ -247,20 +247,21 @@ try {
   await cdp.eval(clickByText('选择分类'))
   await cdp.eval(clickByText('Packaging Smoke', '.option-list button,.option-list uni-button'))
   await cdp.eval(clickByText('选择基础单位'))
-  await cdp.eval(`(() => { const node=[...document.querySelectorAll('.unit-options button,.unit-options uni-button')].find(n=>n.textContent.trim()==='g'); if(!node) throw new Error('no g option'); node.click(); return true })()`)
+  await cdp.eval(`(() => { const node=[...document.querySelectorAll('.unit-options button,.unit-options uni-button')].find(n=>n.textContent.trim()==='克'); if(!node) throw new Error('no 克 option'); node.click(); return true })()`)
   await cdp.eval(setInput('采购单位', '袋'))
-  await waitUntil(async () => (await cdp.eval('document.body.innerText')).includes('发票按 bag 买'), 'Chinese alias normalized')
+  await waitUntil(async () => (await cdp.eval('document.body.innerText')).includes('发票按 袋 买'), 'Chinese purchase unit displayed')
   await cdp.eval(setInput('每包装内容量', '600'))
   await cdp.eval(selectValue('包装内容单位', 'g'))
   await cdp.eval(clickByText('确认本次规格'))
-  assert((await cdp.eval('document.body.innerText')).includes('本次采用：1 bag = 600 g'), 'confirmed preview')
+  assert((await cdp.eval('document.body.innerText')).includes('本次采用：1 袋 = 600 克'), 'confirmed preview')
   await cdp.eval(clickByText('保存食材'))
   const food = await waitUntil(async () => {
     const result = await api('/api/food-items?limit=100')
     return result.items.find(row => row.name === 'Browser Sesame Oil')
   }, 'ingredient saved with pack spec')
   findings.ingredient = { id: food.id, base_unit: food.base_unit,
-    visible: (await cdp.eval('document.body.innerText')).includes('Browser Sesame Oil') }
+    visible: await waitUntil(async () => (await cdp.eval('document.body.innerText')).includes('Browser Sesame Oil'),
+      'saved ingredient visible') }
   assert(findings.ingredient.visible, 'saved ingredient appears in the real page')
   const preferred = await api(`/api/prices/pack-specs?food_item_id=${food.id}`)
   findings.preferred = preferred.items.map(row => ({ unit: row.purchase_unit, size: row.pack_size, inner: row.pack_unit }))
@@ -290,14 +291,48 @@ try {
   await waitUntil(async () => (await api(`/api/invoices/${invoiceId}`)).invoice_date === '2026-12-07', 'invoice date saved')
   await cdp.eval(clickByText('全部正确，入账并完成'))
   await waitUntil(async () => (await cdp.eval('document.body.innerText')).includes('入库前：确认食材'), 'food intake page')
+  const splitOverlay = await cdp.eval(`(() => {
+    const original = document.querySelector('.document-pane')
+    const mask = document.querySelector('.food-intake-overlay')
+    const zoom = [...original.querySelectorAll('button,uni-button')].find(node => node.textContent.trim() === '放大')
+    if (!mask || !zoom) return null
+    const paper = original.getBoundingClientRect()
+    const shade = mask.getBoundingClientRect()
+    const button = zoom.getBoundingClientRect()
+    return { beside: shade.left >= paper.right - 1,
+      zoomUncovered: zoom.contains(document.elementFromPoint(button.left + button.width / 2, button.top + button.height / 2)),
+      formCovered: !!document.elementFromPoint(shade.left + shade.width / 2, shade.top + shade.height / 2)?.closest('.food-intake-overlay') }
+  })()`)
+  assert(splitOverlay?.beside && splitOverlay.zoomUncovered && splitOverlay.formCovered,
+    `intake covers only the form: ${JSON.stringify(splitOverlay)}`)
+  const zoomBefore = await cdp.eval(`document.querySelector('.document-pane .toolbar-text').textContent`)
+  await cdp.eval(clickByText('放大', '.document-pane button,.document-pane uni-button'))
+  assert((await cdp.eval(`document.querySelector('.document-pane .toolbar-text').textContent`)) !== zoomBefore,
+    'original zoom remains interactive during pack confirmation')
+  findings.original_access = true
+  await cdp.send('Emulation.setDeviceMetricsOverride',
+    { width: 390, height: 800, deviceScaleFactor: 1, mobile: false })
+  await cdp.eval(`window.dispatchEvent(new Event('resize'))`)
+  await waitUntil(async () => await cdp.eval(`document.querySelector('.detail-layout')?.classList.contains('narrow')`),
+    'narrow review layout')
+  await cdp.eval(clickByText('原件', '.panel-tabs button,.panel-tabs uni-button'))
+  await waitUntil(async () => await cdp.eval(`getComputedStyle(document.querySelector('.document-pane')).display !== 'none'`),
+    'narrow original tab')
+  assert(await cdp.eval(`getComputedStyle(document.querySelector('.food-intake-overlay')).display === 'none'`),
+    'intake panel hides while reading original on narrow screen')
+  await cdp.eval(clickByText('填写', '.panel-tabs button,.panel-tabs uni-button'))
+  await waitUntil(async () => await cdp.eval(`getComputedStyle(document.querySelector('.food-intake-overlay')).display !== 'none'`),
+    'narrow intake tab')
+  await cdp.send('Emulation.clearDeviceMetricsOverride')
+  await cdp.eval(`window.dispatchEvent(new Event('resize'))`)
   await cdp.eval(clickByText('Browser Sesame Oil', '.candidates button,.candidates uni-button'))
   await waitUntil(async () => (await cdp.eval('document.body.innerText')).includes('原文候选'), '500g candidate')
   const intakeText = await cdp.eval('document.body.innerText')
-  assert(intakeText.includes('现有适用规格：1 bag = 600 g')
+  assert(intakeText.includes('现有适用规格：1 袋 = 600 克')
     && intakeText.includes('原文候选：500g'), 'shows existing and unconfirmed candidate')
   findings.candidate_displayed = true
   await cdp.eval(clickByText('确认本次规格'))
-  assert((await cdp.eval('document.body.innerText')).includes('本次采用：1 bag = 500 g'), '500g decision visible')
+  assert((await cdp.eval('document.body.innerText')).includes('本次采用：1 袋 = 500 克'), '500g decision visible')
   await cdp.eval(clickByText('入库这 1 行'))
   await waitUntil(async () => (await cdp.eval('document.body.innerText')).includes('暂时无法完成操作')
     || (await api(`/api/invoices/${invoiceId}`)).lines[0].status === 'confirmed', 'booking response', 5000)
@@ -335,20 +370,31 @@ try {
   await cdp.eval(`document.querySelector('.category-select [aria-label="分类"]').click()`)
   await cdp.eval(clickByText('Packaging Smoke', '.category-select .select-option'))
   await cdp.eval(`document.querySelector('.unit-select [aria-label="基础单位"]').click()`)
-  await cdp.eval(`(() => { const node=[...document.querySelectorAll('.unit-select .select-option')].find(n=>n.textContent.trim()==='bottle'); if(!node) throw new Error('no bottle'); node.click(); return true })()`)
-  await waitUntil(async () => (await cdp.eval('document.body.innerText')).includes('发票按 case 买'), 'CS normalized to case')
+  await cdp.eval(`(() => { const node=[...document.querySelectorAll('.unit-select .select-option')].find(n=>n.textContent.trim()==='盒'); if(!node) throw new Error('no 盒 option'); node.click(); return true })()`)
+  await waitUntil(async () => (await cdp.eval('document.body.innerText')).includes('比价单位选的是 盒'), 'box base displayed as 盒')
   await cdp.eval(setInput('每包装内容量', '24'))
   await cdp.eval(selectValue('包装内容单位', 'bottle'))
   await cdp.eval(clickByText('确认本次规格'))
-  assert((await cdp.eval('document.body.innerText')).includes('本次采用：1 case = 24 bottle'), 'case bottle decision')
+  assert((await cdp.eval('document.body.innerText')).includes('内容单位是瓶，比价单位是盒'), 'incompatible units explained')
+  await cdp.eval(`document.querySelector('.unit-select [aria-label="基础单位"]').click()`)
+  await cdp.eval(`(() => { const node=[...document.querySelectorAll('.unit-select .select-option')].find(n=>n.textContent.trim()==='瓶'); if(!node) throw new Error('no 瓶 option'); node.click(); return true })()`)
+  await waitUntil(async () => (await cdp.eval('document.body.innerText')).includes('发票按 CS 买'), 'original CS displayed')
+  await waitUntil(async () => (await cdp.eval('document.body.innerText')).includes('比价单位选的是 瓶'), 'bottle base displayed')
+  await cdp.eval(setInput('每包装内容量', '24'))
+  await cdp.eval(selectValue('包装内容单位', 'bottle'))
+  await cdp.eval(clickByText('确认本次规格'))
+  assert((await cdp.eval('document.body.innerText')).includes('本次采用：1 CS = 24 瓶'), 'case bottle decision')
   await cdp.eval(clickByText('新建并使用'))
   await waitUntil(async () => (await cdp.eval('document.body.innerText')).includes('入库这 1 行'), 'case item assigned')
+  assert(!(await cdp.eval('document.body.innerText')).includes('还需确认的采购包装'),
+    'creation choice is not asked again before booking')
   await cdp.eval(clickByText('入库这 1 行'))
   await waitUntil(async () => (await api(`/api/invoices/${caseInvoice}`)).lines[0].status === 'confirmed', 'case booked')
   const caseFood = (await api('/api/food-items?limit=100')).items.find(row => row.name === 'Browser Cola')
   assert(caseFood?.base_unit === 'bottle', 'case ingredient created with bottle base')
   const casePrices = (await api(`/api/prices/food-items/${caseFood.id}/history`)).items
   assert(casePrices[0].purchase.purchase_unit === 'CS' && casePrices[0].purchase.pack_size === '24'
+    && casePrices[0].purchase.pack_spec_provenance === 'confirmed'
     && casePrices[0].conversion.normalized_unit_price === '1.00', '1 case = 24 bottles price')
   findings.case_price = { invoice_unit: casePrices[0].purchase.purchase_unit,
     pack_size: casePrices[0].purchase.pack_size,

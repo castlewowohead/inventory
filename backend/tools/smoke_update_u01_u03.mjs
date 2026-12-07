@@ -603,7 +603,7 @@ try {
       name: document.querySelector('.create-form [aria-label="食材名称"] input')?.value,
       unit: document.querySelector('.create-form .unit-select .select-face')?.textContent.trim()
     })`)
-    return seen.unit?.includes('each') ? seen : null
+    return seen.unit?.includes('个') ? seen : null
   }, '新建表单预填')
   assert(findings.create_form.name === 'Lychee Jelly',
     `新建表单预填：${JSON.stringify(findings.create_form)}`)
@@ -728,7 +728,7 @@ try {
     'archive undone on the board')
   findings.board_after_undo = (await api(`/api/intake-batches/${batch.id}/items`)).total
 
-  // 整批入口：上传的两页 → 分组 → 送审 → 人工补齐草稿 → 食材页 → 入库。
+  // 服务端仍可按批次核对；整理页不再提供第二个入库入口。
   const ungrouped = (await api(`/api/intake-batches/${batch.id}/items`)).items
   await api(`/api/intake-batches/${batch.id}/moves`, json('POST', {
     request_key: 'u03-batch-acceptance', action: 'group',
@@ -758,18 +758,15 @@ try {
   await cdp.send('Emulation.setDeviceMetricsOverride',
     { width: 390, height: 844, deviceScaleFactor: 1, mobile: true })
   await cdp.eval(`location.href='http://127.0.0.1:${WEB}/?view=organize&batch=${batch.id}'`)
-  await waitUntil(async () => (await cdp.eval('document.body.innerText')).includes('入库前确认食材'),
-    'batch intake entry on narrow viewport')
-  await cdp.eval(clickByText('入库前确认食材'))
-  await waitUntil(async () => (await cdp.eval(`document.querySelector('.food-intake-sheet .book-all')?.textContent.trim()`))?.includes('入库这 1 行'),
-    'batch food page on narrow viewport')
+  await waitUntil(async () => (await cdp.eval('document.body.innerText')).includes('按日期和商家整理'),
+    'organizer on narrow viewport')
   findings.narrow = await cdp.eval(`({ width: innerWidth,
     pageWidth: document.documentElement.scrollWidth,
     viewportWidth: document.documentElement.clientWidth,
-    sheetVisible: !!document.querySelector('.food-intake-sheet') })`)
-  assert(findings.narrow.width === 390 && findings.narrow.sheetVisible,
-    `窄屏食材页未打开：${JSON.stringify(findings.narrow)}`)
-  await cdp.eval(clickByText('入库这 1 行', '.food-intake-sheet .book button,.food-intake-sheet .book uni-button'))
+    legacyEntry: document.body.innerText.includes('入库前确认食材') })`)
+  assert(findings.narrow.width === 390 && !findings.narrow.legacyEntry,
+    `整理页不应再显示重复的入库入口：${JSON.stringify(findings.narrow)}`)
+  await api(`/api/intake-batches/${batch.id}/food-item-intake/book`, { method: 'POST' })
   await waitUntil(async () => (await api('/api/purchases?limit=50')).total === 3,
     'batch known item booked')
   const stillWaiting = await api(`/api/intake-batches/${batch.id}/food-item-intake`)
@@ -1010,9 +1007,9 @@ try {
   findings.pack_unit_form = await waitUntil(async () => {
     const face = await cdp.eval(
       `document.querySelector('.create-form .unit-select .select-face').textContent.trim()`)
-    return face.includes('case') ? { face, hint: await cdp.eval(
+    return face.includes('箱') ? { face, hint: await cdp.eval(
       `document.querySelector('.create-form .unit-select .unit-hint')?.innerText.trim() ?? ''`) } : null
-  }, '原件上的「箱」预填成 case')
+  }, '原件上的「箱」预填为箱')
   // 填上了就不该再有那句「这个写法认不出来」——它只留给真正认不出来的写法。
   assert(findings.pack_unit_form.hint === '',
     `「箱」既然填得上，就不该再解释它为什么填不上：${JSON.stringify(findings.pack_unit_form)}`)
@@ -1025,8 +1022,8 @@ try {
        .map((n)=>n.textContent.trim())`)
   // ③ 计量单位和计件单位**都要在**：少了前者是回归，少了后者就是 U21 没落地
   // ——后端认了「箱」而界面上选不到，等于什么都没改。
-  assert(findings.unit_options.includes('each') && findings.unit_options.includes('lb')
-    && findings.unit_options.includes('case') && findings.unit_options.includes('bottle'),
+  assert(findings.unit_options.includes('个') && findings.unit_options.includes('磅')
+    && findings.unit_options.includes('箱') && findings.unit_options.includes('瓶'),
     `单位目录要同时有计量单位和计件单位：${JSON.stringify(findings.unit_options)}`)
 
   await cdp.eval(`document.querySelector('.create-form .unit-select .select-face').click()`)

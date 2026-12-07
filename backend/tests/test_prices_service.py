@@ -1390,5 +1390,13 @@ def test_units_catalog_states_the_volume_system_and_the_two_refusals() -> None:
         for alias in entry["aliases"]
     }
     assert {"箱", "瓶", "lbs"} <= aliases
+    labels = {
+        entry["unit"]: entry["label"]
+        for dimension in catalog["dimensions"]
+        for entry in dimension["units"]
+    }
+    assert labels["case"] == "箱"
+    assert labels["box"] == "盒"
+    assert labels["bottle"] == "瓶"
     assert any("密度" in rule for rule in catalog["rules"])
     assert any("箱规" in rule for rule in catalog["rules"])

@@ -6,7 +6,7 @@ import PackSpecConfirm from './PackSpecConfirm.vue'
 
 const props = defineProps<{ item?: FoodItem | null; categories: Category[]; existingActionLabel?: string }>()
 const emit = defineEmits<{ saved: [item: FoodItem]; cancel: []; openExisting: [id: number] }>()
-const unitGroups = ref<Array<{ name: string; label: string; units: Array<{ unit: string }> }>>([])
+const unitGroups = ref<Array<{ name: string; label: string; units: Array<{ unit: string; label: string }> }>>([])
 const unitsLoading = ref(true)
 const unitsError = ref('')
 const name = ref(props.item?.name ?? '')
@@ -27,6 +27,8 @@ const fieldErrors = ref<Record<string, string>>({})
 const existing = ref<{ id: number; name: string; name_zh: string | null } | null>(null)
 const categoryLabel = computed(() => props.categories.find(category => category.id === categoryId.value)?.name_zh
   || props.categories.find(category => category.id === categoryId.value)?.name || '选择分类')
+const baseUnitLabel = computed(() => unitGroups.value.flatMap(group => group.units)
+  .find(unit => unit.unit === baseUnit.value)?.label || baseUnit.value)
 
 async function loadUnits() {
   unitsLoading.value = true
@@ -130,11 +132,11 @@ async function save() {
     </view>
     <view class="field">
       <text class="field-label">基础单位 *</text>
-      <button class="ui-input select-button" aria-label="选择基础单位" :aria-expanded="openMenu === 'unit'" :disabled="unitsLoading || !!unitsError" @click="toggleMenu('unit')">{{ baseUnit || (unitsLoading ? '正在加载单位…' : '选择基础单位') }} <text aria-hidden="true">⌄</text></button>
+      <button class="ui-input select-button" aria-label="选择基础单位" :aria-expanded="openMenu === 'unit'" :disabled="unitsLoading || !!unitsError" @click="toggleMenu('unit')">{{ baseUnitLabel || (unitsLoading ? '正在加载单位…' : '选择基础单位') }} <text aria-hidden="true">⌄</text></button>
       <view v-if="openMenu === 'unit'" class="option-list ui-card unit-options">
         <view v-for="group in unitGroups" :key="group.name">
           <text class="unit-group">{{ group.label || group.name }}</text>
-          <button v-for="unit in group.units" :key="unit.unit" class="option" @click="selectUnit(unit.unit)">{{ unit.unit }}</button>
+          <button v-for="unit in group.units" :key="unit.unit" class="option" @click="selectUnit(unit.unit)">{{ unit.label }}</button>
         </view>
       </view>
       <view v-if="unitsError" class="field-error" role="alert">{{ unitsError }} <button class="more-button" @click="loadUnits">重试加载单位</button></view>

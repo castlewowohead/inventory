@@ -227,19 +227,6 @@ function changeCurrency(value: string | number) {
   form.value.currency = ['USD', 'CNY'][Number(value)] ?? 'USD'
   void save(['currency'])
 }
-function calculateTotal() {
-  const summary = props.invoice.reconciliation
-  if (!summary.confirmed_count) { errorText.value = '请先确认采购明细，再计算总额。'; return }
-  if (summary.confirmed_amount === null) { errorText.value = '已确认的明细使用不同币种，无法直接相加。'; return }
-  if (summary.status === 'currency_mismatch' || summary.status === 'currency_required') {
-    errorText.value = '请先统一单据和采购明细的币种。'
-    return
-  }
-  form.value.invoice_total = summary.confirmed_amount
-  editingSuggestions.value = new Set([...editingSuggestions.value, 'invoice_total'])
-  errorText.value = ''
-  void save(['invoice_total'])
-}
 const stopGuard = registerLeaveGuard(
   () => dirty.value ? '单据信息有未保存的修改。离开会丢掉这些修改。' : null,
   () => reset(props.invoice)
@@ -271,7 +258,6 @@ onUnmounted(stopGuard)
               <button class="edit" :disabled="saving" @click="edit('source_name')">修改</button>
             </view>
           </view>
-          <button v-if="field.key === 'invoice_total'" class="calculate" :disabled="saving" @click="calculateTotal">计算总额</button>
           <text v-if="fieldError[field.key]" class="field-error" role="alert">{{ fieldError[field.key] }}</text>
         </template>
         <text v-else>{{ form[field.key] || '待填' }}</text>
@@ -294,10 +280,9 @@ onUnmounted(stopGuard)
 .ai-review { display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap; color:var(--muted); font-size:13px; }
 .ai-actions, .form-actions { display:flex; gap:8px; flex-wrap:wrap; }
 .ai-actions button { width:auto; min-height:42px; margin:0; padding:8px 12px; color:#fff; border:0; font-size:13px; }
-.ai-actions button::after, .calculate::after { border:0; }
+.ai-actions button::after { border:0; }
 .accept { background:var(--green); }
 .edit { background:#a23f32; }
-.calculate { align-self:flex-start; width:auto; min-height:38px; margin:0; padding:6px 0; border:0; background:transparent; color:var(--green); font-size:14px; }
 .picker-text { display:flex; align-items:center; }
 .field-error { color:var(--error); font-size:13px; }
 @media (max-width:899px) { .header-card { padding:16px; } .header-grid { grid-template-columns:1fr; gap:14px; } }

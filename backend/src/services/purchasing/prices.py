@@ -98,6 +98,7 @@ from src.services.catalog.units import (
     CALCULATION_PRECISION,
     DIMENSIONS,
     DIMENSION_LABELS,
+    UNIT_LABELS,
     PACKAGE_DIMENSION_PREFIX,
     PACKAGING_UNIT_TOKENS,
     UNIT_FACTORS,
@@ -1539,6 +1540,7 @@ class PriceService:
         def unit_entry(token: str, *, factor: Decimal | None) -> dict[str, Any]:
             return {
                 "unit": token,
+                "label": UNIT_LABELS[token],
                 "per_reference_unit": (
                     format_decimal(factor) if factor is not None else None
                 ),

@@ -158,6 +158,15 @@ DIMENSION_LABELS: Final[dict[str, str]] = {
     PACKAGE_DIMENSION_PREFIX: "按件计数（瓶 / 罐 / 箱……）",
 }
 
+# 单位目录的显示名；token 仍用于存储和换算。case 与 box 必须区分，中文「箱」归 case。
+UNIT_LABELS: Final[dict[str, str]] = {
+    "lb": "磅", "oz": "盎司", "g": "克", "kg": "千克",
+    "gallon": "加仑", "qt": "夸脱", "pt": "品脱", "fl_oz": "液量盎司",
+    "l": "升", "ml": "毫升", "each": "个", "dozen": "打",
+    "bag": "袋", "bottle": "瓶", "box": "盒", "can": "罐",
+    "carton": "纸盒", "case": "箱", "cup": "杯", "jar": "罐子", "pack": "包",
+}
+
 # 中间运算的精度。除不尽的那几步（例如 g → lb）需要足够多的有效位，使得最终
 # 量化到 4 位小数时不会受中间截断影响；28 位是 decimal 的默认值，这里写明并
 # 上调到 34，与 IEEE 754 decimal128 一致，便于复核。
@@ -593,6 +602,7 @@ __all__ = [
     "PACKAGING_UNIT_TOKENS",
     "PackSpecReading",
     "UNIT_FACTORS",
+    "UNIT_LABELS",
     "UnitError",
     "UnknownUnitError",
     "VOLUME_SYSTEM",
