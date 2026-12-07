@@ -336,6 +336,7 @@ def food_item_intake_payload(view: FoodItemIntakeView) -> dict[str, Any]:
         ],
         "invoice_ids": list(view.invoice_ids),
         "ready_line_count": view.ready_line_count,
+        "ready_lines": list(view.ready_lines),
         "needs_food_item_line_count": view.needs_food_item_line_count,
         "incomplete_line_count": view.incomplete_line_count,
         "booked_line_count": view.booked_line_count,

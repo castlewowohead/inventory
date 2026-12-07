@@ -75,6 +75,7 @@ PURCHASE_FIELDS = (
     "line_amount",
     "currency",
     "accept_amount_mismatch",
+    "pack_spec",
 )
 # `food_item_id` 不在必填里：调整行可以不指向食材（整单折让）。正常采购行必须有，
 # 那条规则由 Service 判断（它才知道 line_kind）。
@@ -141,6 +142,7 @@ def create_purchase() -> tuple[Response, int]:
         original_description=payload.get("original_description"),
         currency=payload.get("currency", "USD"),
         accept_amount_mismatch=_flag(payload, "accept_amount_mismatch"),
+        pack_spec=payload.get("pack_spec"),
     )
     return jsonify(purchase_payload(view)), 201
 
@@ -168,6 +170,17 @@ def update_purchase(purchase_id: int) -> tuple[Response, int]:
         currency=field(payload, "currency"),
         reason=payload.get("reason"),
         accept_amount_mismatch=_flag(payload, "accept_amount_mismatch"),
+    )
+    return jsonify(purchase_payload(view)), 200
+
+
+@purchases_bp.patch("/purchases/<int:purchase_id>/pack-spec")
+def correct_purchase_pack_spec(purchase_id: int) -> tuple[Response, int]:
+    payload = json_object(request)
+    reject_unknown_fields(payload, ("pack_spec", "reason"))
+    require_present(payload, ("pack_spec", "reason"))
+    view = service().correct_pack_spec(
+        purchase_id, decision=payload["pack_spec"], reason=payload["reason"]
     )
     return jsonify(purchase_payload(view)), 200
 

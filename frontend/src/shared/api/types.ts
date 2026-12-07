@@ -471,6 +471,11 @@ export interface FoodItemIntake {
   selected_entries: FoodItemIntakeEntry[]
   invoice_ids: number[]
   ready_line_count: number
+  ready_lines: Array<{
+    invoice_id: number; line_id: number; food_item_id: number | null
+    base_unit: string | null; purchase_unit: string | null
+    source_name: string | null; description: string | null
+  }>
   needs_food_item_line_count: number
   incomplete_line_count: number
   booked_line_count: number
@@ -523,6 +528,10 @@ export interface Purchase {
   quantity: DecimalText
   purchase_unit: string | null
   purchase_unit_normalized: string | null
+  pack_size: string | null
+  pack_unit: string | null
+  pack_spec_text: string | null
+  pack_spec_provenance: 'confirmed' | 'preferred' | 'legacy_inferred' | 'unknown' | null
   unit_price: DecimalText
   line_amount: DecimalText
   currency: string | null
@@ -589,7 +598,7 @@ export interface PriceUnits {
 }
 
 export interface PackSpec {
-  id: number
+  id: number | null
   food_item_id: number
   food_item?: FoodItemRef
   source_name: string | null
@@ -601,6 +610,28 @@ export interface PackSpec {
   note: string | null
   created_at: string
   updated_at: string
+}
+
+export interface PackDecision {
+  mode: 'confirmed' | 'unknown' | 'existing'
+  purchase_unit: string
+  pack_size?: string
+  pack_unit?: string
+  spec_text?: string | null
+  remember?: boolean
+  change_kind?: 'product_change' | 'correction'
+  reason?: string | null
+  source_name?: string | null
+}
+
+export interface PackSpecContext {
+  purchase_unit: string | null
+  base_unit: string | null
+  is_packaging: boolean
+  existing: { id: number; pack_size: string; pack_unit: string; spec_text: string | null; source_name: string | null } | null
+  candidate: { pack_size: string; pack_unit: string; spec_text: string } | null
+  needs_confirmation: boolean
+  change_suspected: boolean
 }
 
 export interface PriceHistory {

@@ -484,6 +484,14 @@ class Purchase(Base, TimestampMixin):
     purchase_unit_normalized: Mapped[Optional[str]] = mapped_column(
         String(PURCHASE_UNIT_MAX_LENGTH)
     )
+    # The confirmed contents of one purchased package.  A preferred pack_specs
+    # row may change later; price history must never read that mutable row.
+    pack_size: Mapped[Optional[Decimal]] = mapped_column(DecimalAsInteger(QUANTITY_SCALE))
+    pack_unit: Mapped[Optional[str]] = mapped_column(String(BASE_UNIT_MAX_LENGTH))
+    pack_spec_text: Mapped[Optional[str]] = mapped_column(String(60))
+    pack_spec_provenance: Mapped[Optional[str]] = mapped_column(String(24))
+    pack_spec_reference_id: Mapped[Optional[int]] = mapped_column(Integer)
+    pack_spec_match: Mapped[Optional[str]] = mapped_column(String(24))
     unit_price: Mapped[Decimal] = mapped_column(
         DecimalAsInteger(UNIT_PRICE_SCALE), nullable=False
     )
@@ -1054,7 +1062,7 @@ class OcrRoute(Base, TimestampMixin):
 #
 # `purchases` 上刻意**没有**加 `normalized_unit_price` 列：标准化价格是派生值，
 # 由 `services/purchasing/prices.py` 在查询时算（决定与理由见 docs/stru_dev.md 步骤 09）。
-# 落一列回填的话，箱规一改、采购记录一改，那列就悄悄过期——而它看起来仍然像个
+# 落一列回填的话，采购记录或其规格快照更正后，那列就悄悄过期——而它看起来仍然像个
 # 可信的数字。这正是本项目反复防的那一类错误。
 
 PACK_SPEC_TEXT_MAX_LENGTH = 60
@@ -1088,20 +1096,15 @@ class PackSpec(Base, TimestampMixin):
     差 6 倍，而且两种读法各自都算得通。所以换算依据只能是**人确认过一次**的事实，
     存在这里；原文放 `spec_text` 作为他当时依据的证据，**不参与计算**。
 
-    **键是（食材, 来源, 包装单位）**，不是采购记录。理由是产品上的：箱规是这家
-    供应商的长期事实，不是某一张单据的属性。维护一次，这家这种货的**历史与以后**
-    的采购全部能算出标准化价格；否则每来一张新单据都要重填一遍箱规，而老板要的
-    恰恰是少操作。
+    **键是（食材, 来源, 包装单位）**，用于下一笔采购预填。每笔采购保存当时
+    确认的规格快照，常用规格变化不会改动已入库采购的价格。
 
     `source_name_normalized` **可空**，表示「不限来源」：步骤 04 允许采购来源留空
     （老板直接去超市也要能录），那些记录只能靠不限来源的箱规。查找顺序是**先精确
     来源、再不限来源**，由 `repositories/purchasing/prices.py` 实现。
 
-    ⚠️ **代价要说明白**：改一条箱规会让**历史**标准化价格跟着变。这与步骤 04 已定的
-    口径一致（「统计按当前值算，所以改过数值之后上个月的均价会跟着变——修正后的值
-    才是事实」），而且价格响应里会标明用的是哪一条箱规（`pack_spec_id` 与
-    `spec_text`），所以数字变了解释得清。按生效日期分段的箱规（同一家中途换了包装）
-    本轮**不做**：没有实测样本支持，先不造这个复杂度。
+    同一供应商换包装时更新常用规格，旧采购保持旧规格；填错旧采购时逐笔更正并
+    写入修改日志，两种操作有不同的审计类型。
     """
 
     __tablename__ = "pack_specs"
@@ -1123,8 +1126,8 @@ class PackSpec(Base, TimestampMixin):
     pack_size: Mapped[Decimal] = mapped_column(
         DecimalAsInteger(PACK_SIZE_SCALE), nullable=False
     )
-    # 基础单位 token（lb / g / ml / each……）。不能是包装单位，否则「1 箱 = 6 箱」
-    # 这种循环定义会存进来；由 services/catalog/units.py 的 require_measurement_unit 校验。
+    # 内容单位 token（lb / g / ml / bottle 等）。可为另一种包装单位，
+    # 例如 1 case = 24 bottle；只拒绝 1 case = N case 这种循环定义。
     pack_unit: Mapped[str] = mapped_column(
         String(BASE_UNIT_MAX_LENGTH), nullable=False
     )
@@ -1166,6 +1169,20 @@ class PackSpec(Base, TimestampMixin):
             f"source={self.source_name_normalized!r}, "
             f"1 {self.purchase_unit_normalized} = {self.pack_size!r} {self.pack_unit!r})"
         )
+
+
+class PackSpecChange(Base):
+    """Audit trail for edits to a preferred specification, never price history."""
+
+    __tablename__ = "pack_spec_changes"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    pack_spec_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True)
+    change_kind: Mapped[str] = mapped_column(String(24), nullable=False)
+    reason: Mapped[str] = mapped_column(String(300), nullable=False)
+    before_json: Mapped[Optional[str]] = mapped_column(Text)
+    after_json: Mapped[Optional[str]] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(UtcDateTime, nullable=False, default=utcnow)
 
 
 class PriceAlertSettings(Base, TimestampMixin):

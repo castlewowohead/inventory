@@ -2,6 +2,7 @@ import { apiRequest, apiRequestBinary, type BinaryResponse } from './request'
 import type {
   Category, CategoryKind, ExtractionJob, Health, ItemList, Page, FoodItem, FoodItemIntake, FoodItemSuggestions, MergePlan, Invoice, InvoiceLine, MatchCandidate, Purchase, PriceUnits, PriceHistory, MonthlyPrices, WeeklyPrices, SourcePrices, PriceAlerts, AlertSettings, IntakeBatch, IntakeBatchFile, IntakeGroupPage, IntakeItem,
   IntakeMoveResult, IntakeUnfinishedPage
+  , PackDecision, PackSpecContext
 } from './types'
 
 export { ApiError, errorMessage, userMessage } from './errors'
@@ -526,6 +527,13 @@ export const assignFoodItemIntake = (
     data: { description_normalized: descriptionNormalized, food_item_id: foodItemId }
   })
 
+export const createAndAssignFoodItemIntake = (
+  target: { batchId?: number; invoiceId?: number },
+  descriptionNormalized: string, item: FoodItemInput, packSpec: PackDecision | null
+) => apiRequest<FoodItemIntake>(`${intakeBase(target)}/create` as `/${string}`, {
+  method: 'POST', data: { description_normalized: descriptionNormalized, item, pack_spec: packSpec }
+})
+
 /** Removes a choice made on the intake page without deleting the food item. */
 export const unassignFoodItemIntake = (
   target: { batchId?: number; invoiceId?: number }, descriptionNormalized: string
@@ -546,11 +554,12 @@ export const bookFoodItemIntake = (
    * 「原件上写的确实是这个数」。⚠️ 只在**人点过那一下之后**才传 true：
    * 服务端的 `create_purchase` 不带它就是 400，这是行内算术唯一的闸门。
    */
-  acceptAmountMismatch = false
+  acceptAmountMismatch = false,
+  packSpecs: Record<number, PackDecision> = {}
 ) =>
   apiRequest<BookOutcome>(`${intakeBase(target)}/book` as `/${string}`, {
     method: 'POST',
-    ...(acceptAmountMismatch ? { data: { accept_amount_mismatch: true } } : {})
+    data: { accept_amount_mismatch: acceptAmountMismatch, pack_specs: packSpecs }
   })
 
 // --- F11：表格预览、创建与采购明细下载 --------------------------------------
@@ -606,6 +615,20 @@ export const exportWeeklyCosts = (
 
 // --- 价格历史与基础单位目录 ------------------------------------------------
 export const getPriceUnits = () => apiRequest<PriceUnits>('/api/prices/units')
+export const getPackSpecContext = (query: {
+  purchase_unit: string; food_item_id?: number; base_unit?: string;
+  source_name?: string; description?: string
+}) => apiRequest<PackSpecContext>(`/api/prices/pack-specs/context?${new URLSearchParams(
+  Object.entries(query).filter(([, value]) => value !== undefined).map(([key, value]) => [key, String(value)])
+)}`)
+export const createFoodItemWithPackSpec = (item: FoodItemInput, packSpec: PackDecision | null) =>
+  apiRequest<FoodItem>('/api/prices/food-item-with-pack-spec', {
+    method: 'POST', data: { item, pack_spec: packSpec }
+  })
+export const correctPurchasePackSpec = (id: number, packSpec: PackDecision, reason: string) =>
+  apiRequest<Purchase>(`/api/purchases/${id}/pack-spec`, {
+    method: 'PATCH', data: { pack_spec: packSpec, reason }
+  })
 export const getPriceHistory = (foodItemId: number, currency: string | null, offset = 0) => {
   const params = new URLSearchParams({ limit: '20', offset: String(offset) })
   if (currency) params.set('currency', currency)

@@ -16,9 +16,12 @@
 | GET    | /api/prices/alert-settings             | 提醒阈值与开关                              |
 | PUT    | /api/prices/alert-settings             | 改阈值 / 开关                               |
 | GET    | /api/prices/pack-specs                 | 箱规列表                                    |
+| GET    | /api/prices/pack-specs/context         | 本次采购的规格候选、常用规格与确认状态      |
 | POST   | /api/prices/pack-specs                 | 新增或更新一条箱规（同一个键是更新）        |
+| GET    | /api/prices/pack-specs/<id>/changes    | 常用规格的变更记录                          |
 | DELETE | /api/prices/pack-specs/<id>            | 删一条箱规                                  |
 | GET    | /api/prices/pack-specs/pending         | 待补箱规清单（按涉及金额排序）              |
+| POST   | /api/prices/food-item-with-pack-spec   | 同一事务创建食材与常用规格                  |
 
 几处与别的模块不同的约定：
 
@@ -28,9 +31,8 @@
    相加得到的数没有意义却长得像均价。响应与错误 `details` 都带
    `available_currencies`，前端据此让人选一个。
 3. **`POST /api/prices/pack-specs` 是 upsert**。键是（食材, 来源, 包装单位）：
-   同一个键再提交一次表达的是"这个箱规填错了/变了"。返回 201（新建）或 200（更新），
-   并带上 `affected_purchase_count`——⚠️ 改箱规会让**历史**均价跟着变，这个数字
-   是让那件事可见的最低成本做法。
+   同一个键再提交一次更新下次采购的常用规格。每笔采购保存自己的规格快照，
+   因此 `affected_purchase_count` 为 0；更正旧采购走逐笔更正接口并留理由。
 4. **本模块只读采购记录，不写**。标准化价格是派生值；采购记录的数量、单位与金额
    要改请走 `PATCH /api/purchases/<id>`，那条路有修改日志。
 """
@@ -60,6 +62,7 @@ from src.api.schemas.request import (
 from src.factory import get_database
 from src.services.catalog.ingredients import DEFAULT_LIMIT, MAX_LIMIT
 from src.services.purchasing.prices import DEFAULT_MONTHS, DEFAULT_WEEKS, PriceService
+from src.api.schemas.catalog import food_item_payload
 
 prices_bp = Blueprint("prices", __name__, url_prefix="/api/prices")
 
@@ -71,6 +74,8 @@ PACK_SPEC_FIELDS = (
     "pack_unit",
     "spec_text",
     "note",
+    "change_kind",
+    "reason",
 )
 # `source_name` 不必填：留空表示「不限来源」，手工录入时常常没有来源名。
 PACK_SPEC_REQUIRED_FIELDS = (
@@ -163,6 +168,28 @@ def update_alert_settings() -> tuple[Response, int]:
     return jsonify(alert_settings_payload(view)), 200
 
 
+@prices_bp.get("/pack-specs/context")
+def pack_spec_context() -> tuple[Response, int]:
+    context = service().pack_spec_context(
+        food_item_id=query_int(request.args, "food_item_id"),
+        base_unit=query_text(request.args, "base_unit"),
+        purchase_unit=query_text(request.args, "purchase_unit"),
+        source_name=query_text(request.args, "source_name"),
+        description=query_text(request.args, "description"),
+    )
+    return jsonify(context), 200
+
+
+@prices_bp.post("/food-item-with-pack-spec")
+def create_food_item_with_pack_spec() -> tuple[Response, int]:
+    payload = json_object(request)
+    reject_unknown_fields(payload, ("item", "pack_spec"))
+    require_present(payload, ("item",))
+    created = service().create_food_item_with_pack_spec(
+        item=payload["item"], pack_spec=payload.get("pack_spec"))
+    return jsonify(food_item_payload(created)), 201
+
+
 @prices_bp.get("/pack-specs")
 def list_pack_specs() -> tuple[Response, int]:
     page = service().list_pack_specs(
@@ -198,9 +225,8 @@ def pending_pack_specs() -> tuple[Response, int]:
 def save_pack_spec() -> tuple[Response, int]:
     """新增或更新一条箱规。
 
-    同一个（食材, 来源, 包装单位）再提交一次是**更新**而不是 409：那表达的是
-    "这个箱规我填错了/变了"。⚠️ 更新会让**历史**标准化价格跟着变（口径与步骤 04
-    的「统计按当前值算」一致），所以响应里带 `affected_purchase_count`。
+    同一个（食材, 来源, 包装单位）再提交一次会更新下一笔采购的预填规格。
+    历史采购使用自己的规格快照，响应中的 `affected_purchase_count` 为 0。
     """
     payload = json_object(request)
     reject_unknown_fields(payload, PACK_SPEC_FIELDS)
@@ -213,14 +239,13 @@ def save_pack_spec() -> tuple[Response, int]:
         pack_unit=payload.get("pack_unit"),
         spec_text=payload.get("spec_text"),
         note=payload.get("note"),
+        change_kind=payload.get("change_kind", "product_change"),
+        reason=payload.get("reason"),
     )
     body = pack_spec_payload(view)
     body["created"] = created
     body["affected_purchase_count"] = affected
-    body["notice"] = (
-        f"这条箱规影响 {affected} 条采购记录的标准化价格（含历史记录）。"
-        "原始数量、单位与金额没有被改动——标准化价格是查询时算出来的派生值。"
-    )
+    body["notice"] = "已保存为以后采购的常用规格；已入库采购的内容量和价格保持原样。"
     return jsonify(body), (201 if created else 200)
 
 
@@ -237,11 +262,14 @@ def delete_pack_spec(pack_spec_id: int) -> tuple[Response, int]:
             {
                 "status": "deleted",
                 "affected_purchase_count": affected,
-                "message": (
-                    f"箱规已删除；{affected} 条采购记录因此重新变成「待补箱规」，"
-                    "采购记录本身没有改动。"
-                ),
+                "message": "常用规格已删除；已入库采购的内容量和价格保持原样。",
             }
         ),
         200,
     )
+
+
+@prices_bp.get("/pack-specs/<int:pack_spec_id>/changes")
+def pack_spec_changes(pack_spec_id: int) -> tuple[Response, int]:
+    rows = service().pack_spec_changes(pack_spec_id)
+    return jsonify({"items": rows, "total": len(rows)}), 200

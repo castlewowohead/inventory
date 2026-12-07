@@ -100,6 +100,7 @@ from src.api.schemas.intake import (
 from src.api.schemas.request import (
     json_object,
     optional_body_flag,
+    book_body,
     query_bool,
     query_int,
     reject_unknown_fields,
@@ -714,6 +715,19 @@ def batch_food_item_intake(batch_id: int) -> tuple[Response, int]:
     return jsonify(food_item_intake_payload(view)), 200
 
 
+@intake_bp.post("/<int:batch_id>/food-item-intake/create")
+def batch_create_and_assign_food_item(batch_id: int) -> tuple[Response, int]:
+    payload = json_object(request)
+    reject_unknown_fields(payload, ("description_normalized", "item", "pack_spec"))
+    ids = IntakeReviewService(get_database(current_app)).invoice_ids(batch_id)
+    if not ids:
+        raise ConflictError("这一批还没有送审的单据。", details={"batch_id": batch_id})
+    view = build_services(current_app)[0].create_and_assign_food_item(
+        ids, description_normalized=payload.get("description_normalized"),
+        item=payload.get("item"), pack_spec=payload.get("pack_spec"))
+    return jsonify(food_item_intake_payload(view)), 201
+
+
 @intake_bp.post("/<int:batch_id>/food-item-intake/assign")
 def batch_assign_food_item(batch_id: int) -> tuple[Response, int]:
     """把一句描述挂到一个食材上——**这一批里所有写着这句话的待入库行一起挂**。"""
@@ -750,8 +764,9 @@ def batch_book_ready_lines(batch_id: int) -> tuple[Response, int]:
     ids = IntakeReviewService(get_database(current_app)).invoice_ids(batch_id)
     if not ids:
         raise ConflictError("这一批还没有送审的单据。", details={"batch_id": batch_id})
+    accept, pack_specs = book_body(request)
     outcome = build_services(current_app)[0].book_ready_lines(
-        ids, accept_amount_mismatch=optional_body_flag(request, "accept_amount_mismatch")
+        ids, accept_amount_mismatch=accept, pack_specs=pack_specs
     )
     return (
         jsonify(
@@ -771,7 +786,7 @@ def _empty_food_item_intake() -> dict:
     return {
         "entries": [], "selected_entries": [], "invoice_ids": [], "ready_line_count": 0,
         "needs_food_item_line_count": 0, "incomplete_line_count": 0,
-        "booked_line_count": 0,
+        "booked_line_count": 0, "ready_lines": [],
         "notes": ["这一批还没有送审的单据，没有要入库的行。"],
     }
 

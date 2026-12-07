@@ -67,6 +67,7 @@ from src.models import (
 from src.repositories.catalog.ingredients import FoodItemRepository
 from src.repositories.invoicing.invoices import InvoiceRepository
 from src.repositories.purchasing.purchases import PurchaseRepository, PurchaseRevisionRepository
+from src.repositories.purchasing.prices import PackSpecRepository
 from src.services.catalog.ingredients import (
     BASE_UNITS,
     DEFAULT_LIMIT,
@@ -494,6 +495,10 @@ class PurchaseView:
     quantity: Decimal
     purchase_unit: str
     purchase_unit_normalized: str | None
+    pack_size: Decimal | None
+    pack_unit: str | None
+    pack_spec_text: str | None
+    pack_spec_provenance: str | None
     unit_price: Decimal
     line_amount: Decimal
     currency: str
@@ -521,6 +526,10 @@ class PurchaseView:
             quantity=purchase.quantity,
             purchase_unit=purchase.purchase_unit,
             purchase_unit_normalized=purchase.purchase_unit_normalized,
+            pack_size=purchase.pack_size,
+            pack_unit=purchase.pack_unit,
+            pack_spec_text=purchase.pack_spec_text,
+            pack_spec_provenance=purchase.pack_spec_provenance,
             unit_price=purchase.unit_price,
             line_amount=purchase.line_amount,
             currency=purchase.currency,
@@ -851,6 +860,7 @@ class PurchaseService:
         invoice_line_id: int | None = None,
         accept_amount_mismatch: bool = False,
         session: Session | None = None,
+        pack_spec: dict[str, Any] | None = None,
     ) -> PurchaseView:
         """新增一条采购记录或调整行。每次采购追加，不覆盖旧价格。
 
@@ -888,6 +898,9 @@ class PurchaseService:
 
         with self._database.unit_of_work(session) as active:
             self._require_food_item_for_line(active, food_item_id, line_kind=kind)
+            pack_snapshot = self._purchase_pack_snapshot(
+                active, food_item_id, clean, pack_spec
+            )
             purchase = Purchase(
                 line_kind=kind,
                 food_item_id=food_item_id,
@@ -901,6 +914,12 @@ class PurchaseService:
                 quantity=clean["quantity"],
                 purchase_unit=clean["purchase_unit"],
                 purchase_unit_normalized=clean["purchase_unit_normalized"],
+                pack_size=pack_snapshot[0],
+                pack_unit=pack_snapshot[1],
+                pack_spec_text=pack_snapshot[2],
+                pack_spec_provenance=pack_snapshot[3],
+                pack_spec_reference_id=pack_snapshot[4],
+                pack_spec_match=pack_snapshot[5],
                 unit_price=clean["unit_price"],
                 line_amount=clean["line_amount"],
                 currency=clean["currency"],
@@ -910,6 +929,63 @@ class PurchaseService:
             )
             PurchaseRepository(active).add(purchase)
             return PurchaseView.of(purchase)
+
+    @staticmethod
+    def _purchase_pack_snapshot(
+        session: Session, food_item_id: int | None,
+        clean: dict[str, Any], decision: dict[str, Any] | None,
+    ) -> tuple[Decimal | None, str | None, str | None, str | None, int | None, str | None]:
+        """Freeze a confirmed package at booking; a later template edit is irrelevant."""
+        from src.services.catalog.units import (
+            canonical_packaging_unit, canonical_base_unit, convert,
+            find_pack_spec_in_description, require_base_unit, UnitError,
+        )
+        unit = canonical_packaging_unit(clean["purchase_unit"])
+        if unit is None or food_item_id is None:
+            if decision is not None:
+                raise ValidationError("这行不是包装单位，不能填写包装规格。",
+                                      details={"field": "pack_spec"})
+            return None, None, None, None, None, None
+        if decision is not None:
+            if not isinstance(decision, dict) or decision.get("mode") not in ("confirmed", "unknown", "existing"):
+                raise ValidationError("包装规格选择无效。", details={"field": "pack_spec"})
+            chosen_unit = decision.get("purchase_unit")
+            if chosen_unit is not None and canonical_packaging_unit(chosen_unit) != unit:
+                raise ValidationError("包装规格的采购单位与本行不一致。",
+                                      details={"field": "pack_spec.purchase_unit"})
+            if decision["mode"] == "unknown":
+                return None, None, None, "unknown", None, None
+            if decision["mode"] == "confirmed":
+                size = parse_decimal(decision.get("pack_size"), field="pack_size",
+                                     scale=QUANTITY_SCALE, allow_zero=False)
+                inner = require_base_unit(decision.get("pack_unit"), field="pack_unit")
+                if inner == unit:
+                    raise ValidationError("包装内容单位不能与采购包装单位相同。",
+                                          details={"field": "pack_unit"})
+                item = FoodItemRepository(session).get(food_item_id)
+                assert item is not None
+                try:
+                    convert(size, inner, item.base_unit)
+                except UnitError as exc:
+                    raise ValidationError(str(exc), details={"field": "pack_unit"}) from exc
+                text = optional_text(decision.get("spec_text"), field="spec_text", max_length=60)
+                return size, inner, text, "confirmed", None, "confirmed"
+        spec = PackSpecRepository(session).find_for_purchase(
+            food_item_id=food_item_id,
+            source_name_normalized=clean["source_name_normalized"],
+            purchase_unit_normalized=unit,
+        )
+        if spec is None:
+            return None, None, None, "unknown", None, None
+        candidate = find_pack_spec_in_description(clean["original_description"])
+        if candidate and candidate.usable and (
+            candidate.pack_size != spec.pack_size or candidate.pack_unit != spec.pack_unit
+        ):
+            # The paper suggests a changed package.  Never silently use the old one.
+            if decision is None or decision["mode"] != "existing":
+                return None, None, candidate.raw_text, "unknown", None, None
+        return (spec.pack_size, spec.pack_unit, spec.spec_text, "preferred", spec.id,
+                "exact_source" if spec.source_name_normalized is not None else "any_source")
 
     # --- 查询 ---
 
@@ -1268,6 +1344,17 @@ class PurchaseService:
                 clean=clean,
                 amount_mismatch=mismatch,
             )
+            identity_changed = (
+                target_food_item_id != purchase.food_item_id
+                or clean["purchase_unit"] != purchase.purchase_unit
+                or clean["source_name_normalized"] != purchase.source_name_normalized
+            )
+            if identity_changed and purchase.pack_size is not None:
+                for key, before in (("pack_size", purchase.pack_size),
+                                    ("pack_unit", purchase.pack_unit),
+                                    ("pack_spec_provenance", purchase.pack_spec_provenance)):
+                    changed[key] = {"before": str(before) if before is not None else None,
+                                    "after": None if key != "pack_spec_provenance" else "unknown"}
             if not changed:
                 return PurchaseView.of(purchase)
 
@@ -1286,6 +1373,14 @@ class PurchaseService:
             purchase.line_amount = clean["line_amount"]
             purchase.currency = clean["currency"]
             purchase.amount_mismatch = mismatch
+            if identity_changed:
+                # An old package confirmation belongs to the old item/unit/source.
+                purchase.pack_size = None
+                purchase.pack_unit = None
+                purchase.pack_spec_text = None
+                purchase.pack_spec_provenance = "unknown"
+                purchase.pack_spec_reference_id = None
+                purchase.pack_spec_match = None
 
             PurchaseRevisionRepository(session).add(
                 PurchaseRevision(
@@ -1295,6 +1390,53 @@ class PurchaseService:
                     reason=clean_reason,
                 )
             )
+            session.flush()
+            session.refresh(purchase)
+            return PurchaseView.of(purchase)
+
+    def correct_pack_spec(
+        self, purchase_id: int, *, decision: dict[str, Any], reason: Any,
+    ) -> PurchaseView:
+        """Correct one purchase's contents with an explicit audit entry.
+
+        This differs from changing a supplier's preferred package for future
+        invoices: only this purchase and its derived price can change.
+        """
+        clean_reason = optional_text(reason, field="reason", max_length=REVISION_REASON_MAX_LENGTH)
+        if not clean_reason:
+            raise ValidationError("更正已入库规格时请填写原因。", details={"field": "reason"})
+        with self._database.unit_of_work() as session:
+            purchase = self._load_purchase(session, purchase_id)
+            if purchase.voided_at is not None:
+                raise ConflictError("已作废的采购不能更正规格。")
+            values = {"purchase_unit": purchase.purchase_unit,
+                      "source_name_normalized": purchase.source_name_normalized,
+                      "original_description": purchase.original_description}
+            snapshot = self._purchase_pack_snapshot(
+                session, purchase.food_item_id, values, decision)
+            old = (purchase.pack_size, purchase.pack_unit, purchase.pack_spec_text,
+                   purchase.pack_spec_provenance, purchase.pack_spec_reference_id,
+                   purchase.pack_spec_match)
+            new = snapshot
+            if old == new:
+                return PurchaseView.of(purchase)
+            changed = {
+                key: {"before": str(before) if before is not None else None,
+                      "after": str(after) if after is not None else None}
+                for key, before, after in zip(
+                    ("pack_size", "pack_unit", "pack_spec_text", "pack_spec_provenance",
+                     "pack_spec_reference_id", "pack_spec_match"),
+                    old, new,
+                ) if before != after
+            }
+            (purchase.pack_size, purchase.pack_unit, purchase.pack_spec_text,
+             purchase.pack_spec_provenance, purchase.pack_spec_reference_id,
+             purchase.pack_spec_match) = snapshot
+            PurchaseRevisionRepository(session).add(PurchaseRevision(
+                purchase_id=purchase.id, action="spec_correction",
+                changed_fields=json.dumps(changed, ensure_ascii=False),
+                reason=clean_reason,
+            ))
             session.flush()
             session.refresh(purchase)
             return PurchaseView.of(purchase)

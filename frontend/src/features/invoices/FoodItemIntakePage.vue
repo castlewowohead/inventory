@@ -22,11 +22,14 @@
  */
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import {
-  assignFoodItemIntake, bookFoodItemIntake, createCategory, createFoodItem, errorMessage,
-  getCategories, getFoodItemIntake, getPriceUnits, unassignFoodItemIntake,
-  type Category, type CategoryKind, type FoodItem, type FoodItemIntake, type FoodItemIntakeEntry
+  assignFoodItemIntake, bookFoodItemIntake, createCategory, errorMessage,
+  getCategories, getFoodItemIntake, getPriceUnits, getPriceHistory, createAndAssignFoodItemIntake,
+  unassignFoodItemIntake,
+  type Category, type CategoryKind, type FoodItem, type FoodItemIntake, type FoodItemIntakeEntry,
+  type PackDecision
 } from '../../shared/api'
 import IngredientPicker from '../ingredients/IngredientPicker.vue'
+import PackSpecConfirm from '../ingredients/PackSpecConfirm.vue'
 
 const props = defineProps<{ batchId?: number; invoiceId?: number }>()
 const emit = defineEmits<{
@@ -36,7 +39,7 @@ const emit = defineEmits<{
    * U03「不阻断」）。父组件据此决定能不能顺势收口——它不该再 book 一次去问，
    * 那只会拿到一个 409。
    */
-  booked: [outcome: { booked: number; waiting: number }]
+  booked: [outcome: { booked: number; waiting: number; priceSummary: string }]
 }>()
 
 const target = computed(() => props.batchId !== undefined
@@ -47,6 +50,7 @@ const state = ref<'loading' | 'ready' | 'error'>('loading')
 const failure = ref('')
 const busy = ref(false)
 const actionError = ref('')
+const bookError = ref('')
 const actionNote = ref('')
 /** 保留进入页面时的卡片：assign 后服务端会从待确认列表移除它，界面仍需显示选中态。 */
 const displayedEntries = ref<FoodItemIntakeEntry[]>([])
@@ -68,6 +72,11 @@ const newName = ref('')
 const newNameZh = ref('')
 const newCategoryId = ref<number | null>(null)
 const newBaseUnit = ref('')
+const createPackDecision = ref<PackDecision | null>(null)
+const createPackPending = ref(false)
+const linePackDecisions = ref<Record<number, PackDecision>>({})
+const pendingPackLines = ref<Record<number, boolean>>({})
+const savedPrices = ref<string[]>([])
 
 /**
  * 分类下拉**自己画**，不走 `<picker>`（2026-12-07，用户要求）。
@@ -152,6 +161,8 @@ function matchNote(entry: FoodItemIntakeEntry) {
 
 async function load() {
   state.value = 'loading'
+  linePackDecisions.value = {}
+  pendingPackLines.value = {}
   try {
     intake.value = await getFoodItemIntake(target.value)
     const selectedEntries = intake.value.selected_entries ?? []
@@ -267,6 +278,8 @@ async function chooseFromPicker(foodItemId: number, foodItem: FoodItem) {
 function openCreate(entry: FoodItemIntakeEntry) {
   creatingFor.value = entry.description_normalized
   createError.value = ''
+  createPackDecision.value = null
+  createPackPending.value = Boolean(entry.purchase_unit)
   // 模型读出来的描述**只当预填用**（U03）：R01 那种「本邨枯萍某邨3斗」让人改文字
   // 没意义，他也不知道该打什么；真正的动作是选择已有候选，或者在这里起个名字。
   newName.value = entry.suggested_name || entry.description
@@ -400,17 +413,25 @@ async function createAndAssign(entry: FoodItemIntakeEntry) {
     createError.value = '新建食材要填名称、分类和基础单位。'
     return
   }
+  if (createPackPending.value) { createError.value = '请确认包装规格，或选择「不知道，稍后补」。'; return }
   busy.value = true
   createError.value = ''
   try {
-    const created = await createFoodItem({
+    const updated = await createAndAssignFoodItemIntake(target.value, entry.description_normalized, {
       name: newName.value.trim(),
       name_zh: newNameZh.value.trim() || null,
       category_id: newCategoryId.value,
       base_unit: newBaseUnit.value.trim(),
       specification: null
-    })
-    await applyAssignment(entry, created.id, created.name_zh || created.name)
+    }, createPackDecision.value ? { ...createPackDecision.value, source_name: entry.source_name } : null)
+    intake.value = updated
+    const selected = updated.selected_entries.find(row => row.description_normalized === entry.description_normalized)?.food_item
+    if (selected) selectedFoodItems.value = {
+      ...selectedFoodItems.value,
+      [entry.description_normalized]: { id: selected.id, name: selected.name_zh || selected.name }
+    }
+    creatingFor.value = null
+    createError.value = ''
   } catch (reason) {
     createError.value = errorMessage(reason)
   } finally { busy.value = false }
@@ -418,26 +439,67 @@ async function createAndAssign(entry: FoodItemIntakeEntry) {
 
 async function book() {
   if (busy.value || readyCount.value === 0) return
+  if (Object.values(pendingPackLines.value).some(Boolean)) {
+    bookError.value = '请先确认需要处理的包装规格，或选择「不知道，稍后补」。'
+    return
+  }
   busy.value = true
-  actionError.value = ''
+  bookError.value = ''
+  const bookingLines = intake.value?.ready_lines ?? []
   try {
-    const outcome = await bookFoodItemIntake(target.value)
+    const outcome = await bookFoodItemIntake(target.value, false, linePackDecisions.value)
     intake.value = outcome.intake
+    for (const row of outcome.results.filter(row => row.ok)) {
+      delete linePackDecisions.value[row.line_id]
+      delete pendingPackLines.value[row.line_id]
+    }
     actionNote.value = outcome.failed
       ? `已入库 ${outcome.booked} 行，${outcome.failed} 行没能入库，请看下面的提示。`
       : `已入库 ${outcome.booked} 行。`
     if (outcome.failed) {
-      actionError.value = outcome.results
+      bookError.value = outcome.results
         .filter((row) => !row.ok)
         .map((row) => row.error?.message ?? '这一行暂时入不了库。')
         .join('；')
     }
-    emit('booked', {
-      booked: outcome.booked,
-      waiting: outcome.intake.needs_food_item_line_count
-    })
+    savedPrices.value = []
+    const foodByLine = new Map(bookingLines.map(line => [line.line_id, line.food_item_id]))
+    const bookedByFood = new Map<number, Set<number>>()
+    for (const row of outcome.results) {
+      const foodId = foodByLine.get(row.line_id)
+      if (!row.ok || !row.purchase_id || !foodId) continue
+      if (!bookedByFood.has(foodId)) bookedByFood.set(foodId, new Set())
+      bookedByFood.get(foodId)!.add(row.purchase_id)
+    }
+    for (const [foodId, remaining] of bookedByFood) {
+      try {
+        let offset = 0
+        while (remaining.size) {
+          const history = await getPriceHistory(foodId, null, offset)
+          for (const row of history.items) {
+            if (!remaining.delete(row.purchase.id)) continue
+            const conversion = row.conversion
+            savedPrices.value.push(conversion.normalized_unit_price !== null
+              ? `${row.purchase.quantity} ${row.purchase.purchase_unit} · ${row.purchase.currency} ${conversion.normalized_unit_price}/${conversion.base_unit}`
+              : conversion.status === 'pending_pack_spec'
+                ? `${row.purchase.quantity} ${row.purchase.purchase_unit} · 原始价格已保存，内容量待补`
+                : `${row.purchase.quantity} ${row.purchase.purchase_unit} · 原始价格已保存，暂不能按 ${conversion.base_unit} 比价`)
+          }
+          offset += history.items.length
+          if (!history.items.length || offset >= history.total) break
+        }
+        if (remaining.size) savedPrices.value.push('已入库，部分价格摘要未查到；请到价格历史查看。')
+      } catch { savedPrices.value.push('已入库，价格摘要暂时读取失败；请到价格历史重试。') }
+    }
+    if (!outcome.failed) {
+      emit('booked', {
+        booked: outcome.booked,
+        waiting: outcome.intake.needs_food_item_line_count,
+        priceSummary: savedPrices.value.join('；')
+      })
+    }
   } catch (reason) {
-    actionError.value = errorMessage(reason)
+    bookError.value = errorMessage(reason)
   } finally { busy.value = false }
 }
 </script>
@@ -631,10 +693,13 @@ async function book() {
                   需要知道的事。
                 -->
                 <view v-if="packagingUnits.length" class="select-foot">
-                  <text class="muted small">按「箱」这类单位计量时，价格就是「每箱多少钱」。想看「每瓶多少钱」，在价格那边补一条「1 箱 = 多少瓶」。</text>
+                  <text class="muted small">发票按箱或包购买，基础单位可以选 g、kg、ml 或瓶等实际比价单位；下面确认「1 箱/包 = 多少」后，本笔采购仍保留原始每箱/包价格。</text>
                 </view>
               </view>
             </view>
+            <PackSpecConfirm v-if="entry.purchase_unit" :purchase-unit="entry.purchase_unit"
+              :base-unit="newBaseUnit" :description="entry.description" :source-name="entry.source_name"
+              :ready="true" @decision="createPackDecision = $event" @pending="createPackPending = $event" />
             <view class="entry-actions">
               <button class="ui-button" :disabled="busy" @click="createAndAssign(entry)">新建并使用</button>
               <button class="ui-button ghost" :disabled="busy" @click="closeCreate">取消</button>
@@ -648,8 +713,21 @@ async function book() {
         </view>
       </view>
 
+      <view v-if="intake.ready_lines.length" class="ui-card entry">
+        <text class="entry-name">本次采购的包装规格</text>
+        <view v-for="line in intake.ready_lines" :key="line.line_id" class="field">
+          <text class="field-label">{{ line.description || `第 ${line.line_id} 行` }} · {{ line.source_name || '未填供应商' }}</text>
+          <PackSpecConfirm :purchase-unit="line.purchase_unit" :food-item-id="line.food_item_id"
+            :base-unit="line.base_unit" :description="line.description" :source-name="line.source_name"
+            :ready="true" @decision="value => { if (value) linePackDecisions[line.line_id] = value; else delete linePackDecisions[line.line_id] }"
+            @pending="value => pendingPackLines[line.line_id] = value" />
+        </view>
+      </view>
+
       <!-- ⚠️ 这一页不阻断：按钮上写的是**可以入库的行数**，不是「完成」。 -->
       <view class="ui-card book">
+        <text v-for="(line, index) in savedPrices" :key="index" class="history-note" role="status">{{ line }}</text>
+        <text v-if="bookError" class="field-error" role="alert">{{ bookError }}</text>
         <button class="ui-button book-all" :disabled="busy || readyCount === 0" @click="book">
           {{ readyCount ? `入库这 ${readyCount} 行` : '没有可以入库的行' }}
         </button>

@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
-import { ApiError, createFoodItem, errorMessage, getPriceUnits, updateFoodItem } from '../../shared/api'
-import type { Category, FoodItem } from '../../shared/api'
+import { ApiError, createFoodItemWithPackSpec, errorMessage, getPriceUnits, updateFoodItem } from '../../shared/api'
+import type { Category, FoodItem, PackDecision } from '../../shared/api'
+import PackSpecConfirm from './PackSpecConfirm.vue'
 
 const props = defineProps<{ item?: FoodItem | null; categories: Category[]; existingActionLabel?: string }>()
 const emit = defineEmits<{ saved: [item: FoodItem]; cancel: []; openExisting: [id: number] }>()
@@ -13,6 +14,11 @@ const nameZh = ref(props.item?.name_zh ?? '')
 const specification = ref(props.item?.specification ?? '')
 const categoryId = ref(props.item?.category.id ?? 0)
 const baseUnit = ref(props.item?.base_unit ?? '')
+const purchaseUnit = ref('')
+const committedPurchaseUnit = ref('')
+const sourceName = ref('')
+const packDecision = ref<PackDecision | null>(null)
+const packPending = ref(false)
 const showMore = ref(Boolean(props.item?.name_zh || props.item?.specification))
 const openMenu = ref<'category' | 'unit' | null>(null)
 const saving = ref(false)
@@ -65,6 +71,7 @@ async function save() {
   formError.value = ''
   existing.value = null
   if (!validate() || saving.value) return
+  if (packPending.value) { formError.value = '请先确认包装规格，或选择「不知道，稍后补」。'; return }
   saving.value = true
   try {
     const data = {
@@ -76,7 +83,9 @@ async function save() {
     }
     const saved = props.item
       ? await updateFoodItem(props.item.id, data)
-      : await createFoodItem(data)
+      : await createFoodItemWithPackSpec(data, packDecision.value
+          ? { ...packDecision.value, source_name: sourceName.value.trim() || null }
+          : null)
     emit('saved', saved)
   } catch (error) {
     if (error instanceof ApiError) {
@@ -131,6 +140,19 @@ async function save() {
       <view v-if="unitsError" class="field-error" role="alert">{{ unitsError }} <button class="more-button" @click="loadUnits">重试加载单位</button></view>
       <text v-if="fieldErrors.base_unit" class="field-error" role="alert">{{ fieldErrors.base_unit }}</text>
     </view>
+    <template v-if="!item">
+      <view class="field">
+        <text class="field-label">发票按什么单位买（可稍后填）</text>
+        <input v-model="purchaseUnit" class="ui-input" aria-label="采购单位" placeholder="例如 包、bag、箱、CS" @blur="committedPurchaseUnit = purchaseUnit.trim()" @confirm="committedPurchaseUnit = purchaseUnit.trim()" />
+      </view>
+      <view v-if="committedPurchaseUnit" class="field">
+        <text class="field-label">供应商（可不填）</text>
+        <input v-model="sourceName" class="ui-input" aria-label="供应商" placeholder="此规格属于哪家供应商" />
+        <PackSpecConfirm :purchase-unit="committedPurchaseUnit" :base-unit="baseUnit"
+          :source-name="sourceName" :description="specification || name" :ready="true"
+          @decision="packDecision = $event" @pending="packPending = $event" />
+      </view>
+    </template>
     <button class="more-button" :aria-expanded="showMore" @click="showMore = !showMore">{{ showMore ? '收起更多信息' : '更多信息：中文名与规格' }}</button>
     <template v-if="showMore">
       <view class="field">

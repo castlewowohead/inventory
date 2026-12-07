@@ -68,6 +68,30 @@ def optional_body_flag(request: Request, key: str) -> bool:
     return value
 
 
+def book_body(request: Request) -> tuple[bool, dict[int, dict[str, Any]]]:
+    """Parse one batch booking request with per-line package decisions."""
+    payload = request.get_json(silent=True) or {}
+    if not isinstance(payload, dict):
+        raise ValidationError("请求体必须是 JSON 对象。")
+    reject_unknown_fields(payload, ("accept_amount_mismatch", "pack_specs"))
+    accept = payload.get("accept_amount_mismatch", False)
+    if type(accept) is not bool:
+        raise ValidationError("accept_amount_mismatch 必须是布尔值。")
+    raw = payload.get("pack_specs", {})
+    if not isinstance(raw, dict):
+        raise ValidationError("pack_specs 必须是按行号索引的对象。")
+    decisions: dict[int, dict[str, Any]] = {}
+    for key, decision in raw.items():
+        if not isinstance(key, str) or not key.isdecimal() or not isinstance(decision, dict):
+            raise ValidationError("包装规格的行号或选择格式无效。", details={"field": "pack_specs"})
+        reject_unknown_fields(decision, (
+            "mode", "purchase_unit", "pack_size", "pack_unit", "spec_text", "remember",
+            "change_kind", "reason",
+        ))
+        decisions[int(key)] = decision
+    return accept, decisions
+
+
 def reject_unknown_fields(payload: Mapping[str, Any], allowed: Iterable[str]) -> None:
     """拒绝不认识的字段，避免写错字段名时静默丢数据。"""
     allowed_set = set(allowed)

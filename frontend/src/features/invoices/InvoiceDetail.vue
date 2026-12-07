@@ -19,7 +19,7 @@ import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import {
   acceptPageNumbers,
   addInvoiceLine, ApiError, bookFoodItemIntake, completeInvoice, deleteInvoiceFile, errorMessage,
-  getFoodItemIntake, getInvoice,
+  getFoodItemIntake, getPackSpecContext, getInvoice,
   getInvoiceFileContent, getInvoices, getIntakeBatch,
   getIntakeItemOriginal, reassignIntakeReviewContents, setInvoiceNotPurchase,
   startExtraction, voidInvoice,
@@ -936,7 +936,13 @@ async function confirmWholePage() {
     // 历史精确命中的行不在这两组里，仍然直接入账。
     if (settledPendingCount.value > 0) {
       const intake = await getFoodItemIntake({ invoiceId: item.id })
-      if (intake.entries.length > 0 || (intake.selected_entries?.length ?? 0) > 0) {
+      const specChecks = await Promise.allSettled(intake.ready_lines.map(line =>
+        getPackSpecContext({ purchase_unit: line.purchase_unit || '',
+          food_item_id: line.food_item_id || undefined, base_unit: line.base_unit || undefined,
+          description: line.description || undefined, source_name: line.source_name || undefined })))
+      const needsSpec = specChecks.some(check => check.status === 'rejected'
+        || check.value.needs_confirmation)
+      if (intake.entries.length > 0 || (intake.selected_entries?.length ?? 0) > 0 || needsSpec) {
         pageNote.value = intake.entries.length > 0
           ? `这张单上还有 ${intake.entries.length} 个商品待确认。`
           : ''
@@ -978,7 +984,7 @@ async function bookAndComplete(invoiceId: number) {
 }
 
 /** 入账那一步之后剩下的：重读、该收口就收口。食材页自己入过账，所以它走这一半。 */
-async function completeAfterBooking(invoiceId: number, waiting: number) {
+async function completeAfterBooking(invoiceId: number, waiting: number, autoComplete = true) {
   const latest = await getInvoice(invoiceId)
   invoice.value = latest
   emit('saved')
@@ -988,7 +994,7 @@ async function completeAfterBooking(invoiceId: number, waiting: number) {
     return
   }
   if (needsTypingLines.value.length) { await locateNeedsInput(latest); return }
-  if (canComplete.value) {
+  if (autoComplete && canComplete.value) {
     const outcome = await completeInvoice(latest.id)
     invoice.value = outcome.invoice
     emit('completed', sourceBatchId(outcome.invoice))
@@ -1003,13 +1009,15 @@ async function completeAfterBooking(invoiceId: number, waiting: number) {
  * ⚠️ **这里不再 book 一次**——那一页自己已经入过账了，`waiting` 就是它入完之后
  * 还剩几行在等食材。再调一次只会拿到一个 409。
  */
-async function finishAfterFoodIntake(waiting: number) {
+async function finishAfterFoodIntake(booked: number, waiting: number, priceSummary = '') {
   const item = invoice.value
   foodIntakeOpen.value = false
   if (!item) return
   pageBusy.value = true
   try {
-    await completeAfterBooking(item.id, waiting)
+    pageNote.value = `已入账 ${booked} 行。`
+    await completeAfterBooking(item.id, waiting, false)
+    if (priceSummary) pageNote.value = `${pageNote.value} ${priceSummary}`.trim()
   } catch (error) {
     actionError.value = errorMessage(error)
     if (error instanceof ApiError && error.status === 409) await refreshQuiet()
@@ -1178,7 +1186,7 @@ watch(() => props.invoiceId, () => {
     <view v-if="foodIntakeOpen && invoice" class="overlay" @click.self="foodIntakeOpen = false">
       <view class="ui-card food-intake-sheet" role="dialog" aria-modal="true" aria-label="入库前确认食材">
         <FoodItemIntakePage :invoice-id="invoice.id" @back="foodIntakeOpen = false"
-          @booked="void finishAfterFoodIntake($event.waiting)" />
+          @booked="void finishAfterFoodIntake($event.booked, $event.waiting, $event.priceSummary)" />
       </view>
     </view>
     <view v-if="state === 'loading'" class="state-card" role="status" aria-live="polite">正在读取单据详情…</view>

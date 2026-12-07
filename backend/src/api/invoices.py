@@ -62,6 +62,7 @@ from src.api.schemas.request import (
     field,
     json_object,
     optional_body_flag,
+    book_body,
     query_bool,
     query_int,
     query_text,
@@ -110,6 +111,7 @@ CONFIRM_LINE_FIELDS = (
     "food_item_id",
     "new_food_item",
     "accept_amount_mismatch",
+    "pack_spec",
 )
 UNCONFIRM_FIELDS = ("version", "reason")
 
@@ -354,6 +356,16 @@ def invoice_food_item_intake(invoice_id: int) -> tuple[Response, int]:
     return jsonify(food_item_intake_payload(service().food_item_intake([invoice_id]))), 200
 
 
+@invoices_bp.post("/invoices/<int:invoice_id>/food-item-intake/create")
+def invoice_create_and_assign_food_item(invoice_id: int) -> tuple[Response, int]:
+    payload = json_object(request)
+    reject_unknown_fields(payload, ("description_normalized", "item", "pack_spec"))
+    view = service().create_and_assign_food_item(
+        [invoice_id], description_normalized=payload.get("description_normalized"),
+        item=payload.get("item"), pack_spec=payload.get("pack_spec"))
+    return jsonify(food_item_intake_payload(view)), 201
+
+
 @invoices_bp.post("/invoices/<int:invoice_id>/food-item-intake/assign")
 def invoice_assign_food_item(invoice_id: int) -> tuple[Response, int]:
     """把一句描述挂到一个食材上（这张单据里所有写着这句话的待入库行一起挂）。"""
@@ -387,9 +399,10 @@ def invoice_book_ready_lines(invoice_id: int) -> tuple[Response, int]:
     只有人答得上来。**默认 false**——第一次 book 照旧把那几行报成 `failed`，
     界面把差额写给人看、人点过之后才带 true 重发。
     """
+    accept, pack_specs = book_body(request)
     outcome = service().book_ready_lines(
         [invoice_id],
-        accept_amount_mismatch=optional_body_flag(request, "accept_amount_mismatch"),
+        accept_amount_mismatch=accept, pack_specs=pack_specs,
     )
     return (
         jsonify(
@@ -608,6 +621,7 @@ def _confirm_options(raw_lines: object) -> tuple[ConfirmOption, ...]:
                 food_item_id=item.get("food_item_id", UNSET),
                 new_food_item=new_food_item,
                 accept_amount_mismatch=accept,
+                pack_spec=item.get("pack_spec"),
             )
         )
     return tuple(options)

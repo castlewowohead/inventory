@@ -568,6 +568,15 @@ def find_pack_spec_in_description(description: str | None) -> PackSpecReading | 
         reading = parse_pack_spec_text(embedded.group(0))
         if reading is not None and reading.usable:
             return reading
+    # A single printed contents value ("Rice 600g / bag") is also a candidate.
+    # Keep it a suggestion: the invoice may describe a different selling unit.
+    singles = []
+    for match in re.finditer(r"\d+(?:\.\d+)?\s*[a-zA-Z_\u4e00-\u9fff]+", text):
+        reading = parse_pack_spec_text(match.group(0))
+        if reading is not None and reading.usable:
+            singles.append(reading)
+    if len(singles) == 1:
+        return singles[0]
     return None
 
 

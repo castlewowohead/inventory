@@ -32,7 +32,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime
 from decimal import Decimal
 from typing import Any, BinaryIO, Final, Iterable, Mapping, Sequence
@@ -555,6 +555,7 @@ class ConfirmOption:
     food_item_id: Any = UNSET
     new_food_item: Mapping[str, Any] | None = None
     accept_amount_mismatch: bool = False
+    pack_spec: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -854,6 +855,7 @@ class FoodItemIntakeView:
     """这次入库前已由人选定的描述，供重新打开页面时恢复选中态。"""
     invoice_ids: tuple[int, ...]
     ready_line_count: int
+    ready_lines: tuple[dict[str, Any], ...]
     needs_food_item_line_count: int
     incomplete_line_count: int
     booked_line_count: int
@@ -2372,6 +2374,7 @@ class InvoiceService:
             repository = InvoiceRepository(session)
             purchases = PurchaseRepository(session)
             ready = needs = incomplete = booked = 0
+            ready_lines: list[dict[str, Any]] = []
             grouped: dict[str, dict[str, Any]] = {}
             selected_grouped: dict[str, dict[str, Any]] = {}
             known: dict[str, int | None] = {}
@@ -2414,6 +2417,17 @@ class InvoiceService:
                         continue
                     if stage == LINE_STAGE_READY:
                         ready += 1
+                        item = line.food_item
+                        if item is None and known.get(key) is not None:
+                            item = FoodItemRepository(session).get(known[key])
+                        ready_lines.append({
+                            "invoice_id": invoice.id, "line_id": line.id,
+                            "food_item_id": item.id if item is not None else None,
+                            "base_unit": item.base_unit if item is not None else None,
+                            "purchase_unit": line.purchase_unit,
+                            "source_name": line.source_name or invoice.source_name,
+                            "description": line.description,
+                        })
                         continue
                     needs += 1
                     entry = grouped.setdefault(key, {
@@ -2475,6 +2489,7 @@ class InvoiceService:
                 selected_entries=selected_entries,
                 invoice_ids=tuple(ids),
                 ready_line_count=ready,
+                ready_lines=tuple(ready_lines),
                 needs_food_item_line_count=needs,
                 incomplete_line_count=incomplete,
                 booked_line_count=booked,
@@ -2549,6 +2564,44 @@ class InvoiceService:
         )
         return self.food_item_intake(ids)
 
+    def create_and_assign_food_item(
+        self, invoice_ids: Sequence[int], *, description_normalized: Any,
+        item: dict[str, Any], pack_spec: dict[str, Any] | None,
+    ) -> FoodItemIntakeView:
+        """Create item, preferred package, and draft assignments atomically."""
+        from src.services.purchasing.prices import PriceService
+        ids = sorted({int(value) for value in invoice_ids})
+        key = require_text(description_normalized, field="description_normalized",
+                           max_length=DESCRIPTION_MAX_LENGTH)
+        with self._database.unit_of_work() as session:
+            created = PriceService(self._database).create_food_item_with_pack_spec(
+                session=session, item=item, pack_spec=pack_spec)
+            repository = InvoiceRepository(session)
+            touched = 0
+            for invoice_id in ids:
+                invoice = repository.get(invoice_id)
+                if invoice is None:
+                    raise NotFoundError(f"单据 {invoice_id} 不存在。")
+                if invoice.voided_at is not None or invoice.not_purchase_at is not None:
+                    continue
+                for line in invoice.lines:
+                    if (line.status != LINE_STATUS_PENDING or line.line_kind != LINE_KIND_PURCHASE
+                            or normalize_name(line.description or "") != key):
+                        continue
+                    line.food_item_id = created.id
+                    review = _review_metadata(line)
+                    review["food_item_match"] = {
+                        "reason": FOOD_ITEM_FROM_INTAKE_PAGE,
+                        "food_item_id": created.id,
+                    }
+                    line.review_metadata = json.dumps(review, ensure_ascii=False)
+                    line.version += 1
+                    touched += 1
+            if touched == 0:
+                raise ConflictError("这一批已没有可挂接的行；食材和规格都没有创建。")
+            session.flush()
+        return self.food_item_intake(ids)
+
     def unassign_food_item(
         self, invoice_ids: Sequence[int], *, description_normalized: Any
     ) -> FoodItemIntakeView:
@@ -2591,7 +2644,8 @@ class InvoiceService:
         return self.food_item_intake(ids)
 
     def book_ready_lines(
-        self, invoice_ids: Sequence[int], *, accept_amount_mismatch: bool = False
+        self, invoice_ids: Sequence[int], *, accept_amount_mismatch: bool = False,
+        pack_specs: dict[int, dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         """把「数据定稿、食材已知」的行入库——**挂上食材的那一下才写 `purchases`**。
 
@@ -2620,13 +2674,18 @@ class InvoiceService:
                 },
             )
         results: list[ConfirmResult] = []
+        pack_specs = pack_specs or {}
+        ready_ids = {line["line_id"] for line in view.ready_lines}
+        if set(pack_specs) - ready_ids:
+            raise ValidationError("包装规格里有当前不能入库的行。", details={"field": "pack_specs"})
         for invoice_id in ids:
             options = self._ready_options(
                 invoice_id, accept_amount_mismatch=accept_amount_mismatch
             )
             if options:
                 results.extend(
-                    self._confirm_one(invoice_id, option) for option in options
+                    self._confirm_one(invoice_id, replace(option, pack_spec=pack_specs.get(option.line_id)))
+                    for option in options
                 )
         booked = sum(1 for result in results if result.ok)
         return {
@@ -3158,7 +3217,26 @@ class InvoiceService:
                     entry_source=invoice.entry_source,
                     invoice_line_id=line.id,
                     accept_amount_mismatch=option.accept_amount_mismatch,
+                    pack_spec=option.pack_spec,
                 )
+                if option.pack_spec and option.pack_spec.get("mode") == "confirmed" and option.pack_spec.get("remember", True):
+                    # The template and this purchase commit or roll back together.
+                    from src.services.purchasing.prices import PriceService
+                    saved_spec, _, _ = PriceService(self._database).save_pack_spec(
+                        session=session, food_item_id=food_item_id,
+                        source_name=_inherited(line, invoice, "source_name"),
+                        purchase_unit=line.purchase_unit,
+                        pack_size=option.pack_spec.get("pack_size"),
+                        pack_unit=option.pack_spec.get("pack_unit"),
+                        spec_text=option.pack_spec.get("spec_text"),
+                        change_kind=option.pack_spec.get("change_kind", "product_change"),
+                        reason=option.pack_spec.get("reason"),
+                    )
+                    saved_purchase = PurchaseRepository(session).get(purchase.id)
+                    assert saved_purchase is not None
+                    saved_purchase.pack_spec_reference_id = saved_spec.id
+                    saved_purchase.pack_spec_match = (
+                        "exact_source" if saved_spec.source_name_normalized else "any_source")
 
                 line.food_item_id = food_item_id
                 line.status = LINE_STATUS_CONFIRMED

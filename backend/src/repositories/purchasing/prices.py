@@ -20,6 +20,7 @@ from sqlalchemy.orm import Session, joinedload
 from src.models import (
     PRICE_ALERT_SETTINGS_ID,
     PackSpec,
+    PackSpecChange,
     PriceAlertSettings,
 )
 
@@ -69,6 +70,19 @@ class PackSpecRepository:
             .where(*conditions)
         )
         return self._session.scalars(statement).unique().one_or_none()
+
+    def find_for_purchase(
+        self, *, food_item_id: int, source_name_normalized: str | None,
+        purchase_unit_normalized: str,
+    ) -> PackSpec | None:
+        return (self.find_exact(
+            food_item_id=food_item_id,
+            source_name_normalized=source_name_normalized,
+            purchase_unit_normalized=purchase_unit_normalized,
+        ) if source_name_normalized else None) or self.find_exact(
+            food_item_id=food_item_id, source_name_normalized=None,
+            purchase_unit_normalized=purchase_unit_normalized,
+        )
 
     def list_for_food_items(self, food_item_ids: list[int]) -> list[PackSpec]:
         """一次取出若干食材的全部箱规，供批量统计用。
@@ -122,6 +136,12 @@ class PackSpecRepository:
         """
         self._session.delete(pack_spec)
         self._session.flush()
+
+    def changes(self, pack_spec_id: int) -> list[PackSpecChange]:
+        return list(self._session.scalars(
+            select(PackSpecChange).where(PackSpecChange.pack_spec_id == pack_spec_id)
+            .order_by(PackSpecChange.id)
+        ))
 
 
 def index_for_lookup(pack_specs: list[PackSpec]) -> dict[PackSpecKey, PackSpec]:

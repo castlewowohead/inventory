@@ -3,14 +3,13 @@
 职责与边界：
 
 - **事务边界在本层**，与其它 Service 一致；ORM 对象不流出，返回下面的只读视图。
-- **换算只调 `services/catalog/units.py`**，不在这里另写系数；哪条箱规适用于哪一行是本层
-  的业务判断（`repositories/purchasing/prices.py::resolve_from_index` 定顺序）。
+- **换算只调 `services/catalog/units.py`**，不在这里另写系数；每笔采购使用入库时保存的规格。
 - **只读。** 本模块不写采购记录——`purchases` 的数量、单位与金额是人工复核过的
   事实（`docs/stru_dev.md` 09.5）。唯一会写的是箱规与提醒设置这两张配置表。
 
 ### 七条口径（步骤 09 定下，响应里都能看出来）
 
-1. **标准化价格是派生值，不落列、查询时算。** 箱规一改、采购记录一改，价格立刻
+1. **标准化价格是派生值，不落列、查询时算。** 本笔采购规格或采购记录更正后，价格
    跟着对；落一列回填就会出现"列里存着旧值，而它看起来仍然可信"。代价是统计要
    把窗口内的记录取回内存算——一家餐厅一个月几百条，这个量级完全够用，而且
    `STATISTICS_ROW_LIMIT` 触顶时**报错而不是算一个少了尾巴的均价**。
@@ -36,7 +35,7 @@
 ### 本步骤刻意没做
 
 - **汇率换算**：没有需求，也不想把一个会过期的汇率变成历史价格的一部分。
-- **按生效日期分段的箱规**：同一家中途换包装的情况没有实测样本，先不造复杂度。
+- **按生效日期分段的常用规格**：每笔采购已保存当时的内容量，常用规格只供下次预填。
 - **按食材的提醒阈值**：本轮只要求阈值可调可关，见 `models.PriceAlertSettings`。
 - **跌价提醒**：老板要的是"别悄悄涨价"。
 """
@@ -44,6 +43,7 @@
 from __future__ import annotations
 
 import logging
+import json
 from calendar import monthrange
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
@@ -66,15 +66,15 @@ from src.models import (
     THRESHOLD_PERCENT_SCALE,
     UNIT_PRICE_SCALE,
     PackSpec,
+    PackSpecChange,
     PriceAlertSettings,
     Purchase,
+    utcnow,
 )
 from src.repositories.catalog.ingredients import FoodItemRepository
 from src.repositories.purchasing.prices import (
     PackSpecRepository,
     PriceAlertSettingsRepository,
-    index_for_lookup,
-    resolve_from_index,
 )
 from src.repositories.purchasing.purchases import PurchaseRepository
 from src.services.catalog.ingredients import (
@@ -378,7 +378,7 @@ def format_percent(value: Decimal) -> str:
 class PackSpecView:
     """一条箱规的只读快照。"""
 
-    id: int
+    id: int | None
     food_item: FoodItemView | None
     food_item_id: int
     source_name: str | None
@@ -643,6 +643,82 @@ class PriceService:
     def __init__(self, database: Database) -> None:
         self._database = database
 
+    def pack_spec_context(
+        self, *, food_item_id: Any = None, base_unit: Any = None,
+        purchase_unit: Any, source_name: Any = None, description: Any = None,
+    ) -> dict[str, Any]:
+        """One server-owned decision context for both ingredient and booking UI."""
+        if not isinstance(purchase_unit, str):
+            raise ValidationError("请填写采购单位。", details={"field": "purchase_unit"})
+        token = canonical_base_unit(purchase_unit)
+        packaging = canonical_packaging_unit(purchase_unit)
+        if token is None:
+            return {"purchase_unit": None, "is_packaging": False,
+                    "existing": None, "candidate": None, "needs_confirmation": False}
+        candidate = find_pack_spec_in_description(description if isinstance(description, str) else None)
+        if food_item_id is not None:
+            with self._database.unit_of_work() as session:
+                item = self._require_food_item(session, food_item_id)
+                base = item.base_unit
+                spec = (PackSpecRepository(session).find_for_purchase(
+                    food_item_id=item.id,
+                    source_name_normalized=normalize_name(source_name) if source_name else None,
+                    purchase_unit_normalized=packaging,
+                ) if packaging else None)
+                existing = PackSpecView.of(spec) if spec else None
+        else:
+            base = require_base_unit(base_unit, field="base_unit") if base_unit else None
+            existing = None
+        suggestion = ({"pack_size": format_decimal(candidate.pack_size),
+                       "pack_unit": candidate.pack_unit, "spec_text": candidate.raw_text}
+                      if candidate and candidate.usable else None)
+        change = bool(existing and suggestion and (
+            existing.pack_size != candidate.pack_size
+            or existing.pack_unit != candidate.pack_unit
+        ))
+        return {
+            "purchase_unit": token, "base_unit": base,
+            "is_packaging": bool(packaging and token != base),
+            "existing": ({
+                "id": existing.id,
+                "pack_size": format_decimal(existing.pack_size),
+                "pack_unit": existing.pack_unit,
+                "spec_text": existing.spec_text,
+                "source_name": existing.source_name,
+            } if existing else None),
+            "candidate": suggestion,
+            "needs_confirmation": bool(packaging and token != base and (existing is None or change)),
+            "change_suspected": change,
+        }
+
+    def create_food_item_with_pack_spec(
+        self, *, item: dict[str, Any], pack_spec: dict[str, Any] | None,
+        session: Session | None = None,
+    ) -> FoodItemView:
+        """Create an ingredient and its preferred package in one transaction."""
+        from src.services.catalog.ingredients import IngredientService
+        if not isinstance(item, dict):
+            raise ValidationError("item 必须是对象。")
+        if set(item) - {"name", "name_zh", "category_id", "base_unit", "specification"}:
+            raise ValidationError("item 包含不认识的字段。")
+        with self._database.unit_of_work(session) as session:
+            created = IngredientService(self._database).create_food_item(
+                session=session, **item)
+            if pack_spec is not None:
+                if not isinstance(pack_spec, dict) or pack_spec.get("mode") not in ("confirmed", "unknown"):
+                    raise ValidationError("包装规格选择无效。", details={"field": "pack_spec"})
+                if pack_spec["mode"] == "confirmed":
+                    self.save_pack_spec(
+                        session=session, food_item_id=created.id,
+                        source_name=pack_spec.get("source_name"),
+                        purchase_unit=pack_spec.get("purchase_unit"),
+                        pack_size=pack_spec.get("pack_size"),
+                        pack_unit=pack_spec.get("pack_unit"),
+                        spec_text=pack_spec.get("spec_text"),
+                        reason=pack_spec.get("reason"),
+                    )
+            return created
+
     # --- 箱规维护 ---
 
     def list_pack_specs(
@@ -666,6 +742,17 @@ class PriceService:
                 offset=clean_offset,
             )
 
+    def pack_spec_changes(self, pack_spec_id: int) -> list[dict[str, Any]]:
+        with self._database.unit_of_work() as session:
+            rows = PackSpecRepository(session).changes(pack_spec_id)
+            return [{
+                "id": row.id, "pack_spec_id": row.pack_spec_id,
+                "change_kind": row.change_kind, "reason": row.reason,
+                "before": json.loads(row.before_json) if row.before_json else None,
+                "after": json.loads(row.after_json) if row.after_json else None,
+                "created_at": row.created_at.isoformat(),
+            } for row in rows]
+
     def save_pack_spec(
         self,
         *,
@@ -676,16 +763,14 @@ class PriceService:
         source_name: Any = None,
         spec_text: Any = None,
         note: Any = None,
+        change_kind: Any = "product_change",
+        reason: Any = None,
+        session: Session | None = None,
     ) -> tuple[PackSpecView, bool, int]:
-        """新增或更新一条箱规。返回（视图, 是否新建, 受影响的采购记录数）。
+        """新增或更新下一笔采购的常用规格，返回（视图, 是否新建, 0）。
 
-        «新增或更新» 是刻意的：键就是（食材, 来源, 包装单位），同一个键再提交一次
-        表达的是"这个箱规我填错了/变了"，而不是"再来一条"。重复键报 409 会让老板
-        必须先去找到那条旧的再改——而他看到的现象只是"保存不了"。
-
-        ⚠️ **受影响的采购记录数要返回给调用方**：改箱规会让**历史**标准化价格跟着
-        变（口径与步骤 04 的「统计按当前值算」一致）。把"这一下会影响 37 条采购
-        记录"摆出来，是让这件事可见的最低成本做法。
+        每笔采购保存自己的规格快照。更新常用规格只影响以后入库的采购；
+        要更正旧采购，必须走逐笔更正接口并留下理由。
         """
         unit_token = self._require_packaging_unit(purchase_unit)
         size = parse_decimal(
@@ -711,11 +796,15 @@ class PriceService:
         clean_note = optional_text(
             note, field="note", max_length=PACK_SPEC_NOTE_MAX_LENGTH
         )
+        if change_kind not in ("product_change", "correction"):
+            raise ValidationError("change_kind 必须是 product_change 或 correction。",
+                                  details={"field": "change_kind"})
+        clean_reason = optional_text(reason, field="reason", max_length=300)
         source_normalized = (
             normalize_name(clean_source) if clean_source else None
         )
 
-        with self._database.unit_of_work() as session:
+        with self._database.unit_of_work(session) as session:
             food_item = self._require_food_item(session, food_item_id)
             # 箱规的内部单位必须能换到食材的基础单位，否则这条箱规存下来也算不出
             # 价格——而那时错误会表现为"价格还是出不来"，查起来要绕一圈。
@@ -728,6 +817,8 @@ class PriceService:
                 purchase_unit_normalized=unit_token,
             )
             created = existing is None
+            before = ({"pack_size": str(existing.pack_size), "pack_unit": existing.pack_unit,
+                       "spec_text": existing.spec_text} if existing else None)
             if existing is None:
                 spec = PackSpec(
                     food_item_id=food_item.id,
@@ -755,12 +846,19 @@ class PriceService:
                 spec.note = clean_note
                 session.flush()
 
-            affected = self._count_affected_purchases(
-                session,
-                food_item_id=food_item.id,
-                source_name_normalized=source_normalized,
-                purchase_unit=unit_token,
-            )
+            after = {"pack_size": str(spec.pack_size), "pack_unit": spec.pack_unit,
+                     "spec_text": spec.spec_text}
+            if before != after:
+                session.add(PackSpecChange(
+                    pack_spec_id=spec.id, change_kind=change_kind,
+                    reason=clean_reason or ("建立常用规格" if created else "更新常用规格"),
+                    before_json=json.dumps(before, ensure_ascii=False) if before else None,
+                    after_json=json.dumps(after, ensure_ascii=False),
+                    created_at=utcnow(),
+                ))
+
+            # Saved purchases carry immutable contents; a preferred edit affects none.
+            affected = 0
             logger.info(
                 "pack spec saved food_item=%s source=%s unit=%s size=%s %s "
                 "created=%s affected_purchases=%s",
@@ -775,7 +873,7 @@ class PriceService:
             return PackSpecView.of(spec), created, affected
 
     def delete_pack_spec(self, pack_spec_id: int) -> int:
-        """删掉一条箱规。返回因此**失去**标准化价格的采购记录数。"""
+        """删掉一条常用规格。历史采购的换算结果不受影响。"""
         with self._database.unit_of_work() as session:
             repository = PackSpecRepository(session)
             spec = repository.get(pack_spec_id)
@@ -784,12 +882,14 @@ class PriceService:
                     f"箱规 {pack_spec_id} 不存在。",
                     details={"pack_spec_id": pack_spec_id},
                 )
-            affected = self._count_affected_purchases(
-                session,
-                food_item_id=spec.food_item_id,
-                source_name_normalized=spec.source_name_normalized,
-                purchase_unit=spec.purchase_unit_normalized,
-            )
+            affected = 0
+            session.add(PackSpecChange(
+                pack_spec_id=spec.id, change_kind="delete", reason="删除常用规格",
+                before_json=json.dumps({"pack_size": str(spec.pack_size),
+                                        "pack_unit": spec.pack_unit,
+                                        "spec_text": spec.spec_text}, ensure_ascii=False),
+                after_json=None, created_at=utcnow(),
+            ))
             repository.delete(spec)
             logger.info(
                 "pack spec deleted id=%s affected_purchases=%s",
@@ -811,10 +911,9 @@ class PriceService:
             rows = PurchaseRepository(session).for_price_review(
                 limit=STATISTICS_ROW_LIMIT
             )
-            index = self._pack_spec_index(session, rows)
             groups: dict[tuple[int, str | None, str], dict[str, Any]] = {}
             for purchase in rows:
-                conversion = self._resolve_conversion(purchase, index)
+                conversion = self._resolve_conversion(purchase)
                 if conversion.status != CONVERSION_PENDING_PACK_SPEC:
                     continue
                 token = canonical_packaging_unit(purchase.purchase_unit)
@@ -902,7 +1001,6 @@ class PriceService:
             available = self._currencies_of(rows)
             selected = self._select_currency(currency, available, required=False)
 
-            index = self._pack_spec_index(session, rows)
             undated = PurchaseRepository(session).count_statistics_candidates(
                 food_item_id=food_item.id
             )["undated"]
@@ -914,7 +1012,7 @@ class PriceService:
                 if selected is not None and purchase.currency != selected:
                     other_currency += 1
                     continue
-                conversion = self._resolve_conversion(purchase, index)
+                conversion = self._resolve_conversion(purchase)
                 counts[conversion.status] += 1
                 items.append(
                     PriceHistoryRow(
@@ -981,9 +1079,7 @@ class PriceService:
             self._guard_row_limit(len(rows))
             available = self._currencies_of(rows)
             selected = self._select_currency(currency, available, required=True)
-            index = self._pack_spec_index(session, rows)
-
-            resolved, excluded = self._partition(rows, index, currency=selected)
+            resolved, excluded = self._partition(rows, currency=selected)
             undated = PurchaseRepository(session).count_statistics_candidates(
                 food_item_id=food_item.id
             )["undated"]
@@ -1046,8 +1142,7 @@ class PriceService:
             self._guard_row_limit(len(rows))
             available = self._currencies_of(rows)
             selected = self._select_currency(currency, available, required=True)
-            index = self._pack_spec_index(session, rows)
-            resolved, excluded = self._partition(rows, index, currency=selected)
+            resolved, excluded = self._partition(rows, currency=selected)
             undated = PurchaseRepository(session).count_statistics_candidates(
                 food_item_id=food_item.id
             )["undated"]
@@ -1137,8 +1232,7 @@ class PriceService:
             self._guard_row_limit(len(rows))
             available = self._currencies_of(rows)
             selected = self._select_currency(currency, available, required=True)
-            index = self._pack_spec_index(session, rows)
-            resolved, excluded = self._partition(rows, index, currency=selected)
+            resolved, excluded = self._partition(rows, currency=selected)
             undated = PurchaseRepository(session).count_statistics_candidates(
                 food_item_id=food_item.id
             )["undated"]
@@ -1351,8 +1445,7 @@ class PriceService:
                 limit=STATISTICS_ROW_LIMIT,
             )
             self._guard_row_limit(len(rows))
-            index = self._pack_spec_index(session, rows)
-            resolved, excluded = self._partition(rows, index, currency=None)
+            resolved, excluded = self._partition(rows, currency=None)
             undated = PurchaseRepository(session).count_statistics_candidates()[
                 "undated"
             ]
@@ -1491,9 +1584,7 @@ class PriceService:
 
     # --- 内部：换算 ---
 
-    def _resolve_conversion(
-        self, purchase: Purchase, index: dict[Any, PackSpec]
-    ) -> ConversionView:
+    def _resolve_conversion(self, purchase: Purchase) -> ConversionView:
         """一行采购记录 → 基础单位数量与标准化单价，或者换不出来的原因。
 
         ⚠️ **单位 token 从 `purchase_unit` 原文现算，不读 `purchase_unit_normalized`。**
@@ -1546,13 +1637,7 @@ class PriceService:
                 ),
             )
 
-        spec = resolve_from_index(
-            index,
-            food_item_id=food_item.id,
-            source_name_normalized=purchase.source_name_normalized,
-            purchase_unit_normalized=packaging,
-        )
-        if spec is None:
+        if purchase.pack_size is None or purchase.pack_unit is None:
             return ConversionView(
                 status=CONVERSION_PENDING_PACK_SPEC,
                 base_unit=base_unit,
@@ -1561,24 +1646,37 @@ class PriceService:
                 pack_spec=None,
                 pack_spec_match=None,
                 reason=(
-                    f"按 {packaging} 计价，但还没有「1 {packaging} = 多少 "
-                    f"{base_unit}」的包装规格，所以不生成标准化价格。"
+                    f"这笔采购按 {packaging} 计价，入库时内容量未确认，"
+                    f"所以不生成每 {base_unit} 的价格。请更正这笔采购的包装规格。"
                 ),
             )
-        match = (
-            PACK_SPEC_MATCH_EXACT
-            if spec.source_name_normalized is not None
-            else PACK_SPEC_MATCH_ANY_SOURCE
+        # Use the contents frozen on this purchase.  The mutable preferred spec
+        # is consulted only for a display hint, never for arithmetic.
+        spec_view = PackSpecView(
+            id=purchase.pack_spec_reference_id,
+            food_item=None,
+            food_item_id=food_item.id,
+            source_name=purchase.source_name,
+            source_name_normalized=purchase.source_name_normalized,
+            purchase_unit=packaging,
+            pack_size=purchase.pack_size,
+            pack_unit=purchase.pack_unit,
+            spec_text=purchase.pack_spec_text,
+            note=("旧数据按迁移时的常用规格推定，尚未经逐笔确认"
+                  if purchase.pack_spec_provenance == "legacy_inferred" else None),
+            created_at=purchase.created_at,
+            updated_at=purchase.updated_at,
         )
+        match = purchase.pack_spec_match
         try:
-            per_unit = convert(spec.pack_size, spec.pack_unit, base_unit)
+            per_unit = convert(purchase.pack_size, purchase.pack_unit, base_unit)
         except UnitError as exc:  # 箱规的单位与食材基础单位不同量纲
             return ConversionView(
                 status=CONVERSION_INCOMPATIBLE,
                 base_unit=base_unit,
                 base_quantity=None,
                 normalized_unit_price=None,
-                pack_spec=PackSpecView.of(spec, with_food_item=False),
+                pack_spec=spec_view,
                 pack_spec_match=match,
                 reason=str(exc),
             )
@@ -1589,7 +1687,7 @@ class PriceService:
             purchase,
             base_unit,
             base_quantity,
-            PackSpecView.of(spec, with_food_item=False),
+            spec_view,
             match,
         )
 
@@ -1632,7 +1730,6 @@ class PriceService:
     def _partition(
         self,
         rows: Iterable[Purchase],
-        index: dict[Any, PackSpec],
         *,
         currency: str | None,
     ) -> tuple[list[tuple[Purchase, ConversionView]], ExclusionSummary]:
@@ -1644,7 +1741,7 @@ class PriceService:
             if currency is not None and purchase.currency != currency:
                 other_currency += 1
                 continue
-            conversion = self._resolve_conversion(purchase, index)
+            conversion = self._resolve_conversion(purchase)
             counts[conversion.status] += 1
             if conversion.available:
                 resolved.append((purchase, conversion))
@@ -1847,16 +1944,6 @@ class PriceService:
             )
         return tuple(notes)
 
-    def _pack_spec_index(
-        self, session: Session, rows: Iterable[Purchase]
-    ) -> dict[Any, PackSpec]:
-        item_ids = sorted(
-            {int(row.food_item_id) for row in rows if row.food_item_id is not None}
-        )
-        return index_for_lookup(
-            PackSpecRepository(session).list_for_food_items(item_ids)
-        )
-
     @staticmethod
     def _currencies_of(rows: Iterable[Purchase]) -> tuple[str, ...]:
         return tuple(sorted({row.currency for row in rows}))
@@ -1982,30 +2069,6 @@ class PriceService:
             spec_text=reading.raw_text,
             from_description=purchase.original_description or "",
         )
-
-    @staticmethod
-    def _count_affected_purchases(
-        session: Session,
-        *,
-        food_item_id: int,
-        source_name_normalized: str | None,
-        purchase_unit: str,
-    ) -> int:
-        """这条箱规会影响多少条采购记录（当前值变、历史也跟着变）。"""
-        rows = PurchaseRepository(session).for_price_review(
-            food_item_id=food_item_id, limit=STATISTICS_ROW_LIMIT
-        )
-        affected = 0
-        for purchase in rows:
-            if canonical_packaging_unit(purchase.purchase_unit) != purchase_unit:
-                continue
-            if (
-                source_name_normalized is not None
-                and purchase.source_name_normalized != source_name_normalized
-            ):
-                continue
-            affected += 1
-        return affected
 
     @staticmethod
     def _guard_row_limit(count: int) -> None:

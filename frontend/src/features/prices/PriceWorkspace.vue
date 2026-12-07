@@ -3,9 +3,10 @@ import { onMounted, ref, watch } from 'vue'
 import IngredientPicker from '../ingredients/IngredientPicker.vue'
 import PriceAnalytics from './PriceAnalytics.vue'
 import PriceAlertsPanel from './PriceAlertsPanel.vue'
+import PackSpecConfirm from '../ingredients/PackSpecConfirm.vue'
 import { exclusionMessages } from './priceCopy'
-import { ApiError, errorMessage, getFoodItem, getPriceHistory } from '../../shared/api'
-import type { FoodItem, PriceHistory } from '../../shared/api'
+import { ApiError, correctPurchasePackSpec, errorMessage, getFoodItem, getPriceHistory } from '../../shared/api'
+import type { FoodItem, PackDecision, PriceHistory } from '../../shared/api'
 
 const props = defineProps<{ foodItemId: number | null }>()
 const emit = defineEmits<{ select: [id: number | null]; back: [] }>()
@@ -19,6 +20,12 @@ const errorText = ref('')
 const activeTab = ref<'average' | 'history' | 'sources' | 'alerts'>('average')
 const averagePeriod = ref<'weekly' | 'monthly'>('weekly')
 const revision = ref(0)
+const correctionId = ref<number | null>(null)
+const correctionDecision = ref<PackDecision | null>(null)
+const correctionPending = ref(false)
+const correctionReason = ref('')
+const correctionError = ref('')
+const correcting = ref(false)
 let requestId = 0
 
 function showPrice(value: string | null): string {
@@ -83,6 +90,29 @@ function selectCurrency(value: string) {
   void loadSelected(0)
 }
 
+function openCorrection(id: number) {
+  correctionId.value = correctionId.value === id ? null : id
+  correctionDecision.value = null
+  correctionReason.value = ''
+  correctionError.value = ''
+}
+
+async function saveCorrection(id: number) {
+  if (!correctionDecision.value || correctionPending.value || !correctionReason.value.trim()) {
+    correctionError.value = '请选择本笔采用的规格，并填写更正原因。'
+    return
+  }
+  correcting.value = true
+  correctionError.value = ''
+  try {
+    await correctPurchasePackSpec(id, correctionDecision.value, correctionReason.value.trim())
+    correctionId.value = null
+    revision.value++
+    await loadSelected(history.value?.offset ?? 0)
+  } catch (cause) { correctionError.value = errorMessage(cause) }
+  finally { correcting.value = false }
+}
+
 watch(() => props.foodItemId, () => { currency.value = null; availableCurrencies.value = []; void loadSelected(0) })
 onMounted(() => { void loadSelected() })
 </script>
@@ -126,12 +156,25 @@ onMounted(() => { void loadSelected() })
           <view class="row-head"><text class="section-title">{{ row.purchase.purchase_date || '日期未填' }}<template v-if="row.purchase.source_name"> · {{ row.purchase.source_name }}</template></text></view>
           <text v-if="row.purchase.original_description" class="description">{{ row.purchase.original_description }}</text>
           <text>购买 {{ row.purchase.quantity ?? '—' }} {{ row.purchase.purchase_unit || '' }} · 共 {{ currencySymbol(row.purchase.currency) }}{{ row.purchase.line_amount ?? '—' }}</text>
+          <text v-if="row.purchase.pack_size" class="muted">本笔内容量：1 {{ row.purchase.purchase_unit }} = {{ row.purchase.pack_size }} {{ row.purchase.pack_unit }}{{ row.purchase.pack_spec_provenance === 'legacy_inferred' ? '（旧数据按迁移时常用规格推定，待核实）' : '' }}</text>
           <view class="price-line">
             <text v-if="row.conversion.status === 'available'" class="price-value">每 {{ row.conversion.base_unit }} {{ currencySymbol(row.purchase.currency) }}{{ showPrice(row.conversion.normalized_unit_price) }}</text>
             <text v-else class="price-value muted">暂不能比较单价</text>
-            <text v-if="row.conversion.status === 'pending_pack_spec'" class="warning">采购单位需要统一。</text>
+            <text v-if="row.conversion.status === 'pending_pack_spec'" class="warning">本笔包装内容量待补，暂不生成标准化价格。</text>
             <text v-else-if="row.conversion.status === 'unit_unknown'" class="warning">采购单位无法识别，请检查采购记录。</text>
             <text v-else-if="row.conversion.status === 'incompatible_unit'" class="warning">采购单位与食材单位不一致，请检查采购记录。</text>
+          </view>
+          <button v-if="row.purchase.pack_size || row.conversion.status === 'pending_pack_spec'"
+            class="ui-button secondary" @click="openCorrection(row.purchase.id)">{{ correctionId === row.purchase.id ? '收起规格更正' : '更正本笔包装规格' }}</button>
+          <view v-if="correctionId === row.purchase.id" class="correction-form">
+            <text class="muted">更正只修改这笔采购并写入修改日志；供应商换包装请在下一笔采购确认新规格。</text>
+            <PackSpecConfirm :purchase-unit="row.purchase.purchase_unit" :food-item-id="item.id"
+              :base-unit="item.base_unit" :description="row.purchase.original_description"
+              :source-name="row.purchase.source_name" :ready="true"
+              @decision="correctionDecision = $event" @pending="correctionPending = $event" />
+            <input v-model="correctionReason" class="ui-input" aria-label="更正原因" placeholder="更正原因，例如核对原包装标签" />
+            <text v-if="correctionError" class="error" role="alert">{{ correctionError }}</text>
+            <button class="ui-button" :disabled="correcting" @click="saveCorrection(row.purchase.id)">保存本笔更正</button>
           </view>
         </view>
         <view v-if="history.total > history.limit" class="pager"><button class="ui-button secondary" :disabled="history.offset === 0" @click="loadSelected(Math.max(0, history.offset - history.limit))">上一页</button><text>{{ history.offset + 1 }}–{{ Math.min(history.offset + history.items.length, history.total) }} / {{ history.total }}</text><button class="ui-button secondary" :disabled="history.offset + history.limit >= history.total" @click="loadSelected(history.offset + history.limit)">下一页</button></view>
@@ -157,6 +200,7 @@ onMounted(() => { void loadSelected() })
 .picker, .toolbar, .summary, .history-row, .empty { padding: 18px; min-width: 0; }
 .history-row, .summary { display: flex; flex-direction: column; gap: 12px; }
 .history-row { overflow-wrap: anywhere; }
+.correction-form { display: flex; flex-direction: column; gap: 8px; }
 .description { font-weight: 600; }
 .price-line, .notices { display: flex; flex-direction: column; gap: 5px; }
 .price-value { font-size: 18px; font-weight: 700; }

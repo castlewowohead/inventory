@@ -91,6 +91,55 @@ def test_upgrade_head_runs_on_a_fresh_database(tmp_path: Path) -> None:
     assert stamped_revisions(target) == [head_revision()]
 
 
+def test_legacy_pack_specs_are_copied_to_purchases_with_inferred_marker(tmp_path: Path) -> None:
+    """An old purchase keeps its migration-time contents after the preferred spec changes."""
+    target = tmp_path / "legacy-pack.db"
+    config = alembic_config(sqlite_url(target))
+    command.upgrade(config, "d6fa4b38c721")
+    connection = sqlite3.connect(target)
+    try:
+        connection.execute(
+            "INSERT INTO food_items (name, name_normalized, base_unit, category_id, "
+            "search_text, created_at, updated_at, needs_review) "
+            "VALUES ('Legacy Rice', 'legacy rice', 'g', 1, 'legacy rice', '2026-01-01', '2026-01-01', 0)"
+        )
+        for source, size in ((None, 6000000), ("supplier b", 5000000)):
+            connection.execute(
+                "INSERT INTO pack_specs (food_item_id, source_name_normalized, "
+                "purchase_unit_normalized, pack_size, pack_unit, created_at, updated_at) "
+                "VALUES (1, ?, 'bag', ?, 'g', '2026-01-01', '2026-01-01')",
+                (source, size),
+            )
+        for source, unit in (("supplier a", "bag"), ("supplier b", "bag"),
+                             ("supplier c", "case"), ("supplier a", "袋")):
+            connection.execute(
+                "INSERT INTO purchases (food_item_id, quantity, purchase_unit, "
+                "purchase_unit_normalized, source_name_normalized, unit_price, "
+                "line_amount, currency, line_kind, amount_mismatch, entry_source, "
+                "created_at, updated_at) VALUES "
+                "(1, 10000, ?, ?, ?, 10000, 100, 'USD', 'purchase', 0, 'manual', "
+                "'2026-01-01', '2026-01-01')",
+                (unit, None if unit == "袋" else unit, source),
+            )
+        connection.commit()
+    finally:
+        connection.close()
+
+    command.upgrade(config, "head")
+    connection = sqlite3.connect(target)
+    try:
+        rows = connection.execute(
+            "SELECT pack_size, pack_unit, pack_spec_provenance FROM purchases ORDER BY id"
+        ).fetchall()
+        assert rows == [(6000000, "g", "legacy_inferred"),
+                        (5000000, "g", "legacy_inferred"), (None, None, None),
+                        (6000000, "g", "legacy_inferred")]
+        connection.execute("UPDATE pack_specs SET pack_size=4000000 WHERE id=1")
+        assert connection.execute("SELECT pack_size FROM purchases WHERE id=1").fetchone()[0] == 6000000
+    finally:
+        connection.close()
+
+
 def test_upgrade_creates_exactly_the_expected_tables(tmp_path: Path) -> None:
     """当前修订链建出步骤 03—10 的十二张业务表，加多文件计划 M02 的五张。
 
@@ -134,6 +183,7 @@ def test_upgrade_creates_exactly_the_expected_tables(tmp_path: Path) -> None:
         "extraction_jobs",
         "ocr_routes",
         "pack_specs",
+        "pack_spec_changes",
         "price_alert_settings",
         "food_item_merges",
         "intake_batches",

@@ -703,11 +703,11 @@ def test_saving_the_same_key_twice_updates_instead_of_conflicting(
     assert created_first and not created_second
     assert first.id == second.id
     assert second.pack_size == Decimal("30.0000")
-    assert affected_first == affected_second == 1
+    assert affected_first == affected_second == 0
 
     page = price_service.price_history(case_item.id)
-    # 改箱规 → 历史标准化价格跟着变（口径与步骤 04「统计按当前值算」一致）。
-    assert page.items[0].conversion.normalized_unit_price == Decimal("7.3333")
+    # 旧采购没有确认过内容量；事后改变常用规格不能替它编造历史价格。
+    assert page.items[0].conversion.status == CONVERSION_PENDING_PACK_SPEC
 
 
 def test_exact_source_pack_spec_wins_over_the_any_source_one(
@@ -761,8 +761,14 @@ def test_exact_source_pack_spec_wins_over_the_any_source_one(
     )
     page = price_service.price_history(case_item.id, limit=10)
     by_source = {row.purchase.source_name: row.conversion for row in page.items}
-    assert by_source["new moys meat market"].pack_spec_match == PACK_SPEC_MATCH_EXACT
-    assert by_source["new moys meat market"].base_quantity == Decimal("44.1000")
+    assert by_source["new moys meat market"].pack_spec_match == PACK_SPEC_MATCH_ANY_SOURCE
+    assert by_source["new moys meat market"].base_quantity == Decimal("30.0000")
+    record(purchase_service, case_item, source_name="new moys meat market",
+           purchase_unit="case", quantity="1", unit_price="220.00",
+           line_amount="220.00")
+    latest = price_service.price_history(case_item.id, limit=10).items[0].conversion
+    assert latest.pack_spec_match == PACK_SPEC_MATCH_EXACT
+    assert latest.base_quantity == Decimal("44.1000")
 
 
 def test_pack_spec_requires_a_packaging_unit(
@@ -843,9 +849,9 @@ def test_deleting_a_pack_spec_only_removes_the_price_not_the_purchase(
 
     affected = price_service.delete_pack_spec(spec.id)
 
-    assert affected == 1
+    assert affected == 0
     page = price_service.price_history(case_item.id)
-    assert page.items[0].conversion.status == CONVERSION_PENDING_PACK_SPEC
+    assert page.items[0].conversion.status == CONVERSION_AVAILABLE
     # 采购记录本身一点没变。
     assert purchase_service.get_purchase(purchase.id).line_amount == Decimal("220.00")
 

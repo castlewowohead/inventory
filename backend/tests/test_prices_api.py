@@ -365,9 +365,8 @@ def test_creating_a_pack_spec_returns_201_with_the_affected_count(
     assert body["pack_size"] == "40"
     assert body["pack_unit"] == "lb"
     assert body["spec_text"] == "40 lb / case"
-    # ⚠️ 改箱规会让历史均价跟着变，所以响应必须把影响面说出来。
-    assert body["affected_purchase_count"] == 1
-    assert "标准化价格" in body["notice"]
+    assert body["affected_purchase_count"] == 0
+    assert "已入库采购" in body["notice"]
 
 
 def test_posting_the_same_key_again_updates_and_returns_200(
@@ -425,7 +424,7 @@ def test_pack_spec_list_and_delete(
 
     deleted = migrated_client.delete(f"/api/prices/pack-specs/{created['id']}")
     assert deleted.status_code == 200
-    assert deleted.get_json()["affected_purchase_count"] == 1
+    assert deleted.get_json()["affected_purchase_count"] == 0
 
     after = migrated_client.get(
         f"/api/prices/food-items/{item_id}/history"

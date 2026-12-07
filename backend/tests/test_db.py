@@ -406,6 +406,7 @@ def test_declared_business_tables_are_exactly_the_expected_ones() -> None:
         "extraction_jobs",
         "ocr_routes",
         "pack_specs",
+        "pack_spec_changes",
         "price_alert_settings",
         "food_item_merges",
         "intake_batches",
