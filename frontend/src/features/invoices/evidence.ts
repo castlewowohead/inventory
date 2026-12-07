@@ -232,7 +232,7 @@ export const FIELD_STATUS_LABEL: Record<string, string> = {
   recognized: '识别出内容',
   unreadable: '这一格认不出',
   missing: '单据上没有这一格',
-  invalid: '原文解析不了'
+  invalid: '这一格读不出来'
 }
 
 /** The five invoice-header cells (backend `src/contracts.py` DOCUMENT_FIELDS). */
@@ -240,7 +240,7 @@ const DOCUMENT_FIELDS = [
   { key: 'supplier', label: '来源' },
   { key: 'supplier_english', label: '纸面英文商家名' },
   { key: 'supplier_chinese', label: '纸面中文商家名' },
-  { key: 'supplier_evidence', label: '模型摘录的商家原文线索' },
+  { key: 'supplier_evidence', label: '纸面上的商家线索' },
   { key: 'invoice_date', label: '日期' },
   { key: 'invoice_number', label: '单号' },
   { key: 'invoice_total', label: '总额' },

@@ -226,7 +226,7 @@ class IntakeMoveService:
                     raise NotFoundError("内容不在这个批次中。", details={"item_id": selected_item["id"]})
                 self._writable(item)
                 if item.version != selected_item["version"]:
-                    raise ConflictError("内容版本已改变，请刷新后重试。", details={
+                    raise ConflictError("这一项刚被改过，请刷新后再试。", details={
                         "item_id": item.id, "expected_version": selected_item["version"], "current_version": item.version})
                 rows.append(item)
             # Preserve a date header when the last content is moved away.

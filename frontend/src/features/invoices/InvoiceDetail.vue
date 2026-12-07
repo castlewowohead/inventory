@@ -167,21 +167,6 @@ const canManage = computed(() => invoice.value?.status !== 'completed'
  */
 const pageCheck = computed(() => invoice.value?.page_check ?? null)
 const releasableCount = computed(() => pageCheck.value?.released.length ?? 0)
-/**
- * 放行依据分别说：算术对账、双模型一致的数字、双模型一致的文字。
- *
- * ⚠️ 不能合成一句「已自动填好 N 格数字」：商品名称按一致性放行，与整页对账无关，
- * 所以**纸上没有总额的那种单子**（`no_total`，手写单常态）也会自动填好品名——
- * 那时说「整页对账通过」是假话。
- */
-const releasedArithmeticCount = computed(
-  () => pageCheck.value?.released.filter((cell) => cell.basis !== 'model_agreement').length ?? 0)
-const releasedAgreedNumberCount = computed(
-  () => pageCheck.value?.released.filter((cell) => cell.basis === 'model_agreement'
-    && ['quantity', 'unit_price', 'line_amount'].includes(cell.field)).length ?? 0)
-const releasedAgreedTextCount = computed(
-  () => pageCheck.value?.released.filter((cell) => cell.basis === 'model_agreement'
-    && ['description', 'purchase_unit'].includes(cell.field)).length ?? 0)
 const pageCheckLine = computed(() => {
   const check = pageCheck.value
   if (!check) return ''
@@ -193,7 +178,7 @@ const pageCheckLine = computed(() => {
         ? `这一页对不了账：有 ${check.unreadable_lines} 行的金额没读出来。`
         : `各行金额合计 ${check.line_total}，纸面总额 ${check.paper_total}，差 ${check.difference}。`
     case 'no_total':
-      return '这张纸上没有总额，整页对账用不上——没有双模型一致证据的数字请逐格核对原件。'
+      return '这张纸上没有总额，合计对不了账——没有自动填好的数字请对着原件逐格核对。'
     default:
       return ''
   }
@@ -348,15 +333,69 @@ async function refreshQuiet() {
   }
 }
 
-/** One line replaced by the server's stored version, including its new `version`. */
+/**
+ * One line replaced by the server's stored version, including its new `version`.
+ *
+ * ⚠️ 换上来的这一版带着**重算过的** `amount_check`（服务端每次 PATCH 都算一遍），
+ * 所以行内那块「数字对不上」的面板跟着这一下就说新结论——改成逐格保存之后，
+ * 「改完要重新算对不对」靠的就是这条路（2026-12-07）。
+ */
 function applyLine(stored: InvoiceLine) {
   const item = invoice.value
   if (!item) return
+  const previous = item.lines.find((line) => line.id === stored.id)
+  const numbersChanged = Boolean(previous) && (
+    previous!.quantity !== stored.quantity
+    || previous!.unit_price !== stored.unit_price
+    || previous!.line_amount !== stored.line_amount)
+  // ⚠️ 三个数一改，「原件上就是这个数」认的就不是这一版了（2026-12-07）。
+  // 那一下认的是**当时纸面上的那组数字**，不是「这一行以后怎么填都算核对过了」。
+  // 不撤掉的话，人把金额改成另一个也对不上的数，页面会说「已按纸面金额确认」，
+  // 而整页那一下就会带着 `accept_amount_mismatch` 把一个没人看过的数入了账。
+  if (numbersChanged && acceptedMismatches.value.has(stored.id)) {
+    const next = new Set(acceptedMismatches.value)
+    next.delete(stored.id)
+    acceptedMismatches.value = next
+  }
   invoice.value = {
     ...item,
     lines: item.lines.map((line) => (line.id === stored.id ? stored : line))
   }
   emit('saved')
+  // 行内那条算术跟着 `stored.amount_check` 当场就对了，**整页那条没有**：
+  // `page_check` 挂在单据上，只有重读才会重算。一个数改完，页面底部那张卡还在说
+  // 「去看第 1 行」，而那一行上已经没有话说了——人没有办法把它消掉。
+  // ⚠️ 只在**三个数真的动过**时重读：其余格子（商品名称、单位、这一行的日期）
+  // 改一次重读一次，等于逐格保存配一发 GET，而它们一个都进不了那条算术。
+  lineWrites += 1
+  if (numbersChanged) void refreshAfterLineWrite(lineWrites)
+}
+
+/**
+ * 存下一行之后在后台把整页重读一遍，**只为了 `page_check`**（2026-12-07）。
+ *
+ * ⚠️ 这一发回来得比下一次保存晚是常事：逐格保存之后，人填完「数量」接着填「单价」，
+ * 两下之间也就一两秒。拿一份**比屏幕上还旧**的单据盖回去，最轻是整页结论倒退一拍，
+ * 最重是把 `version` 也一起倒退——下一次 PATCH 就撞 409，而人什么都没做错。
+ * 所以这里不是「谁后到谁算数」，是 `lineWrites` 对不上就整发丢掉。
+ */
+let lineWrites = 0
+
+async function refreshAfterLineWrite(at: number) {
+  const id = props.invoiceId
+  if (id === null) return
+  const sequence = requestSequence
+  try {
+    const item = await getInvoice(id)
+    // 期间又存下了一行 / 换了一张单 / 重新读过一次：这一发已经不作数了。
+    if (at !== lineWrites || sequence !== requestSequence || invoice.value?.id !== id) return
+    invoice.value = item
+    keepSelection(item)
+    emit('saved')
+  } catch {
+    // 整页那条结论晚一会儿到位就是了。这一行的数已经存下、也已经重算过，
+    // 不值得为一发后台重读在页面上写一条红字。
+  }
 }
 
 function applyStoredInvoice(stored: Invoice, advance: boolean) {
@@ -719,9 +758,6 @@ async function autoFillChecked() {
   autoFilled.add(item.id)
   const id = item.id
   const cells = releasableCount.value
-  const arithmetic = releasedArithmeticCount.value
-  const agreedNumbers = releasedAgreedNumberCount.value
-  const agreedTexts = releasedAgreedTextCount.value
   // ⚠️ 先把行编辑器卸下来再写。`LineEditor` **只 watch `line.id`**（「父组件换上
   // 服务端版本的同一行时，人打字的内容必须留着」），而自动填改的正是同一行的
   // **值**：draft 停在旧的空值上，`dirty` 就成了 true，于是人什么都没动，下一个
@@ -741,13 +777,10 @@ async function autoFillChecked() {
     const headerFilled = await headerEditor.value?.acceptAllSuggestions() ?? false
     if (invoice.value?.id !== id) return
     if (cells > 0 || headerFilled) {
-      // 一句话里把**每一类依据**各自说出来，不把模型一致说成整页对账通过。
-      const parts: string[] = []
-      if (arithmetic > 0) parts.push(`整页对账通过，已自动填好 ${arithmetic} 格数字`)
-      if (agreedNumbers > 0) parts.push(`${agreedNumbers} 格数字两个模型读法一致，已自动填好`)
-      if (agreedTexts > 0) parts.push(`${agreedTexts} 格商品名称或采购单位两个模型读法一致，已自动填好`)
-      if (headerFilled) parts.push('单据信息也已自动填好')
-      autoFillNote.value = `${parts.join('；')}。请核对下面还要你填的内容。`
+      // ⚠️ 这一句**不说依据**。放行分几类证据（整页对账的算术、双模型一致），那是
+      // 实现的事；站在这一页前的人要知道的只有「哪些已经填好了、他还要看什么」。
+      // 依据本身仍然逐格记在服务端，`evidence.ts` 的逐格说明也还在。
+      autoFillNote.value = '可识别信息已自动填好。请核对下面还要你填的内容。'
     }
   } catch {
     // 自动填失败就是没填：页面回到逐格核对的样子，不拿一条红字吓人。

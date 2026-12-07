@@ -15,6 +15,14 @@
  * - **An empty cell stays empty.** The extraction leaves what it could not read
  *   as `null` on purpose, and `0` means a real thing here (a free line). The
  *   form shows which of the two each value is, and never converts between them.
+ * - **改了一格、离开那一格就存**（2026-12-07）。没有「保存这一行」按钮，也不再
+ *   等人换行才写：`saveCell()` 挂在每一格的失焦上，改过才发。⚠️ 同一时刻只许
+ *   一个 PATCH 在飞（`queueSave()` 把它们串成一条链）——两次 PATCH 抢同一个
+ *   `version`，第二次必然 409。
+ * - **算术由服务端在每次 PATCH 里重算。** 这一页不做乘除（`lineDraft.ts` 第 1 条），
+ *   所以「改完要重新算对不对」靠的是 PATCH 回来那一版的 `amount_check`：一格存下去
+ *   就有新结论。存下去之前那块面板写的是**上一版**的数，所以它在这期间改口说
+ *   「正在重新核对」，不摆一个已经不作数的结论。
  * - **`missing_fields` and `review_issues` are the server's words.** An issue
  *   blocks confirmation until the field it names is PATCHed — the backend drops
  *   it only then — so the form says which field clears which issue.
@@ -106,6 +114,22 @@ const amountMismatch = computed(() => amountCheck.value?.status === 'mismatch')
 const readOnly = computed(() => props.line.status === 'confirmed' || props.invoice.status === 'voided' || props.invoice.status === 'completed')
 const changed = computed(() => changedFields(draft.value, props.line))
 const dirty = computed(() => changed.value.length > 0)
+
+/**
+ * 服务端那条算术结论**还说不说得上话**（2026-12-07）。
+ *
+ * 三个数里有一个改了还没存下去，或者这一刻正在存，`amount_check` 算的就还是上一版
+ * 的数。那时候面板上那句「数量 × 单价 = 950.00，而金额填的是 190.00」已经不是人眼前
+ * 的东西了——人刚把 40 改成 8，页面却还在拿 40 跟他说话。
+ *
+ * ⚠️ 这里**不自己算一遍**顶上。前端的契约是数值全程是字符串、不做乘除
+ * （`lineDraft.ts` 第 1 条），在这里破例等于把那条契约破在最容易出错的地方：
+ * 这一格可能是 `1.` 这种还没打完的半截数。所以这期间只说「正在重新核对」，
+ * 新结论等 PATCH 回来那一版。
+ */
+const moneyDirty = computed(() => changed.value.some(
+  (name) => (MONEY_FIELDS as readonly string[]).includes(name)))
+const recheckingAmount = computed(() => moneyDirty.value || saving.value)
 const issues = computed(() => issuesByField(props.line.review_issues ?? []))
 /** Issues whose field has no input of its own here; they get their own block so
  *  nothing the backend recorded is dropped on the floor. */
@@ -173,7 +197,7 @@ async function focusFirstGap(): Promise<boolean> {
   focusField.value = null
   await nextTick()
   focusField.value = target
-  if (suggestion(target)) activeCandidate.value = target
+  if (hasCandidate(target)) activeCandidate.value = target
   return true
 }
 
@@ -184,6 +208,41 @@ function suggestion(name: DraftField): string | null {
   return suggestedValue(props.line, cropField[name as keyof typeof cropField])
 }
 
+/**
+ * 纸上没印单价时，服务端按 `金额 ÷ 数量` 算的那个候选（2026-12-07 用户决定）。
+ *
+ * ⚠️ **和 `suggestion()` 分成两条，因为它们的提示语不能换**：那条是纸面读数，
+ * 所以写「请对照原件核对」；这个数**原件上根本没有**，照抄那句就是支着人去
+ * 原件上找一个不存在的格子。
+ *
+ * ⚠️ **纸面候选优先**：纸上印了单价就让纸面的先说，与 M07「单页证据优先」同源。
+ * 除法在服务端做完（`lineDraft.ts` 的「前端不做乘除」），这里只负责显示。
+ */
+function derivedPrice(name: DraftField): string | null {
+  if (name !== 'unit_price' || readOnly.value) return null
+  if (draft.value.unit_price.trim() || dismissed.value.has('unit_price')) return null
+  if (suggestion('unit_price')) return null
+  return props.line.unit_price_from_amount
+}
+
+/** 这一格还有没有待人点头的候选——两种来源算一种事。 */
+const hasCandidate = (name: DraftField) => Boolean(suggestion(name) || derivedPrice(name))
+
+/**
+ * 「此数据正确」：把算出来的单价落进草稿。
+ *
+ * 取值的地方与 `acceptSuggestion` 不同，落下去之后一模一样——包括**立刻存一次**：
+ * 人点的是按钮，那一格可能从头到尾没被点过，也就永远不会失焦。
+ */
+function acceptDerivedPrice(name: DraftField) {
+  const value = derivedPrice(name)
+  if (!value) return
+  draft.value[name] = plainAmount(value)
+  dismissed.value = new Set([...dismissed.value, name])
+  activeCandidate.value = candidateFields.find(hasCandidate) ?? null
+  saveCell()
+}
+
 function acceptSuggestion(name: DraftField) {
   const value = suggestion(name)
   if (!value) return
@@ -192,13 +251,16 @@ function acceptSuggestion(name: DraftField) {
     ? plainAmount(value)
     : value
   dismissed.value = new Set([...dismissed.value, name])
-  activeCandidate.value = candidateFields.find((key) => suggestion(key)) ?? null
+  activeCandidate.value = candidateFields.find(hasCandidate) ?? null
+  // ⚠️ 这一下**不经过那一格**：人点的是按钮，那个输入框可能从头到尾没被点过，
+  // 也就永远不会失焦。不在这里存，这个值就只躺在页面上（2026-12-07）。
+  saveCell()
 }
 
 async function editSuggestion(name: DraftField) {
   dismissed.value = new Set([...dismissed.value, name])
   draft.value[name] = ''
-  activeCandidate.value = candidateFields.find((key) => suggestion(key)) ?? null
+  activeCandidate.value = candidateFields.find(hasCandidate) ?? null
   focusField.value = null
   await nextTick()
   focusField.value = name
@@ -212,25 +274,75 @@ function inheritedNote(name: 'purchase_date' | 'source_name' | 'currency'): stri
 }
 
 // Leaving the page with unsaved cell edits asks first (plan section 6).
-// ⚠️ **换一行会自动保存，离开整页不会**，所以这道提示留着。它守的是关掉标签页、
+// ⚠️ **离开那一格会自动保存，离开整页不会**，所以这道提示留着。它守的是关掉标签页、
 // 刷新、切到别的视图——`beforeunload` 等不了一个 PATCH 回来，`pendingLeaveReason()`
-// 也是同步的。这条边界要说在提示语里，否则人会以为「反正会自动存」。
+// 也是同步的。能撞上它的只剩一种人：**光标还停在他正在改的那一格里**就去关页面，
+// 那一格还没失焦、也就还没存。这条边界要说在提示语里。
 const stopGuard = registerLeaveGuard(
   () => (dirty.value && !readOnly.value
     ? `第 ${props.line.line_no} 行改了 ${changed.value.map((key) => FIELD_LABEL[key]).join('、')}，还没有保存。`
-      + `换到别的行会自动保存，但现在离开这一页会丢掉这些修改。`
+      + `光标离开那一格就会自动保存，但现在离开这一页会丢掉这些修改。`
     : null),
   () => { draft.value = draftOf(props.line) }
 )
 onUnmounted(stopGuard)
 
 /**
- * 人离开这一行时**自动把改动存下来**（2026-12-07，用户要求）。
+ * 同一时刻只许一个 PATCH 在飞——**保存串成一条链**（2026-12-07）。
  *
- * 原先这里弹一个「这一行还没保存」的对话框，两个出路是「放弃修改」或「留在本行」
- * 去点那个保存按钮。**那个按钮已经撤掉了**，所以这个对话框也没有存在的理由：
- * 它问的是一个人不该被问的问题——他改了一格、要去看下一行，「要不要保存」
- * 这件事没有第二个答案。
+ * 改成逐格失焦就存之后，人从「数量」跳到「单价」再跳到「金额」是三次保存，而且
+ * 三下挨得很近。并发发出去的话，第二、三次拿的还是**同一个旧 `version`**，服务端
+ * 必然 409，于是人什么都没做错却看见一块「这一行被改过了」的红字——改的是他自己。
+ *
+ * 所以这里不丢也不拒：排队。前一次落地（`applied` 已经把服务端那一版交给父组件、
+ * `props.line.version` 跟着更新）之后，下一次才算 `patchBody`。
+ *
+ * ⚠️ 排到队首时**重新看一眼 `dirty`**：前一次往往已经把这几格一起存了，这时候
+ * 不用再发一个空 PATCH。但**不能顺手返回 `props.line`**：`applied` 交出去之后父组件
+ * 要再渲染一拍，props 才换成服务端那一版，而 `skipLine` / `restoreLine` 紧接着就要
+ * 拿这一版的 `version` 去发请求——拿到旧的必然 409。所以这里补上 `lastStored`。
+ */
+let saveChain: Promise<unknown> = Promise.resolve()
+/** 最近一次保存拿回来的那一版，用来补 props 还没刷新过来的那一拍。 */
+let lastStored: InvoiceLine | null = null
+
+function queueSave(note: string): Promise<InvoiceLine | null> {
+  const run = saveChain.then(async () => {
+    if (readOnly.value || !dirty.value) {
+      return lastStored && lastStored.id === props.line.id
+        && lastStored.version > props.line.version ? lastStored : props.line
+    }
+    return await patch(note)
+  })
+  // 链子本身不许断：一次失败只是那一次返回 `null`，后面的保存照常排得上。
+  saveChain = run.catch(() => undefined)
+  return run
+}
+
+/**
+ * **一格失焦就存**（2026-12-07，用户要求）。
+ *
+ * 原先是「离开这一行时自动保存」，再往前是一个「保存这一行」按钮。两版的毛病是
+ * 同一个：改动在页面上躺着，人看不出它到底算不算数——而这一页上最要紧的那块提示
+ * （「这一行的数字对不上」）说的是**服务端那一版**的数，于是人改对了金额，面板还
+ * 在原地说着旧结论，要一直等到他想起来去点下一行。
+ *
+ * 现在只要动过并离开那一格，就发一次 PATCH；服务端回来那一版带着重算过的
+ * `amount_check`，`applied` 一交给父组件，面板立刻说新结论。
+ *
+ * ⚠️ 失败不弹窗也不拦路：错误照旧写在出问题的那一格旁边（`patch()` 已经做了），
+ * 而 `dirty` 还是真的——那一格的值留在表单里，人改好再失焦就是下一次保存。
+ */
+function saveCell() {
+  if (readOnly.value || !dirty.value) return
+  void queueSave('已保存。')
+}
+
+/**
+ * 人离开这一行之前**替他把剩下的存掉**。
+ *
+ * 逐格保存接上之后，走到这里通常已经没有什么要存了——它守的是最后一格：人改完
+ * 一格没有失焦（直接点了另一行的标题、「加一行」或整页那个按钮）就要走。
  *
  * 返回 `null` = **走不了**，人留在这一行上：
  *
@@ -239,15 +351,15 @@ onUnmounted(stopGuard)
  *
  * ⚠️ **存不下去时不许放人走。** 自动保存最容易出的事故是「以为存上了，其实
  * 400 了」，而人已经翻到了下一行——那比弹一个对话框糟得多。
- * ⚠️ **正在保存时也不放人走**：两次 PATCH 抢同一个 `version`，第二次必然 409。
+ * ⚠️ **正在保存时不是「不放人走」，是排在它后面。** 走的是同一条链，前一次落地
+ * 之后这一次才算 `patchBody`，所以拿到的是新 `version`，不会 409。
  *
  * 成功时返回服务端那一版，调用方要拿它的 `version` 去做下一件事
  * （`skipLine` / `restoreLine` 紧接着就要用）。
  */
 async function saveBeforeLeaving(): Promise<InvoiceLine | null> {
-  if (readOnly.value || !dirty.value) return props.line
-  if (saving.value) return null
-  return await patch('离开这一行时已自动保存。')
+  if (readOnly.value) return props.line
+  return await queueSave('离开这一行前已自动保存。')
 }
 
 /** 父组件在切行 / 收起 / 做整页动作之前调它。`false` = 请让人留在这一行。 */
@@ -265,7 +377,7 @@ async function patch(note = '已保存这一行。'): Promise<InvoiceLine | null
   const errors = validateDraft(draft.value)
   fieldErrors.value = errors
   if (Object.keys(errors).length) {
-    saveError.value = '有字段还不符合格式，请先按字段旁的提示修改。'
+    saveError.value = '有内容还填得不对，请按旁边的提示改一下。'
     return null
   }
   const body = patchBody(draft.value, props.line) ?? { version: props.line.version }
@@ -273,6 +385,7 @@ async function patch(note = '已保存这一行。'): Promise<InvoiceLine | null
   saving.value = true
   try {
     const stored = await updateInvoiceLine(props.invoice.id, props.line.id, body)
+    lastStored = stored
     emit('applied', stored)
     conflict.value = null
     // Apply the server's formatting only to cells unchanged while the request
@@ -304,7 +417,7 @@ function showActionFailure(code: string, message: string, details?: Record<strin
   if (Array.isArray(missing)) {
     fieldErrors.value = Object.fromEntries(missing.filter((name): name is DraftField =>
       typeof name === 'string' && name in FIELD_LABEL && name !== 'food_item_id')
-      .map((name) => [name, '确认前请填写并保存此字段。']))
+      .map((name) => [name, '这一格要先填上。']))
   }
   if (code === 'conflict') emit('reload')
 }
@@ -321,14 +434,18 @@ function showActionFailure(code: string, message: string, details?: Record<strin
  * 只是那一下由整页那个按钮代发——`/food-item-intake/book` 走的还是 `confirm_lines`。
  * ⚠️ 因此也不再需要 `beforeConfirm`（存单据头）：这一下不产生任何会继承单据头的
  * 事实，单据头在整页那一下之前存。
+ *
+ * ⚠️ **不许用 `saving` 把这个按钮灰掉**（2026-12-07）：点它的那一下顺序是
+ * mousedown → 上一格 blur（于是开始保存）→ click，按钮在 click 之前就灰了，
+ * 这一下会被整个吞掉，人要点两次。排队（`queueSave`）本来就把并发挡住了。
  */
 async function confirmLine() {
-  if (actionBusy.value || saving.value || props.line.status !== 'pending' || readOnly.value) return
+  if (actionBusy.value || props.line.status !== 'pending' || readOnly.value) return
   actionBusy.value = true
   actionError.value = ''
   actionNote.value = ''
   try {
-    const stored = dirty.value ? await patch('已存下这一行。') : props.line
+    const stored = await queueSave('已存下这一行。')
     if (!stored) return
     emit('lineDone', stored.id)
   } catch (error) {
@@ -445,14 +562,7 @@ function resolveWithServer() {
 function resolveWithMine() {
   draft.value = { ...(conflict.value?.mine ?? draft.value) }
   conflict.value = null
-  void patch('已重新保存你的输入。')
-}
-
-function discard() {
-  draft.value = draftOf(props.line)
-  fieldErrors.value = {}
-  saveError.value = ''
-  savedNote.value = ''
+  void queueSave('已重新保存你的输入。')
 }
 
 async function addBlankLine() {
@@ -512,8 +622,9 @@ async function removeRecognizedLine() {
 // the server's version of the *same* line, the form must keep what is typed.
 watch(() => props.line.id, () => {
   draft.value = draftOf(props.line)
+  lastStored = null
   dismissed.value = new Set()
-  activeCandidate.value = candidateFields.find((key) => suggestion(key)) ?? null
+  activeCandidate.value = candidateFields.find(hasCandidate) ?? null
   focusField.value = null
   fieldErrors.value = {}
   saveError.value = ''
@@ -534,7 +645,8 @@ watch(() => props.line.id, () => {
       <button v-if="handAdded" class="ui-button secondary remove-row" :disabled="deleting" @click="removeLine">
         {{ deleting ? '删除中…' : '删掉这一行' }}
       </button>
-      <button v-else class="ui-button secondary remove-row" :disabled="actionBusy || saving" @click="removeRecognizedLine">移除多余行</button>
+      <!-- ⚠️ 不挂 `saving`：blur 先于 click，按钮会在这一下点到之前灰掉（见 `confirmLine`）。 -->
+      <button v-else class="ui-button secondary remove-row" :disabled="actionBusy" @click="removeRecognizedLine">移除多余行</button>
     </view>
 
     <view v-if="readOnly" class="note" role="status">
@@ -567,7 +679,7 @@ watch(() => props.line.id, () => {
     </view>
 
     <view v-if="hasConsensusPrefill && !readOnly" class="note" role="status">
-      已识别文件数据并自动填写
+      可识别信息已自动填好
     </view>
     <view v-if="missing.length" class="note" role="status">
       还缺 <text class="emphasis">{{ missing.map(missingLabel).join('、') }}</text>，填上才能入账；也可以写明原因跳过这一行。
@@ -581,8 +693,9 @@ watch(() => props.line.id, () => {
     <view class="fields">
       <view class="field">
         <view class="field-label-row"><text class="field-label">{{ FIELD_LABEL.description }}</text><text v-if="suggestion('description')" class="ai-badge">AI 识别 · 待核对</text></view>
+        <!-- 改了就存，离开这一格那一刻（2026-12-07）。`saveCell()` 没改动时什么都不发。 -->
         <input v-model="draft.description" class="ui-input" :disabled="readOnly || actionBusy"
-          :focus="focusField === 'description'" @focus="activeCandidate = 'description'"
+          :focus="focusField === 'description'" @focus="activeCandidate = 'description'" @blur="saveCell()"
           :aria-label="FIELD_LABEL.description" :placeholder="suggestion('description') || ''" />
         <view v-if="suggestion('description') && activeCandidate === 'description'" class="ai-review">
           <text>请对照原件核对</text>
@@ -598,13 +711,23 @@ watch(() => props.line.id, () => {
             <text class="field-label">{{ FIELD_LABEL[name] }}</text>
             <text v-if="releasedFields.has(name)" class="ai-badge released">整页对账已验过</text>
             <text v-else-if="suggestion(name)" class="ai-badge">AI 识别 · 待核对</text>
+            <text v-else-if="derivedPrice(name)" class="ai-badge">按金额算出 · 待确认</text>
           </view>
           <input v-model="draft[name]" class="ui-input" :disabled="readOnly || actionBusy" inputmode="decimal"
-            :focus="focusField === name" @focus="activeCandidate = name"
-            :aria-label="FIELD_LABEL[name]" :placeholder="suggestion(name) || ''" />
+            :focus="focusField === name" @focus="activeCandidate = name" @blur="saveCell()"
+            :aria-label="FIELD_LABEL[name]" :placeholder="suggestion(name) || derivedPrice(name) || ''" />
           <view v-if="suggestion(name) && activeCandidate === name && !releasedFields.has(name)" class="ai-review">
             <text>请对照原件核对</text>
             <view class="ai-actions"><button class="accept" @click="acceptSuggestion(name)">此数据正确</button><button class="edit" @click="editSuggestion(name)">修改</button></view>
+          </view>
+          <!--
+            纸上没印单价那一行：**只剩两个按钮，没有说明**（2026-12-07，用户要求）。
+            ⚠️ 这一格的来历仍然说得出来——格子右上角那枚「按金额算出 · 待确认」还在，
+            而且它**一直**在（不像这一行只在光标落进来时才出现）。这里再写一遍
+            「纸上没印单价，这是用金额 ÷ 数量算的」，是把同一件事在同一格上说两遍。
+          -->
+          <view v-else-if="derivedPrice(name) && activeCandidate === name" class="ai-review">
+            <view class="ai-actions"><button class="accept" @click="acceptDerivedPrice(name)">此数据正确</button><button class="edit" @click="editSuggestion(name)">修改</button></view>
           </view>
           <text v-for="(issue, index) in issues.get(name) ?? []" :key="index" class="issue-text">
             {{ userMessage(issue.message || '请核对这一项。') }}<template v-if="issue.raw_text">（原文「{{ issue.raw_text }}」）</template>
@@ -614,7 +737,7 @@ watch(() => props.line.id, () => {
         <view class="field">
           <view class="field-label-row"><text class="field-label">{{ FIELD_LABEL.purchase_unit }}</text><text v-if="suggestion('purchase_unit')" class="ai-badge">AI 识别 · 待核对</text></view>
         <input v-model="draft.purchase_unit" class="ui-input" :disabled="readOnly || actionBusy"
-            :focus="focusField === 'purchase_unit'" @focus="activeCandidate = 'purchase_unit'"
+            :focus="focusField === 'purchase_unit'" @focus="activeCandidate = 'purchase_unit'" @blur="saveCell()"
             :aria-label="FIELD_LABEL.purchase_unit" :placeholder="suggestion('purchase_unit') || '例如：lb'" />
           <view v-if="suggestion('purchase_unit') && activeCandidate === 'purchase_unit'" class="ai-review">
             <text>请对照原件核对</text>
@@ -630,7 +753,7 @@ watch(() => props.line.id, () => {
       <view v-if="locatedCell" class="issue-block located-cell" role="status">
         <text class="issue-text">{{ locatedCell.message }}</text>
         <view v-if="locatedCell.suggested && !readOnly" class="ai-actions">
-          <button class="accept" @click="draft.line_amount = locatedCell.suggested as string">用 {{ locatedCell.suggested }}</button>
+          <button class="accept" @click="draft.line_amount = locatedCell.suggested as string; saveCell()">用 {{ locatedCell.suggested }}</button>
         </view>
       </view>
 
@@ -640,22 +763,23 @@ watch(() => props.line.id, () => {
       <view v-if="showOverrides" class="field-grid">
         <view class="field">
           <text class="field-label">{{ FIELD_LABEL.purchase_date }}</text>
-          <input v-model="draft.purchase_date" class="ui-input" :disabled="readOnly || actionBusy"
+          <input v-model="draft.purchase_date" class="ui-input" :disabled="readOnly || actionBusy" @blur="saveCell()"
             :aria-label="FIELD_LABEL.purchase_date" placeholder="YYYY-MM-DD；不填跟单据" />
           <text class="muted small">{{ inheritedNote('purchase_date') }}</text>
           <text v-if="fieldErrors.purchase_date" class="error-text" role="alert">{{ fieldErrors.purchase_date }}</text>
         </view>
         <view class="field">
           <text class="field-label">{{ FIELD_LABEL.source_name }}</text>
-          <input v-model="draft.source_name" class="ui-input" :disabled="readOnly || actionBusy"
+          <input v-model="draft.source_name" class="ui-input" :disabled="readOnly || actionBusy" @blur="saveCell()"
             :aria-label="FIELD_LABEL.source_name" placeholder="不填跟单据" />
           <text class="muted small">{{ inheritedNote('source_name') }}</text>
           <text v-if="fieldErrors.source_name" class="error-text" role="alert">{{ fieldErrors.source_name }}</text>
         </view>
         <view class="field">
           <text class="field-label">{{ FIELD_LABEL.currency }}</text>
+          <!-- 下拉没有「失焦」可言：选中那一下就是人改完了（2026-12-07）。 -->
           <picker :disabled="readOnly" :range="['与单据相同', 'USD', 'CNY']" :value="CURRENCIES.indexOf(draft.currency)"
-            @change="draft.currency = CURRENCIES[Number($event.detail.value)] ?? ''">
+            @change="draft.currency = CURRENCIES[Number($event.detail.value)] ?? ''; saveCell()">
             <view class="ui-input picker-text">{{ draft.currency || '与单据相同' }}</view>
           </picker>
           <text class="muted small">{{ inheritedNote('currency') }}</text>
@@ -682,24 +806,34 @@ watch(() => props.line.id, () => {
     </view>
 
     <!--
-      ⚠️ **这里没有「保存这一行」**（2026-12-07）。改动在人离开这一行时自动存下
-      （`saveBeforeLeaving()`）。留着那个按钮等于把一件没有第二个答案的事做成一道题，
+      ⚠️ **这里没有「保存这一行」**（2026-12-07）。改动在人离开**那一格**时就存下
+      （`saveCell()`）。留着那个按钮等于把一件没有第二个答案的事做成一道题，
       而且它和自动保存会同时存在两条写路径。
       这一行只是**说一句现在是什么状态**：正在存 / 存好了 / 存不下去（错误另起一行，
       而且会落到出问题的那一格旁边）。
+      ⚠️ **「改了 N 项，光标离开这一格就会自动保存」那句撤掉了**（2026-12-07，验收反馈）：
+      它只在人**正在改那一格**时出现，说的又是一件马上就会自己发生、人不用做任何事的事。
+      自动保存要让人察觉的是**结果**（已保存 / 存不下去），不是过程。
+      ⚠️ `savedNote` 这一支因此要加 `!dirty`：没有这个条件，人改下一格的时候下面还挂着
+      上一次那句「已保存」，而眼前这一格的改动其实还没存——一句过时的「已保存」比没有话说糟。
     -->
     <text v-if="saving" class="saved-note" role="status" aria-live="polite">正在保存…</text>
-    <text v-else-if="dirty" class="saved-note" role="status" aria-live="polite">
-      改了 {{ changed.length }} 项，离开这一行时会自动保存。
-    </text>
-    <text v-else-if="savedNote" class="saved-note" role="status" aria-live="polite">{{ savedNote }}</text>
+    <text v-else-if="savedNote && !dirty" class="saved-note" role="status" aria-live="polite">{{ savedNote }}</text>
     <text v-if="saveError" class="error-text" role="alert">{{ saveError }}</text>
 
     <view v-if="!readOnly" class="editor-actions">
       <view class="secondary-actions">
-        <!-- 「放弃修改」留着：它是**撤回**，不是保存的反面，而且是人改错一格之后
-             唯一一条回到服务端那一版的路。没有改动时不摆出来，不留一个灰着的按钮。 -->
-        <button v-if="dirty" class="ui-button secondary" :disabled="saving" @click="discard">放弃修改</button>
+        <!--
+          ⚠️ **「放弃修改」撤掉了**（2026-12-07，改成逐格保存那一下）。
+
+          它原来是「人改错一格之后唯一一条回到服务端那一版的路」，靠的是改动会在
+          页面上停留到换行为止。逐格保存之后那段停留没有了：这个按钮只在
+          `dirty` 时出现，而 `dirty` 只在光标还在那一格里的时候才成立——人去点它，
+          mousedown 就先把那一格 blur 掉、把改动存了，点下去只会撤回到**刚刚存下的
+          那一版**，什么都没撤掉。一个点了不做事的按钮比没有这个按钮糟。
+          ⚠️ 代价要说清楚：**改错一格之后没有「撤回」了**，只能照原件再填一遍。
+          这是「离开那一格就存」换来的，不是漏掉的。
+        -->
         <button class="ui-button secondary" :disabled="addingLine" @click="addBlankLine">
           {{ addingLine ? '正在加…' : '加一行' }}
         </button>
@@ -718,18 +852,27 @@ watch(() => props.line.id, () => {
         人在这一行上就看得见。
         两条出路都在这里：**改数字**（面板自己消失，没有状态要清），
         或者**「原件上就是这个数」**——那一下只记在页面上，整页入账时才带给服务端。
+
+        ⚠️ **人一改这三格，这块面板就不许再摆旧结论**（2026-12-07）。`amount_check`
+        算的是服务端那一版，人把 40 改成 8 之后它还在拿 40 跟他说话，而「原件上就是
+        这个数」认的也会是那一版——两件事都得等新结论。所以改了还没存下去的这段时间
+        里只说一句「正在重新核对」，连那个按钮一起收起来。离开那一格就有新结论
+        （`saveCell()` → PATCH → 重算过的 `amount_check`）。
       -->
       <view v-if="amountMismatch && line.status === 'pending' && !readOnly" class="mismatch" role="alert">
         <text class="emphasis">这一行的数字对不上</text>
-        <text>数量 × 单价 = {{ amountCheck.expected ?? '未提供' }}，而金额填的是 {{ line.line_amount ?? '未填' }}</text>
-        <text>差 {{ amountCheck.difference ?? '未提供' }}（允许误差 {{ amountCheck.tolerance }}）</text>
-        <text v-if="mismatchAccepted">已按纸面金额确认，这一行会在整张单据入账时一起入账。</text>
-        <text v-else>请对照左边的原件核对这三格。改掉填错的那一个，这句话就没了；如果原件上写的确实是这个数，点下面那一下。</text>
-        <view v-if="!mismatchAccepted" class="primary-actions">
-          <button class="ui-button secondary" :disabled="actionBusy" @click="emit('acceptMismatch', line.id)">
-            原件上就是这个数
-          </button>
-        </view>
+        <text v-if="recheckingAmount">你刚改了数字，正在按新的数重新核对这三格。</text>
+        <template v-else>
+          <text>数量 × 单价 = {{ amountCheck.expected ?? '未提供' }}，而金额填的是 {{ line.line_amount ?? '未填' }}</text>
+          <text>差 {{ amountCheck.difference ?? '未提供' }}（允许误差 {{ amountCheck.tolerance }}）</text>
+          <text v-if="mismatchAccepted">已按纸面金额确认，这一行会在整张单据入账时一起入账。</text>
+          <text v-else>请对照左边的原件核对这三格。改掉填错的那一个，这句话就没了；如果原件上写的确实是这个数，点下面那一下。</text>
+          <view v-if="!mismatchAccepted" class="primary-actions">
+            <button class="ui-button secondary" :disabled="actionBusy" @click="emit('acceptMismatch', line.id)">
+              原件上就是这个数
+            </button>
+          </view>
+        </template>
       </view>
       <template v-if="line.status === 'pending'">
         <view class="status-buttons">
@@ -739,7 +882,7 @@ watch(() => props.line.id, () => {
             采购记录统一在整张单据那一下写——所以这一页上没有任何一条路会
             悄悄产生一条采购记录。
           -->
-          <button class="ui-button" :disabled="actionBusy || saving" @click="confirmLine()">
+          <button class="ui-button" :disabled="actionBusy" @click="confirmLine()">
             {{ actionBusy ? '处理中…' : '确认此行' }}
           </button>
           <button class="ui-button secondary" :disabled="actionBusy" :aria-expanded="showSkip" @click="showSkip = !showSkip">跳过此行</button>

@@ -313,21 +313,48 @@ def test_quick_add_required_fields_are_enforced(
     assert error_of(response)["details"]["missing_fields"]
 
 
-def test_packaging_base_unit_is_rejected_with_a_readable_message(
+def test_a_countable_package_base_unit_is_accepted(
     migrated_client: FlaskClient,
 ) -> None:
+    """⚠️ **这一条在 U21 翻了**：`base_unit: "箱"` 原先是 400。
+
+    翻的理由见 `tests/test_ingredients_service.py` 里那条同名替换。这里验的是
+    **接口这一层也放行**，而且原件上的中文写法在服务端就归一成 token——不然界面
+    得自己认「箱 = case」，而「什么写法算同一个单位」就有了第二份定义。
+    """
     response = migrated_client.post(
         "/api/food-items",
         json={
             "name": "Beef Case",
             "category_id": category_id(migrated_client),
-            "base_unit": "case",
+            "base_unit": "箱",
+        },
+    )
+
+    assert response.status_code == 201, response.get_json()
+    assert response.get_json()["base_unit"] == "case"
+
+
+def test_an_undefined_base_unit_is_still_rejected_with_both_tiers_listed(
+    migrated_client: FlaskClient,
+) -> None:
+    """放开计件单位不等于什么都收，而且那句话要把**两段**可选值都摆出来。
+
+    ⚠️ 只摆计量单位的话，人看到的仍然是「请选 lb / g / ml…」——他要的「箱」
+    明明合法却没出现在清单里，于是他照旧以为这一格填不了。
+    """
+    response = migrated_client.post(
+        "/api/food-items",
+        json={
+            "name": "Beef Jin",
+            "category_id": category_id(migrated_client),
+            "base_unit": "斤",
         },
     )
 
     assert response.status_code == 400
     error = error_of(response)
-    assert "包装单位" in error["message"]
+    assert "lb" in error["message"] and "case" in error["message"]
     assert error["details"]["field"] == "base_unit"
 
 

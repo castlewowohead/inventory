@@ -246,7 +246,7 @@ onUnmounted(() => { stopped = true; stopGuard(); active?.abort(); if (poll) clea
         <button v-if="batch.files.some(file => file.status === 'pending' || file.status === 'failed')" class="ui-button secondary" :disabled="processing" @click="process(true)">重试文件处理</button>
       </view>
       <text v-if="batch.files.length === 0" class="muted">先上传至少一份文件，再开始/继续填表。</text>
-      <text class="muted">可选 JPG、JPEG、PNG、HEIC、PDF、CSV、XLSX；单文件默认不超过 20 MB。服务端仍会最终校验。</text>
+      <text class="muted">可选 JPG、JPEG、PNG、HEIC、PDF、CSV、XLSX；单文件默认不超过 20 MB。</text>
       <view v-if="batch.files.length" class="files saved">
         <text class="section-title">已保存的文件 · {{ batch.files.length }}</text>
         <text v-if="notice" class="muted" role="status">{{ notice }}</text>

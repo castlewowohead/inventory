@@ -5,7 +5,7 @@ import type { Category, FoodItem } from '../../shared/api'
 
 const props = defineProps<{ item?: FoodItem | null; categories: Category[]; existingActionLabel?: string }>()
 const emit = defineEmits<{ saved: [item: FoodItem]; cancel: []; openExisting: [id: number] }>()
-const unitGroups = ref<Array<{ name: string; units: Array<{ unit: string }> }>>([])
+const unitGroups = ref<Array<{ name: string; label: string; units: Array<{ unit: string }> }>>([])
 const unitsLoading = ref(true)
 const unitsError = ref('')
 const name = ref(props.item?.name ?? '')
@@ -124,7 +124,7 @@ async function save() {
       <button class="ui-input select-button" aria-label="选择基础单位" :aria-expanded="openMenu === 'unit'" :disabled="unitsLoading || !!unitsError" @click="toggleMenu('unit')">{{ baseUnit || (unitsLoading ? '正在加载单位…' : '选择基础单位') }} <text aria-hidden="true">⌄</text></button>
       <view v-if="openMenu === 'unit'" class="option-list ui-card unit-options">
         <view v-for="group in unitGroups" :key="group.name">
-          <text class="unit-group">{{ group.name }}</text>
+          <text class="unit-group">{{ group.label || group.name }}</text>
           <button v-for="unit in group.units" :key="unit.unit" class="option" @click="selectUnit(unit.unit)">{{ unit.unit }}</button>
         </view>
       </view>

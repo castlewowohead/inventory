@@ -23,6 +23,7 @@ API、模型微调。本模块只用标准库：`unicodedata` 与 `difflib`。
 
 from __future__ import annotations
 
+import re
 import unicodedata
 from dataclasses import dataclass
 from difflib import SequenceMatcher
@@ -465,6 +466,10 @@ def extract_keywords(description: str | None) -> Keywords:
         return Keywords(name=None, name_zh=None)
     # 只做 NFKC 与折叠空白，**不 casefold**：大小写是要留给老板看的。
     text = " ".join(unicodedata.normalize("NFKC", description).split())
+    # 纸面上紧贴名称的括号货号不是商品名，例如「(*8BT551)」和
+    # 「(+C OGZCq mon)」。保留普通括号中的品名/中文说明（如「(Cube)」
+    # 和「(散裝)」），只跳过以星号或加号开头的整段标记。
+    text = re.sub(r"\(\s*[+*][^()]*\)", " ", text)
     latin: list[str] = []
     han: list[str] = []
     for token in tokenize_preserving_case(text):

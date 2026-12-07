@@ -73,8 +73,12 @@ def test_units_endpoint_states_the_system_and_the_rules(
         "mass",
         "volume",
         "count",
+        # U21：计件单位那一组。基础单位那一格只从这份目录里选，所以少了这一组
+        # 就等于「瓶」在界面上选不到。
+        "package",
     }
     assert "case" in body["packaging_units"]
+    assert all(entry.get("label") for entry in body["dimensions"])
 
 
 # --- 价格历史 ---------------------------------------------------------------

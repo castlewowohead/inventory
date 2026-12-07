@@ -313,6 +313,11 @@ class MergeService:
         - **不同类计量**（lb 与 gallon）→ **拒绝**。没有密度就不能把体积换成重量
           （步骤 09 的硬规则），强行合并会让一半的历史永远算不出标准化价格，
           而界面上只会显示成"暂无数据"。
+
+        ⚠️ **计件单位各自是一类**（U21：`dimension_of("bottle")` 是
+        `package:bottle`），所以「按瓶的」并进「按罐的」走的是上面第三条——拒绝。
+        这一条不是特例：一瓶等于多少罐同样要人说一次，而合并这一下没有地方说。
+        本函数因此一个字没改，它只比 `dimension_of()` 的返回值。
         """
         if source.base_unit == target.base_unit:
             return

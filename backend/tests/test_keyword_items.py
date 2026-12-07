@@ -63,6 +63,19 @@ def test_keywords_come_out_of_real_descriptions(
     assert keywords.name_zh == name_zh
 
 
+@pytest.mark.parametrize(
+    ("raw", "name", "name_zh"), [
+        ("白魚丸(散裝)(*8BT551) *White Fish Ball", "White Fish Ball", "白魚丸散裝"),
+        ("雞腎(+C OGZCq mon) +Chicken Gizzard", "Chicken Gizzard", "雞腎"),
+    ],
+)
+def test_bilingual_names_skip_parenthesized_product_codes(
+    raw: str, name: str, name_zh: str
+) -> None:
+    keywords = extract_keywords(raw)
+    assert (keywords.name, keywords.name_zh) == (name, name_zh)
+
+
 @pytest.mark.parametrize(("raw", "_n", "_z", "category"), REAL_DESCRIPTIONS)
 def test_category_is_guessed_from_the_head_word(
     raw: str, _n: str | None, _z: str | None, category: str | None

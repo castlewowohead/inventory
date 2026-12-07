@@ -17,15 +17,21 @@
    （1 US gallon = 3.785411784 L，定义值）。英制 gallon 比它大约 20%，同一个
    单词在两种制式下差 20% 却都"看起来合理"，所以必须在代码里写死一种并说出来。
    以后真要支持英制，加的是 `imp_gallon` 这样**另一个 token**，不是改这个的系数。
-2. **包装单位不是计量单位**。`case` / `pack` / `box` / `carton` / `bag` 不在换算表
-   里：没有「一箱等于多少」这个事实之前，一箱不能换成任何基础单位。它们在这里只
-   有一个集合（`PACKAGING_UNIT_TOKENS`），用于让调用方判断「这一行要先去查箱规」。
+2. **包装单位不是计量单位，但**（U21，2026-12-07）**可以是一条食材的基础单位**。
+   `case` / `pack` / `box` / `bottle` / `can`… 不在 `UNIT_FACTORS` 里：没有「一箱
+   等于多少」这个事实之前，一箱换不成 lb / g / ml 中的任何一个。改的是另一件事
+   ——它们各自**自成一个量纲**（`package:case`、`package:bottle`），于是
+   `convert(20, "case", "case")` 成立而 `convert(1, "case", "bottle")` 仍然报错。
+   这让可乐这类商品终于能按「瓶」或「箱」计量：**它根本不需要换算**，纸面上写
+   `20 箱`，要的就是「一箱多少钱」。⚠️ 跨计件单位（1 箱 = 24 瓶）照旧只能靠
+   `pack_specs`，一个字没放宽；放开的只是「这条食材按什么计量」这一个标识。
 3. **同单位也要校验输入**。转写来源（`kitchen-ledger/web/recipes.js` 的 `convert`）
-   在 `from === to` 时直接 `return Number(quantity)`，于是 `convert(2,'case','case')`
-   与 `convert(2,'lbb','lbb')` 都会返回 2——**拼错的单位和包装单位都被放过去了**。
-   本实现把这条短路去掉：两边都必须是认识的计量单位，只是系数相同时不做乘除。
-   旧测试里那条 `convert(2,'case','case') === 2` 的断言因此**被刻意改掉**，
-   改成「包装单位必须走箱规」，理由见 `tests/test_units.py` 的对应用例。
+   在 `from === to` 时直接 `return Number(quantity)`，于是 `convert(2,'lbb','lbb')`
+   也会返回 2——**拼错的单位被放过去了**。本实现把这条短路去掉：两边都必须是
+   认识的 token，只是系数相同时不做乘除。
+   ⚠️ `convert(2,'case','case')` 在 U21 之后**是合法的**（按箱计量、按箱入账，
+   2 箱就是 2 箱），而 `convert(2,'lbb','lbb')` 仍然报错——放过去的是「认识的
+   计件单位」，不是「两边写得一样」。
 
 ### 为什么不在这里判断「这一行能不能算价格」
 
@@ -44,6 +50,8 @@ from typing import Final
 from src.errors import ValidationError
 from src.services.catalog.ingredients import (
     BASE_UNITS,
+    COUNTABLE_PACKAGE_UNITS,
+    MEASUREMENT_BASE_UNITS,
     PACKAGING_UNIT_SYNONYMS,
     normalize_name,
     normalize_unit_token,
@@ -72,9 +80,11 @@ DIMENSION_REFERENCE_UNITS: Final[dict[str, str]] = {
 
 # 单位 token → (量纲, 1 个该单位 = 多少个参考单位)。
 #
-# 键必须与步骤 03 的 `BASE_UNITS` 完全一致——食材的 `base_unit` 取的就是那张白名单，
-# 这里少一个就会出现「食材建得出来、价格永远算不了」。
+# 键必须与步骤 03 的 `MEASUREMENT_BASE_UNITS` 完全一致——食材的 `base_unit` 取的
+# 就是那张白名单的计量单位那一段，这里少一个就会出现「食材建得出来、价格永远算不了」。
 # `tests/test_units.py::test_every_step_03_base_unit_is_convertible` 守着这条。
+# ⚠️ 白名单的另一段（计件单位）**刻意不在这里**：它们没有系数，见下面
+# `PACKAGING_UNIT_TOKENS` 与 `package_dimension()`。
 #
 # 每个数字的来源都写明，因为它们都是**定义值**，不是测量值，以后不该被"更精确的
 # 数据"改掉：
@@ -113,9 +123,40 @@ VOLUME_SYSTEM: Final[str] = "US"
 # 它们**刻意不在** `UNIT_FACTORS` 里：一箱等于多少必须是一条明确的箱规，不是单位
 # 体系能回答的问题（`docs/imp_notes.md` Feature 2：「Case、pack 等包装单位必须知道
 # 具体包装规格后才能换算」）。
-PACKAGING_UNIT_TOKENS: Final[frozenset[str]] = frozenset(
-    {"case", "pack", "box", "carton", "bag", "can", "cup", "jar", "bottle"}
-)
+#
+# ⚠️ **但它们是合法的基础单位**（U21）。「不在系数表里」管的是换算，不是计量口径：
+# 一条食材按「瓶」计量完全说得通，只是 `1 瓶 = ? ml` 要人说一次。实现方式见
+# `package_dimension()`——每个 token 自成一个量纲，所以 `case → case` 通、
+# `case → bottle` 和 `case → lb` 都不通。
+PACKAGING_UNIT_TOKENS: Final[frozenset[str]] = COUNTABLE_PACKAGE_UNITS
+
+# 计件单位的量纲名前缀。**每个 token 自成一个量纲**，这是整条设计的受力点：
+#
+# - 放进同一个量纲（例如都算 `count`、系数都是 1）会让 `convert(1, "case",
+#   "bottle")` 返回 1——「一箱等于一瓶」。那不会报错，只会让 `pack_specs` 这张表
+#   连同它守着的那条「差 6 倍」的教训一起**静默失效**。
+# - 放进 `count`（和 `each` / `dozen` 同量纲）同样不行：一瓶不是一个。
+#
+# 量纲名带上 token（`package:bottle`）而不是只写 `package`，是为了让
+# `dimension_of()` 的返回值本身就能当「能不能换」的判据——`merging.py` 与
+# `prices.py::_require_compatible` 都只比这一个字符串，不必各自再认一遍计件单位。
+PACKAGE_DIMENSION_PREFIX: Final[str] = "package"
+
+
+def package_dimension(token: str) -> str:
+    """计件单位的量纲名：`bottle` → `package:bottle`。"""
+    return f"{PACKAGE_DIMENSION_PREFIX}:{token}"
+
+
+# 量纲的中文显示名。**跟着单位目录一起发出去**（`GET /api/prices/units`），
+# 不在前端各写一份：那一格在食材库表单与入库前那一页上各有一个，两处分别翻译
+# 的后果是同一个分组在两页上叫不同的名字，而这种事没人会去对。
+DIMENSION_LABELS: Final[dict[str, str]] = {
+    DIMENSION_MASS: "按重量",
+    DIMENSION_VOLUME: "按体积",
+    DIMENSION_COUNT: "按个数",
+    PACKAGE_DIMENSION_PREFIX: "按件计数（瓶 / 罐 / 箱……）",
+}
 
 # 中间运算的精度。除不尽的那几步（例如 g → lb）需要足够多的有效位，使得最终
 # 量化到 4 位小数时不会受中间截断影响；28 位是 decimal 的默认值，这里写明并
@@ -164,6 +205,19 @@ def canonical_unit(value: str | None) -> str | None:
     return None
 
 
+def canonical_base_unit(value: str | None) -> str | None:
+    """把单位原文归一到**可以当基础单位**的 token；不是就 `None`。
+
+    比 `canonical_unit()` 宽一层：计件单位（`瓶` → `bottle`、`箱` → `case`）也算。
+    用在「这一格该不该接受这个单位」这类问题上——食材的 `base_unit`、箱规的内部
+    单位。要问的是「这个单位能不能参与系数换算」就用 `canonical_unit()`。
+    """
+    candidate = normalize_unit_token(value)
+    if candidate and candidate in BASE_UNITS:
+        return candidate
+    return None
+
+
 def is_packaging_unit(token: str | None) -> bool:
     """这个 token 是不是包装单位（要先知道箱规才能换算）。
 
@@ -173,26 +227,26 @@ def is_packaging_unit(token: str | None) -> bool:
     return token is not None and token in PACKAGING_UNIT_TOKENS
 
 
-def require_measurement_unit(value: str | None, *, field: str) -> str:
-    """解析一个**必须是计量单位**的输入，不是就抛 400。
+def require_base_unit(value: str | None, *, field: str) -> str:
+    """解析一个**必须能当基础单位**的输入（计量单位或计件单位），不是就抛 400。
 
-    用在「维护箱规」这类接口上：箱规的内部单位必须是基础单位，否则
-    「1 箱 = 6 箱」这种循环定义会存进库里。
+    用在「维护箱规」这类接口上：箱规的内部单位必须是一个基础单位。
+
+    ⚠️ **U21 之前这个函数叫 `require_measurement_unit`，并且拒绝一切包装单位**，
+    理由是「否则『1 箱 = 6 箱』这种循环定义会存进库里」。那条防护是对的，但它挡
+    错了东西：真正不能存的是「1 箱 = N **箱**」，而不是「1 箱 = 24 **瓶**」——
+    后者恰恰是箱规这张表最该装的那句话，却因为这道闸门一直写不进来，于是可乐
+    只能写成「1 箱 = 8520 ml」。循环定义的防护改到 `save_pack_spec()` 里，
+    按「内部单位不能等于那个包装单位」拦，拦得准确得多。
     """
-    token = canonical_unit(value)
+    token = canonical_base_unit(value)
     if token is not None:
         return token
     shown = "" if value is None else str(value)
-    if is_packaging_unit(canonical_packaging_unit(shown)):
-        raise UnknownUnitError(
-            f"字段 {field} 不能是包装单位（收到 {shown!r}）："
-            "箱规要说明「一箱等于多少基础单位」，内部单位本身不能又是一个包装单位。"
-            f"可选值：{', '.join(BASE_UNITS)}。",
-            details={"field": field, "allowed": list(BASE_UNITS)},
-        )
     raise UnknownUnitError(
-        f"字段 {field} 不是支持的计量单位（收到 {shown!r}）。"
-        f"可选值：{', '.join(BASE_UNITS)}。",
+        f"字段 {field} 不是支持的单位（收到 {shown!r}）。"
+        f"可以按计量单位（{', '.join(MEASUREMENT_BASE_UNITS)}）"
+        f"或按件计数（{', '.join(sorted(COUNTABLE_PACKAGE_UNITS))}）。",
         details={"field": field, "allowed": list(BASE_UNITS)},
     )
 
@@ -212,14 +266,21 @@ def canonical_packaging_unit(value: str | None) -> str | None:
 
 
 def dimension_of(token: str) -> str:
-    """这个计量单位属于哪个量纲。不认识直接抛 `UnknownUnitError`。"""
+    """这个单位属于哪个量纲。不认识直接抛 `UnknownUnitError`。
+
+    计件单位各自成一个量纲（`bottle` → `package:bottle`），所以**比较两个
+    `dimension_of()` 的返回值就等于判断「这两个单位能不能直接换」**，调用方
+    不需要再认一遍计件单位。
+    """
     entry = UNIT_FACTORS.get(token)
-    if entry is None:
-        raise UnknownUnitError(
-            f"{token!r} 不是支持的计量单位。",
-            details={"unit": token, "allowed": list(BASE_UNITS)},
-        )
-    return entry[0]
+    if entry is not None:
+        return entry[0]
+    if token in PACKAGING_UNIT_TOKENS:
+        return package_dimension(token)
+    raise UnknownUnitError(
+        f"{token!r} 不是支持的单位。",
+        details={"unit": token, "allowed": list(BASE_UNITS)},
+    )
 
 
 def units_of_dimension(dimension: str) -> tuple[str, ...]:
@@ -238,9 +299,13 @@ def units_of_dimension(dimension: str) -> tuple[str, ...]:
 def convert(quantity: Decimal, from_unit: str | None, to_unit: str | None) -> Decimal:
     """把 `quantity` 从 `from_unit` 换成 `to_unit`。
 
-    两个单位都必须是计量单位且同量纲，否则抛 `UnknownUnitError` /
+    两个单位都必须认识且同量纲，否则抛 `UnknownUnitError` /
     `IncompatibleUnitError`。**同一个单位也要校验**（见模块文档第 3 条）：
-    `convert(x, "case", "case")` 会报错，因为包装单位的换算必须走箱规。
+    `convert(x, "lbb", "lbb")` 会报错，因为 `lbb` 不是任何单位。
+
+    ⚠️ 计件单位只和**自己**通：`convert(2, "case", "case")` 是 2，
+    `convert(1, "case", "bottle")` 与 `convert(1, "case", "lb")` 都抛
+    `IncompatibleUnitError`——「一箱里有多少」只能来自 `pack_specs`。
 
     数量必须是 `Decimal`：收 `float` 会把步骤 04 刚解决的精度问题带回来，所以这里
     直接拒绝而不是转换。结果不做量化——除不尽时保留 `CALCULATION_PRECISION` 位
@@ -261,13 +326,11 @@ def convert(quantity: Decimal, from_unit: str | None, to_unit: str | None) -> De
     source = _resolve_for_convert(from_unit, field="from_unit")
     target = _resolve_for_convert(to_unit, field="to_unit")
 
-    source_dimension, source_factor = UNIT_FACTORS[source]
-    target_dimension, target_factor = UNIT_FACTORS[target]
+    source_dimension = dimension_of(source)
+    target_dimension = dimension_of(target)
     if source_dimension != target_dimension:
         raise IncompatibleUnitError(
-            f"{source} 与 {target} 不是同一类计量（{source_dimension} vs "
-            f"{target_dimension}）：没有密度就不能把体积换成重量，反之亦然。"
-            "请把食材的基础单位改成同一类，或按实际称重录入。",
+            _incompatible_reason(source, target),
             details={
                 "from_unit": source,
                 "to_unit": target,
@@ -275,6 +338,13 @@ def convert(quantity: Decimal, from_unit: str | None, to_unit: str | None) -> De
                 "to_dimension": target_dimension,
             },
         )
+    if source in PACKAGING_UNIT_TOKENS:
+        # 同一个计件单位（量纲相同就只能是同一个 token）：按箱计量、按箱入账，
+        # 2 箱就是 2 箱。没有系数可乘，也不该有。
+        return quantity
+
+    _, source_factor = UNIT_FACTORS[source]
+    _, target_factor = UNIT_FACTORS[target]
     if source_factor == target_factor:
         # 同单位（或同系数的别名）：不做乘除，原值返回。校验已经做过了。
         return quantity
@@ -284,22 +354,47 @@ def convert(quantity: Decimal, from_unit: str | None, to_unit: str | None) -> De
 
 
 def _resolve_for_convert(value: str | None, *, field: str) -> str:
-    """换算入口的单位解析。包装单位给出**专门的**错误，不混在「不认识」里。"""
-    token = canonical_unit(value)
+    """换算入口的单位解析：计量单位与计件单位都认，拼错的不认。
+
+    ⚠️ U21 之前这里对包装单位**直接报错**。现在它们解析得出来，但只和自己同量纲
+    ——「不能直接参与换算」这件事移到了量纲比较那一步，于是同一句解释
+    （`_incompatible_reason()`）既覆盖 `case → bottle` 也覆盖 `case → lb`，
+    不必在解析阶段抢先说一遍。
+    """
+    token = canonical_base_unit(value)
     if token is not None:
         return token
     shown = "" if value is None else str(value)
-    packaging = canonical_packaging_unit(shown)
-    if packaging is not None:
-        raise UnknownUnitError(
-            f"{shown!r} 是包装单位（{packaging}），不能直接参与换算："
-            "必须先有一条「一" + packaging + " 等于多少基础单位」的包装规格。",
-            details={"field": field, "unit": shown, "packaging_unit": packaging},
-        )
     raise UnknownUnitError(
-        f"{shown!r} 不是支持的计量单位，无法换算。"
+        f"{shown!r} 不是支持的单位，无法换算。"
         f"可选值：{', '.join(BASE_UNITS)}。",
         details={"field": field, "unit": shown, "allowed": list(BASE_UNITS)},
+    )
+
+
+def _incompatible_reason(source: str, target: str) -> str:
+    """两个单位换不了的**人话**解释。按「谁是计件单位」分三句，不写成一句笼统的。"""
+    source_package = source in PACKAGING_UNIT_TOKENS
+    target_package = target in PACKAGING_UNIT_TOKENS
+    if source_package and target_package:
+        return (
+            f"一{source} 等于多少{target} 不是单位体系能回答的问题，"
+            f"要先有一条「1 {source} = 多少 {target}」的包装规格。"
+        )
+    if source_package or target_package:
+        package, measurement = (
+            (source, target) if source_package else (target, source)
+        )
+        return (
+            f"一{package} 装多少 {measurement} 要人说一次，"
+            f"所以 {source} 与 {target} 之间不能直接换："
+            f"请补一条「1 {package} = 多少 {measurement}」的包装规格。"
+        )
+    return (
+        f"{source} 与 {target} 不是同一类计量"
+        f"（{dimension_of(source)} vs {dimension_of(target)}）："
+        "没有密度就不能把体积换成重量，反之亦然。"
+        "请把食材的基础单位改成同一类，或按实际称重录入。"
     )
 
 
@@ -479,24 +574,28 @@ def find_pack_spec_in_description(description: str | None) -> PackSpecReading | 
 __all__ = [
     "CALCULATION_PRECISION",
     "DIMENSIONS",
+    "DIMENSION_LABELS",
     "DIMENSION_COUNT",
     "DIMENSION_MASS",
     "DIMENSION_REFERENCE_UNITS",
     "DIMENSION_VOLUME",
     "IncompatibleUnitError",
+    "PACKAGE_DIMENSION_PREFIX",
     "PACKAGING_UNIT_TOKENS",
     "PackSpecReading",
     "UNIT_FACTORS",
     "UnitError",
     "UnknownUnitError",
     "VOLUME_SYSTEM",
+    "canonical_base_unit",
     "canonical_packaging_unit",
     "canonical_unit",
     "convert",
     "dimension_of",
     "find_pack_spec_in_description",
     "is_packaging_unit",
+    "package_dimension",
     "parse_pack_spec_text",
-    "require_measurement_unit",
+    "require_base_unit",
     "units_of_dimension",
 ]

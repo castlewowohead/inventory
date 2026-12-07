@@ -703,6 +703,33 @@ function closeFix() {
   fixDismissed.value = true
 }
 
+/**
+ * 「这张不是进货单」：补填面板上的归档出口。
+ *
+ * ⚠️ 走的是卡片菜单上**同一条路**（`setNotPurchase` → U01a 的归档接口），不另开
+ * 写路径。归档不是删除：原件、读出来的候选与已确认的值一个字都不动，撤销就回来，
+ * 所以这里和卡片菜单上一样不问「确定吗」。
+ *
+ * ⚠️ **不自己动 `fixQueue`**：服务端的内容查询默认排除归档过的页，`setNotPurchase`
+ * 末尾的 `refresh()` 会重算队列，这一张自己就不在了。两处各删一次迟早出现
+ * 「界面上没了、服务端还在」。队列空了由 `reloadFixQueue` 关掉面板。
+ *
+ * 人自己挑的那一张（`fixPick`）归档完要放回板子：那张纸已经不用填了，还停在
+ * 「请填写这张单据的商家」上，就是在问一个没有答案的问题。
+ */
+async function archiveFix() {
+  const item = fixCurrent.value
+  if (!item || fixSaving.value || archiveBusy.value) return
+  await setNotPurchase(item, true)
+  // ⚠️ 归档没成功就不要把人从这张纸上弹走：错误写在按钮上面那一行，他还看着原件。
+  if (stopped || archiveError.value) return
+  if (fixPick.value?.item.id === item.id) {
+    fixPick.value = null
+    fixDraftFor = null
+  }
+  loadFixDraft()
+}
+
 /** 这张先放着：排到队尾，不写任何决定（跳过不是「填错了也认」）。 */
 function skipFix() {
   if (fixQueue.value.length < 2) { closeFix(); return }
@@ -1524,7 +1551,7 @@ onUnmounted(() => {
           </view>
         </view>
       </view>
-      <text class="muted">从上传页点「开始/继续填表」会自动读取尚未识别的日期和商家建议；中途离开后，返回上传页再点一次即可续读。扫描页可能发送到已配置的 OCR 服务；系统建议和人工修改会分别标明。</text>
+      <text class="muted">从上传页点「开始/继续填表」会自动读出还没读过的日期和商家；中途离开后，返回上传页再点一次就接着读。自动读出的建议和你自己改过的会分开标明。</text>
       <view class="actions">
         <button class="ui-button secondary" @click="emit('upload')">返回上传</button>
         <button class="ui-button secondary" :disabled="loading || moving" @click="refresh(true)">刷新</button>
@@ -1564,7 +1591,7 @@ onUnmounted(() => {
     </button>
     <view v-if="conflict" class="ui-card notice conflict" role="alert">
       <text class="conflict-text">{{ conflict }}</text>
-      <text class="muted">页面已经重新读取服务端的最新结果，请确认后再移动。</text>
+      <text class="muted">页面已经刷新成最新的样子，请确认后再移动。</text>
     </view>
     <view v-if="error" class="ui-card notice conflict" role="alert">
       <text class="conflict-text">{{ error }}</text>
@@ -1754,7 +1781,7 @@ onUnmounted(() => {
                 {{ archivedOpen ? '收起' : '查看' }}
               </button>
             </view>
-            <text class="muted small">这些纸留在批次里，不会变成采购记录。原件和做过的分类都还在。</text>
+            <text class="muted small">这里的文件不会入库。</text>
             <view v-if="archivedOpen" class="archived-rows">
               <view v-for="item in archived" :key="item.id" class="archived-row">
                 <text class="archived-name">{{ item.original_name }} · {{ cardLocation(item) }}</text>
@@ -1960,7 +1987,7 @@ onUnmounted(() => {
       <view class="ui-card sheet" role="dialog" aria-modal="true" aria-label="删除选中的内容">
         <text class="sheet-title">删除选中的 {{ deleteSelectedAsk.length }} 项？</text>
         <text class="muted">这几页/行的分类与识别建议会一起删掉，不能反悔；要恢复只能重新上传那份文件，之前做过的分类不会回来。</text>
-        <text class="muted">原件字节不动，别的批次不受影响。</text>
+        <text class="muted">原件还留着，别的上传任务不受影响。</text>
         <text v-if="deleteSelectedError" class="conflict-text" role="alert">{{ deleteSelectedError }}</text>
         <view class="sheet-actions">
           <button class="ui-button danger" :disabled="deletingSelected" @click="confirmDeleteSelected">
@@ -2071,11 +2098,17 @@ onUnmounted(() => {
             :class="{ active: sameSource(fixDraft.source, name) }"
             @click="fixDraft.source = name">{{ name }}</button>
         </view>
-        <!-- 自己挑的那一张没有队列可跳，所以只给一个「取消」。 -->
+        <!-- 归档失败时错误要写在这张面板上：那一折（`archived-card`）此刻在遮罩底下。 -->
+        <text v-if="archiveError" class="conflict-text fix-archive-error" role="alert">{{ archiveError }}</text>
+        <!-- 自己挑的那一张没有队列可跳，所以只给一个「取消」。
+             「这张不是进货单」靠右：左边两个是「这张先放着」，它是**对这张纸的决定**。 -->
         <view class="fix-later">
           <button v-if="!fixPick" class="ui-button secondary" :disabled="fixSaving" @click="skipFix">这张先跳过</button>
           <button class="ui-button ghost" :disabled="fixSaving" @click="closeFix">
             {{ fixPick ? '取消' : '先不补了' }}
+          </button>
+          <button class="ui-button warning fix-archive" :disabled="fixSaving || archiveBusy" @click="archiveFix">
+            {{ archiveBusy ? '正在归档…' : '这张不是进货单' }}
           </button>
         </view>
       </view>
@@ -2125,6 +2158,9 @@ onUnmounted(() => {
 .conflict-text { color: var(--error); font-size: 14px; line-height: 1.6; }
 .ui-button.danger { border-color: var(--error); background: var(--error); color: #fff; }
 .ui-button.danger:active { background: #812f25; }
+/* 归档是**可撤销**的，所以用警示黄而不是 `.danger` 的红——红留给真会清空东西的那几个。 */
+.ui-button.warning { border-color: var(--warning); background: var(--warning); color: #fff; }
+.ui-button.warning:active { background: #8a3f07; }
 .notice-line { padding: 0 4px; }
 .empty { display: flex; flex-direction: column; align-items: flex-start; gap: 10px; padding: 20px; }
 .empty-drop { min-height: 180px; }
@@ -2158,8 +2194,10 @@ onUnmounted(() => {
 .finish { display: flex; flex-direction: column; gap: 8px; }
 .finish-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 12px; }
 .finish-note { flex: 1 1 220px; text-align: right; }
-/* U01a 的「已归档」那一折。灰调，不抢收口按钮的注意力——它是一摞处理完的纸。 */
-.archived { gap: 8px; }
+/* U01a 的「已归档」那一折。灰调，不抢收口按钮的注意力——它是一摞处理完的纸。
+   ⚠️ `.ui-card` 自己不带 padding（`tokens.css`），每处自己给：漏了这一行，
+   标题和文件名就直接贴在卡片边框上。值与 `.notice` 取齐。 */
+.archived { gap: 8px; padding: 14px 18px; }
 /* U03 的入口与那一页。整批一页，所以它和收口按钮在同一列上。 */
 .food-intake-entry { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
 .food-intake-sheet { max-height: 86vh; overflow: auto; padding: 0; }
@@ -2221,7 +2259,10 @@ onUnmounted(() => {
 .fix-save { min-height: 52px; padding: 0 22px; font-size: 16px; }
 .fix-choices { margin: 0; }
 /* 「先跳过」「先不补了」退到最下面一行：它们是出口，不是这一页要做的事。 */
-.fix-later { display: flex; flex-wrap: wrap; gap: 10px; }
+.fix-later { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+/* 右下角：`margin-left: auto` 把它推到这一行的另一头，与左边两个出口分开。 */
+.fix-archive { margin-left: auto; }
+.fix-archive-error { padding: 0 4px; }
 /* 挡住整页：z-index 要在浮动贴片（11）、底部选择栏（12）和别的浮层（20）之上。 */
 .busy { z-index: 24; }
 .busy-card { width: min(100%, 360px); display: flex; flex-direction: column; align-items: center; gap: 10px; padding: 24px; text-align: center; }

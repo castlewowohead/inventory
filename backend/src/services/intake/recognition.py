@@ -811,8 +811,8 @@ class IntakeRecognitionService:
         payload = dict(view.recognition_payload or {})
         if not payload:
             raise ConflictError(
-                "这张卡片还没有保存下来的识别原文，没有可重新解析的日期。"
-                "先跑一次识别（或重试失败的那一次）。",
+                "这张卡片还没读过，没有日期可以重读。"
+                "请先读一次（失败过的可以重试）。",
                 details={
                     "item_id": view.id,
                     "recognition_status": view.recognition_status,

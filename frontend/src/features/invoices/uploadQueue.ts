@@ -47,12 +47,12 @@ export function extensionOf(name: string): string {
 export function checkFile(file: PickedFile): string | null {
   const extension = extensionOf(file.name)
   if (!extension) {
-    return '这个文件没有扩展名，无法判断类型。请选择 JPG、PNG、PDF 或 HEIC 文件。'
+    return '看不出这是什么文件。请选择 JPG、PNG、PDF 或 HEIC 文件。'
   }
   if (!(ALLOWED_EXTENSIONS as readonly string[]).includes(extension)) {
     return `不支持 .${extension}；可以上传 ${ALLOWED_EXTENSIONS.join(' / ')}。`
   }
-  if (file.size === 0) return '这个文件是空的（0 字节）。'
+  if (file.size === 0) return '这个文件是空的。'
   if (file.size > DEFAULT_MAX_BYTES) {
     return `${formatBytes(file.size)} 超过单个文件 20 MB 的默认上限，请压缩或分页后再传。`
   }

@@ -20,11 +20,11 @@
  * ⚠️ 系统**可能已经挂了一条食材**（10.C 按关键词自动建的）。那不是人确认过的
  * 事实，所以这一页把它当作**预填**摆出来，并写明来历；人点「就用它」才算数。
  */
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import {
   assignFoodItemIntake, bookFoodItemIntake, createCategory, createFoodItem, errorMessage,
-  getCategories, getFoodItemIntake, unassignFoodItemIntake,
-  type Category, type FoodItem, type FoodItemIntake, type FoodItemIntakeEntry
+  getCategories, getFoodItemIntake, getPriceUnits, unassignFoodItemIntake,
+  type Category, type CategoryKind, type FoodItem, type FoodItemIntake, type FoodItemIntakeEntry
 } from '../../shared/api'
 import IngredientPicker from '../ingredients/IngredientPicker.vue'
 
@@ -53,14 +53,77 @@ const displayedEntries = ref<FoodItemIntakeEntry[]>([])
 const selectedFoodItems = ref<Record<string, { id: number; name: string }>>({})
 const pickingFor = ref<FoodItemIntakeEntry | null>(null)
 const creatingFor = ref<string | null>(null)
+/**
+ * 「新建并使用」那一下的错误，**写在那两个按钮旁边**（2026-12-07，用户实跑）。
+ *
+ * ⚠️ 不能再并进页顶那个 `actionError`：这一页一个商品一张卡，表单展开之后按钮在
+ * 屏幕中间，而页顶在视口外面（实测错误框 top = -87，按钮 top = 611）。于是人点下去
+ * **什么都没看见**——表单还开着、填的字还在——他当成成功了，接着去点「入库这 N 行」，
+ * 结果只进去了另一条。错误要落在他刚点的那一下旁边，和 `LineEditor` 的「错误写在
+ * 他刚改的那一格旁边」是同一条。
+ */
+const createError = ref('')
 const categories = ref<Category[]>([])
 const newName = ref('')
 const newNameZh = ref('')
 const newCategoryId = ref<number | null>(null)
 const newBaseUnit = ref('')
 
+/**
+ * 分类下拉**自己画**，不走 `<picker>`（2026-12-07，用户要求）。
+ *
+ * uni-app 的 `<picker>` 在 H5 上是一块盖住整屏的遮罩面板：人点的是表单里一个
+ * 巴掌大的格子，弹出来的东西却把他正在填的那张卡、左边的原件、上面的商品名
+ * 全遮住了——他失去了「我在给哪个商品选分类」的全部上下文，而那正是他做这个
+ * 决定要看的东西。这里换成**贴着那一格展开**的下拉：页面不动，选完就收。
+ *
+ * ⚠️ 代价是点外面要自己收。页面上同时只会有一个创建表单（`creatingFor` 是单值），
+ * 所以用 `.category-select` 这一个类名判断「点的是不是自己人」就够了，
+ * 不用给每个下拉挂 ref。
+ */
+const openMenu = ref<'category' | 'unit' | null>(null)
+/** 顶层类型。采购清单导出的「类别」那一列取的就是它，所以建分类时必须选一次：
+ *  把清洁用品算成食材，导出的食材小计会悄悄偏高（与 `CategoryManager` 同一条）。 */
+const KIND_LABELS: Record<CategoryKind, string> = { food: '食材', supplies: '杂货' }
+const KINDS = Object.keys(KIND_LABELS) as CategoryKind[]
+const creatingCategory = ref(false)
+const newCategoryName = ref('')
+const newCategoryKind = ref<CategoryKind>('food')
+const categoryError = ref('')
+const categoryBusy = ref(false)
+
+/**
+ * 基础单位也从目录里选，**不让人手打**（2026-12-07，验收反馈）。
+ *
+ * 这一格原先是个自由输入框，而且用原件上的采购单位预填。原件写「箱」，于是表单
+ * 带着「箱」开场，人点「新建并使用」——服务端拒绝，因为那时**包装单位不能当基础
+ * 单位**。那条解释写得很清楚，却被前端的「这句话像不像内部报错」误伤掉
+ * （见 `errors.ts` 的 `USER_FACING_TOKENS`），人只看到一句「暂时无法完成操作」，
+ * 对着一个怎么点都不动的按钮。
+ *
+ * ⚠️ **U21 把那条规则本身改了**：瓶 / 罐 / 箱这类计件单位现在就是合法的基础单位，
+ * 所以原件上写「箱」时这一格**预填得上**，那个按钮也点得动了。上面那段历史留着，
+ * 因为「不让人手打」这一条没变——它防的是人打出一个服务端不认的写法。
+ *
+ * 目录仍然是唯一的数据源（和食材库那张表单 `IngredientForm` 同一个
+ * `/api/prices/units`）。对不上目录的写法（`件/2` 这种）照旧留空，并在旁边说明
+ * 原件上写的是什么、为什么用不了——否则人只会觉得这一格自己空了。
+ */
+const unitGroups = ref<Array<{
+  name: string
+  label: string
+  units: Array<{ unit: string; aliases: string[] }>
+}>>([])
+const packagingUnits = ref<string[]>([])
+const unitsError = ref('')
+/** 原件上的采购单位用不了时记在这儿，用来说明「箱」去哪了。 */
+const droppedUnit = ref('')
+
 const entries = computed(() => intake.value?.entries ?? [])
 const readyCount = computed(() => intake.value?.ready_line_count ?? 0)
+
+const chosenCategory = computed(() =>
+  categories.value.find((item) => item.id === newCategoryId.value) ?? null)
 
 function isSelected(entry: FoodItemIntakeEntry, foodItemId: number) {
   return selectedFoodItems.value[entry.description_normalized]?.id === foodItemId
@@ -118,6 +181,36 @@ async function loadCategories() {
   } catch (reason) { actionError.value = errorMessage(reason) }
 }
 
+async function loadUnits() {
+  if (unitGroups.value.length) return
+  unitsError.value = ''
+  try {
+    const catalog = await getPriceUnits()
+    unitGroups.value = catalog.dimensions
+    packagingUnits.value = catalog.packaging_units
+  } catch (reason) { unitsError.value = errorMessage(reason) }
+}
+
+/**
+ * 目录里认得这个写法吗？认得就返回目录里的那个 token。
+ *
+ * ⚠️ **要比的是 `aliases`，不只是 token**（U21）。原件上写的是「箱」，而 token 是
+ * `case`——只比 token 的话中文写法一个都对不上，这一格永远空着，而那正是 U19
+ * 验收时留下的尾巴：规则放开了，界面却仍然填不上。别名由服务端给，所以「什么写法
+ * 算同一个单位」不会在前端长出第二份定义。
+ */
+function catalogUnit(raw: string | null | undefined): string | null {
+  const text = (raw ?? '').trim().toLowerCase().replace(/[.。]+$/, '')
+  if (!text) return null
+  for (const group of unitGroups.value) {
+    const hit = group.units.find((item) =>
+      item.unit.toLowerCase() === text
+      || (item.aliases ?? []).some((alias) => alias.toLowerCase() === text))
+    if (hit) return hit.unit
+  }
+  return null
+}
+
 async function applyAssignment(entry: FoodItemIntakeEntry, foodItemId: number, name: string) {
   intake.value = await assignFoodItemIntake(
     target.value, entry.description_normalized, foodItemId)
@@ -127,6 +220,7 @@ async function applyAssignment(entry: FoodItemIntakeEntry, foodItemId: number, n
   }
   actionNote.value = ''
   creatingFor.value = null
+  createError.value = ''
 }
 
 async function assign(entry: FoodItemIntakeEntry, foodItemId: number, name: string): Promise<boolean> {
@@ -172,23 +266,142 @@ async function chooseFromPicker(foodItemId: number, foodItem: FoodItem) {
 
 function openCreate(entry: FoodItemIntakeEntry) {
   creatingFor.value = entry.description_normalized
+  createError.value = ''
   // 模型读出来的描述**只当预填用**（U03）：R01 那种「本邨枯萍某邨3斗」让人改文字
   // 没意义，他也不知道该打什么；真正的动作是选择已有候选，或者在这里起个名字。
-  newName.value = entry.description
-  newNameZh.value = ''
+  newName.value = entry.suggested_name || entry.description
+  newNameZh.value = entry.suggested_name_zh || ''
   newCategoryId.value = null
-  newBaseUnit.value = entry.purchase_unit ?? ''
+  newBaseUnit.value = ''
+  droppedUnit.value = ''
+  closeMenu()
   void loadCategories()
+  // 单位目录回来之后才知道原件上那个单位能不能用，所以预填排在它后面。
+  void loadUnits().then(() => applyUnitPrefill(entry))
 }
+
+/**
+ * 原件上的采购单位**只有对得上单位目录才预填**（2026-12-07）。
+ *
+ * ⚠️ 原先对不上的那一大类是「箱」「case」这种包装单位，而它们**必然**被服务端
+ * 拒绝，照抄过来等于让表单带着一个保证存不进去的值开场。**U21 之后它们对得上了**
+ * （归一成 `case` / `bottle`），所以这条路现在走的是预填那一支——原件写「20 箱」，
+ * 这一格就是 `case`，人一下都不用改。
+ *
+ * 留空那一支只剩真正认不出来的写法（`件/2`）：那时把「原件上写的是什么、为什么
+ * 用不了」说在那一格旁边，否则人只会觉得这一格自己空了。
+ */
+function applyUnitPrefill(entry: FoodItemIntakeEntry) {
+  if (creatingFor.value !== entry.description_normalized) return
+  const raw = (entry.purchase_unit ?? '').trim()
+  const known = catalogUnit(raw)
+  newBaseUnit.value = known ?? ''
+  droppedUnit.value = known || !raw ? '' : raw
+}
+
+function closeCreate() {
+  creatingFor.value = null
+  createError.value = ''
+  closeMenu()
+}
+
+/** 「建一个新食材」现在是个开关：面板从它底下长出来，再点一下收回去。 */
+function toggleCreate(entry: FoodItemIntakeEntry) {
+  if (creatingFor.value === entry.description_normalized) closeCreate()
+  else openCreate(entry)
+}
+
+function closeMenu() {
+  openMenu.value = null
+  creatingCategory.value = false
+  categoryError.value = ''
+}
+
+function toggleMenu(menu: 'category' | 'unit') {
+  if (openMenu.value === menu) closeMenu()
+  else {
+    closeMenu()
+    openMenu.value = menu
+  }
+}
+
+function chooseCategory(item: Category) {
+  newCategoryId.value = item.id
+  closeMenu()
+}
+
+function chooseUnit(unit: string) {
+  newBaseUnit.value = unit
+  droppedUnit.value = ''
+  closeMenu()
+}
+
+function startCategoryCreate() {
+  creatingCategory.value = true
+  categoryError.value = ''
+  newCategoryName.value = ''
+  newCategoryKind.value = 'food'
+}
+
+/**
+ * 当场建一个分类，建完直接选上（2026-12-07，用户要求）。
+ *
+ * ⚠️ **类型必须人选一次**，不能默认成「食材」了事：周报把食材和杂货分开统计，
+ * 一条清洁用品记成食材，食材小计就悄悄偏高，而且事后没人看得出是哪一条弄的。
+ * 这是这个小表单上唯一一个不能替人做的决定，所以它和名称并排摆着。
+ */
+async function createAndChooseCategory() {
+  if (categoryBusy.value) return
+  const name = newCategoryName.value.trim()
+  if (!name) {
+    categoryError.value = '请先填分类名称。'
+    return
+  }
+  categoryBusy.value = true
+  categoryError.value = ''
+  try {
+    const created = await createCategory({
+      name, name_zh: null, kind: newCategoryKind.value
+    })
+    categories.value = [...categories.value, created]
+    newCategoryId.value = created.id
+    closeMenu()
+  } catch (reason) {
+    categoryError.value = errorMessage(reason)
+  } finally { categoryBusy.value = false }
+}
+
+// 点到下拉外面 / 按 Esc 就收起来。⚠️ 用 `mousedown` 的捕获阶段而不是 `click`：
+// 选项上的 `click` 要先能到达它自己的处理函数，而捕获阶段的判断是「点的是不是
+// 自己人」，不是「点的是不是选项」，所以两者不冲突。
+function onDocumentPointer(event: Event) {
+  const node = event.target as HTMLElement | null
+  if (node && typeof node.closest === 'function' && node.closest('.anchored-select')) return
+  closeMenu()
+}
+
+function onDocumentKey(event: Event) {
+  if ((event as KeyboardEvent).key === 'Escape') closeMenu()
+}
+
+function watchOutside(listen: boolean) {
+  if (typeof document === 'undefined') return
+  const bind = listen ? document.addEventListener : document.removeEventListener
+  bind.call(document, 'mousedown', onDocumentPointer, true)
+  bind.call(document, 'keydown', onDocumentKey, true)
+}
+
+watch(() => openMenu.value !== null, watchOutside)
+onUnmounted(() => watchOutside(false))
 
 async function createAndAssign(entry: FoodItemIntakeEntry) {
   if (busy.value) return
   if (!newName.value.trim() || newCategoryId.value === null || !newBaseUnit.value.trim()) {
-    actionError.value = '新建食材要填名称、分类和基础单位。'
+    createError.value = '新建食材要填名称、分类和基础单位。'
     return
   }
   busy.value = true
-  actionError.value = ''
+  createError.value = ''
   try {
     const created = await createFoodItem({
       name: newName.value.trim(),
@@ -199,7 +412,7 @@ async function createAndAssign(entry: FoodItemIntakeEntry) {
     })
     await applyAssignment(entry, created.id, created.name_zh || created.name)
   } catch (reason) {
-    actionError.value = errorMessage(reason)
+    createError.value = errorMessage(reason)
   } finally { busy.value = false }
 }
 
@@ -293,36 +506,144 @@ async function book() {
           ✓ 已选定 · {{ selectedFoodItems[entry.description_normalized].name }}
         </button>
 
-        <view class="entry-actions">
-          <button class="ui-button secondary" :disabled="busy" @click="openCreate(entry)">建一个新食材</button>
-        </view>
+        <!--
+          ⚠️ **这一摞表单要看得出是从哪个按钮底下长出来的**（2026-12-07，用户要求）。
+          原先「建一个新食材」是一个孤零零的按钮，点下去底下接着出现一条分隔线和
+          四个格子——和上面的候选、「查看其他已创建食材」挤在同一张卡里，谁也不知道
+          这摞格子属于谁。现在按钮和表单包在同一个框里：展开时按钮变成这个框的标题
+          （实心绿、带 ▲），表单紧挨着它、同一道边框里，所以「这是刚才那一下的结果」
+          不用猜。
+        -->
+        <view class="create-block" :class="{ open: creatingFor === entry.description_normalized }">
+          <button class="ui-button secondary create-toggle" :disabled="busy"
+            :aria-expanded="creatingFor === entry.description_normalized"
+            @click="toggleCreate(entry)">
+            <text>建一个新食材</text>
+            <text class="create-caret" aria-hidden="true">{{ creatingFor === entry.description_normalized ? '▲' : '▼' }}</text>
+          </button>
 
-        <view v-if="creatingFor === entry.description_normalized" class="create-form">
-          <view class="field">
-            <text class="field-label">名称</text>
-            <input v-model="newName" class="ui-input" aria-label="食材名称" />
-          </view>
-          <view class="field">
-            <text class="field-label">中文名（可不填）</text>
-            <input v-model="newNameZh" class="ui-input" aria-label="食材中文名" />
-          </view>
-          <view class="field">
-            <text class="field-label">分类</text>
-            <picker :range="categories.map((item) => item.name_zh || item.name)"
-              @change="newCategoryId = categories[Number(($event as any).detail.value)]?.id ?? null">
-              <view class="ui-input picker-face">
-                {{ categories.find((item) => item.id === newCategoryId)?.name_zh
-                  || categories.find((item) => item.id === newCategoryId)?.name || '请选择分类' }}
+          <view v-if="creatingFor === entry.description_normalized" class="create-form">
+            <text class="create-hint">建好之后直接挂到「{{ entry.description || '这一句描述' }}」上。</text>
+            <view class="field">
+              <text class="field-label">名称</text>
+              <input v-model="newName" class="ui-input" aria-label="食材名称" />
+            </view>
+            <view class="field">
+              <text class="field-label">中文名（可不填）</text>
+              <input v-model="newNameZh" class="ui-input" aria-label="食材中文名" />
+            </view>
+            <!--
+              ⚠️ 分类**不用 `<picker>`**（2026-12-07，用户要求）：那东西在 H5 上盖住整屏，
+              人正要给「响铃卷」选分类，而「响铃卷」四个字被遮掉了。这里贴着格子往下展开。
+            -->
+            <view class="field anchored-select category-select">
+              <text class="field-label">分类</text>
+              <button class="ui-input select-face" :class="{ open: openMenu === 'category' }"
+                aria-haspopup="listbox" :aria-expanded="openMenu === 'category'" aria-label="分类"
+                @click="toggleMenu('category')">
+                <text :class="{ 'select-placeholder': !chosenCategory }">
+                  {{ chosenCategory ? (chosenCategory.name_zh || chosenCategory.name) : '请选择分类' }}
+                </text>
+                <text class="select-caret" aria-hidden="true">{{ openMenu === 'category' ? '▲' : '▼' }}</text>
+              </button>
+
+              <view v-if="openMenu === 'category'" class="select-menu">
+                <scroll-view class="select-list" scroll-y>
+                  <button v-for="item in categories" :key="item.id" class="select-option"
+                    :class="{ chosen: item.id === newCategoryId }"
+                    :aria-pressed="item.id === newCategoryId"
+                    @click="chooseCategory(item)">
+                    <text>{{ item.name_zh || item.name }}</text>
+                    <!-- 只给杂货打标：食材是这张单上的常态，给常态打标只是噪声，
+                         而把清洁用品当成食材选进去是会算错周报的那一种错。 -->
+                    <text v-if="item.kind === 'supplies'" class="select-kind">杂货</text>
+                  </button>
+                  <text v-if="!categories.length" class="select-empty">还没有任何分类，先在下面建一个。</text>
+                </scroll-view>
+
+                <!-- 当场建分类（2026-12-07，用户要求）：没有这一下，碰到一个
+                     现有分类装不下的商品，人就得离开这一页去分类管理里建，
+                     回来之后这张表单填的东西全没了。 -->
+                <view class="select-foot">
+                  <button v-if="!creatingCategory" class="ui-button ghost select-new" @click="startCategoryCreate">
+                    ＋ 新建一个分类
+                  </button>
+                  <view v-else class="new-category">
+                    <input v-model="newCategoryName" class="ui-input" aria-label="新分类名称" placeholder="分类名称" />
+                    <view class="kind-row">
+                      <text class="field-label">这一类算</text>
+                      <button v-for="kind in KINDS" :key="kind" class="ui-button secondary kind-button"
+                        :class="{ selected: newCategoryKind === kind }" :aria-pressed="newCategoryKind === kind"
+                        @click="newCategoryKind = kind">{{ KIND_LABELS[kind] }}</button>
+                    </view>
+                    <text class="muted small">周报把食材和杂货分开统计，选错了那边的小计就不对。</text>
+                    <text v-if="categoryError" class="field-error" role="alert">{{ categoryError }}</text>
+                    <view class="entry-actions">
+                      <button class="ui-button" :disabled="categoryBusy" @click="createAndChooseCategory">
+                        {{ categoryBusy ? '正在建…' : '建好并选上' }}
+                      </button>
+                      <button class="ui-button ghost" :disabled="categoryBusy" @click="creatingCategory = false">取消</button>
+                    </view>
+                  </view>
+                </view>
               </view>
-            </picker>
-          </view>
-          <view class="field">
-            <text class="field-label">基础单位</text>
-            <input v-model="newBaseUnit" class="ui-input" aria-label="基础单位" placeholder="例如 lb、kg、each" />
-          </view>
-          <view class="entry-actions">
-            <button class="ui-button" :disabled="busy" @click="createAndAssign(entry)">建好并挂上</button>
-            <button class="ui-button ghost" :disabled="busy" @click="creatingFor = null">取消</button>
+            </view>
+            <!--
+              ⚠️ 基础单位**从目录里选，不让人手打**（2026-12-07）。原先这里是个自由
+              输入框，还拿原件上的采购单位预填——原件写「箱」，表单就带着「箱」开场，
+              而当时服务端**必然**拒绝它，等于摆了一个怎么点都不动的按钮。
+              ⚠️ U21 之后「箱」本身合法了（计件单位可以当基础单位），所以这一格
+              现在**填得上**；留在目录里选是为了不让人打出服务端不认的写法。
+            -->
+            <view class="field anchored-select unit-select">
+              <text class="field-label">基础单位</text>
+              <button class="ui-input select-face" :class="{ open: openMenu === 'unit' }"
+                aria-haspopup="listbox" :aria-expanded="openMenu === 'unit'" aria-label="基础单位"
+                :disabled="!unitGroups.length" @click="toggleMenu('unit')">
+                <text :class="{ 'select-placeholder': !newBaseUnit }">
+                  {{ newBaseUnit || (unitsError ? '单位目录没读到' : '请选择基础单位') }}
+                </text>
+                <text class="select-caret" aria-hidden="true">{{ openMenu === 'unit' ? '▲' : '▼' }}</text>
+              </button>
+              <!-- 这一格为什么空着要说一声，否则人只会觉得它自己空了。 -->
+              <text v-if="droppedUnit" class="muted small unit-hint">
+                原件上写的是「{{ droppedUnit }}」，这个写法系统认不出来。
+                请在下面挑一个：按重量 / 体积 / 个数，或者按件计数（瓶 / 罐 / 箱……）。
+              </text>
+              <text v-if="unitsError" class="field-error" role="alert">
+                {{ unitsError }}<button class="ui-button ghost retry-units" @click="loadUnits">重试</button>
+              </text>
+
+              <view v-if="openMenu === 'unit'" class="select-menu">
+                <scroll-view class="select-list" scroll-y>
+                  <template v-for="group in unitGroups" :key="group.name">
+                    <text class="select-group">{{ group.label || group.name }}</text>
+                    <button v-for="item in group.units" :key="item.unit" class="select-option"
+                      :class="{ chosen: item.unit === newBaseUnit }"
+                      :aria-pressed="item.unit === newBaseUnit"
+                      @click="chooseUnit(item.unit)">{{ item.unit }}</button>
+                  </template>
+                </scroll-view>
+                <!--
+                  ⚠️ U21 之前这里写的是「箱 / case / pack 这类包装单位不在这里选」。
+                  现在选得了，所以这句话要换掉——留着它就是在界面上说一条已经不成立
+                  的规则，比不说更糟。换成**选了它之后会怎样**：那是人在这一刻唯一
+                  需要知道的事。
+                -->
+                <view v-if="packagingUnits.length" class="select-foot">
+                  <text class="muted small">按「箱」这类单位计量时，价格就是「每箱多少钱」。想看「每瓶多少钱」，在价格那边补一条「1 箱 = 多少瓶」。</text>
+                </view>
+              </view>
+            </view>
+            <view class="entry-actions">
+              <button class="ui-button" :disabled="busy" @click="createAndAssign(entry)">新建并使用</button>
+              <button class="ui-button ghost" :disabled="busy" @click="closeCreate">取消</button>
+            </view>
+            <!--
+              ⚠️ 这一下存不下去，话要说在**这里**，不是页顶（2026-12-07）：表单展开之后
+              按钮在屏幕中间，页顶早滚出视口了，人点下去什么都看不见，会当成已经建好。
+            -->
+            <text v-if="createError" class="field-error" role="alert">{{ createError }}</text>
           </view>
         </view>
       </view>
@@ -369,11 +690,54 @@ async function book() {
 .picker-overlay { position: fixed; inset: 0; z-index: 60; display: flex; align-items: center;
   justify-content: center; padding: 16px; background: var(--dialog-scrim); }
 .picker-dialog { width: min(680px, 100%); max-height: 86vh; overflow: auto; padding: 20px; }
-.create-form { display: flex; flex-direction: column; gap: 10px;
-  border-top: 1px solid var(--line); padding-top: 10px; }
+/* 「建一个新食材」和它展开出来的表单是**同一个框**：收起时就是一个按钮，
+   展开时按钮变成这个框的标题，表单在同一道边框里紧跟着它。 */
+.create-block { display: flex; flex-direction: column; align-items: flex-start; }
+.create-block.open { align-self: stretch; align-items: stretch;
+  border: 1px solid var(--green); border-radius: 8px; background: #f4f9f5; }
+.create-toggle { gap: 8px; }
+.create-caret { font-size: 11px; }
+.create-block.open .create-toggle { justify-content: space-between;
+  border-color: var(--green); border-radius: 7px 7px 0 0;
+  background: var(--green); color: #fff; }
+.create-form { display: flex; flex-direction: column; gap: 10px; padding: 14px; }
+.create-hint { color: var(--muted); font-size: 13px; line-height: 1.5; overflow-wrap: anywhere; }
 .field { display: flex; flex-direction: column; gap: 4px; }
 .field-label { font-size: 13px; color: var(--muted); }
-.picker-face { min-height: 44px; display: flex; align-items: center; }
+
+/* 分类 / 基础单位下拉：贴着那一格展开，不盖住页面。父级要 `position: relative`，
+   而且这一路上**不许有 `overflow: hidden`**，否则菜单会被卡片裁掉。 */
+.anchored-select { position: relative; }
+.select-group { display: block; padding: 8px 12px 4px; color: var(--muted);
+  font-size: 12px; font-weight: 650; }
+.retry-units { min-height: 32px; margin-left: 6px; padding: 4px 8px; font-size: 13px; }
+.select-face { display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  text-align: left; font: inherit; font-weight: 400; cursor: pointer; }
+.select-face.open { border-color: var(--green); }
+.select-placeholder { color: var(--muted); }
+.select-caret { color: var(--muted); font-size: 11px; }
+.select-menu { position: absolute; top: 100%; left: 0; right: 0; z-index: 40; margin-top: 4px;
+  border: 1px solid var(--green); border-radius: 8px; background: var(--surface);
+  box-shadow: 0 14px 34px rgb(23 59 46 / 18%); }
+/* ⚠️ 列表压到 4 条左右就够：底下那条「＋ 新建一个分类」是这个菜单的半条命
+   （没有它，碰到装不下的商品就得离开这一页），列表太长它就落到视野外面去了。 */
+.select-list { max-height: 176px; }
+.select-option { display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  width: 100%; min-height: 44px; margin: 0; padding: 10px 12px; border: 0;
+  border-bottom: 1px solid var(--line); background: none; color: var(--ink);
+  font: inherit; text-align: left; cursor: pointer; }
+.select-option::after { border: 0; }
+.select-option:active { background: #eef5f0; }
+.select-option.chosen { background: #eef5f0; font-weight: 650; }
+.select-kind { flex: none; padding: 2px 7px; border-radius: 5px;
+  background: #eef2ff; color: #3730a3; font-size: 12px; }
+.select-empty { display: block; padding: 12px; color: var(--muted); font-size: 13px; }
+.select-foot { padding: 8px; border-top: 1px solid var(--line); background: #f8faf8;
+  border-radius: 0 0 7px 7px; }
+.select-new { width: 100%; justify-content: flex-start; }
+.new-category { display: flex; flex-direction: column; gap: 8px; padding: 4px; }
+.kind-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.kind-button { min-height: 38px; padding: 7px 14px; font-size: 14px; }
 .book { display: flex; flex-direction: column; gap: 10px; }
 .book-all { align-self: flex-start; }
 .muted { color: var(--muted); font-size: 14px; line-height: 1.6; }

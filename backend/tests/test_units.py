@@ -11,7 +11,12 @@ from decimal import Decimal
 
 import pytest
 
-from src.services.catalog.ingredients import BASE_UNITS, normalize_unit_token
+from src.services.catalog.ingredients import (
+    BASE_UNITS,
+    COUNTABLE_PACKAGE_UNITS,
+    MEASUREMENT_BASE_UNITS,
+    normalize_unit_token,
+)
 from src.services.catalog.ingredients import PACKAGING_UNIT_SYNONYMS
 from src.services.catalog.units import (
     DIMENSION_COUNT,
@@ -29,7 +34,9 @@ from src.services.catalog.units import (
     find_pack_spec_in_description,
     is_packaging_unit,
     parse_pack_spec_text,
-    require_measurement_unit,
+    canonical_base_unit,
+    package_dimension,
+    require_base_unit,
     units_of_dimension,
 )
 
@@ -61,25 +68,25 @@ def test_transcribed_volume_to_mass_is_refused() -> None:
     assert caught.value.details["to_dimension"] == DIMENSION_MASS
 
 
-def test_same_packaging_unit_is_refused_unlike_the_legacy_test() -> None:
-    """⚠️ **这一条与旧测试相反，是刻意的。**
+def test_same_packaging_unit_passes_through_but_a_typo_never_does() -> None:
+    """⚠️ **这一条在 U21 翻了一次，两次都是刻意的，翻的理由不一样。**
 
-    旧测试断言 `convert(2,'case','case') === 2`——那是 `from === to` 短路的副产品，
-    而那条短路会把**任何**拼错的单位也放过去（`convert(2,'lbb','lbb')` 同样返回 2）。
+    转写来源断言 `convert(2,'case','case') === 2`，那是 `from === to` 短路的副产品
+    ——那条短路会把**任何**拼错的单位也放过去（`convert(2,'lbb','lbb')` 同样返回 2）。
+    步骤 09 把它改成「两边都必须是认识的计量单位」，于是 `case → case` 一起被挡掉。
 
-    本项目改成「两边都必须是认识的计量单位」，于是：
+    U21 把 `case → case` 放回来，但**不是把短路放回来**：计件单位现在是认识的
+    token，`case` 与 `case` 同量纲所以通，`lbb` 仍然在解析那一步就被挡住
+    （见下一条用例）。放回来的理由是产品上的：按箱计量、单据上也写「20 箱」时，
+    这里挡一下的唯一效果是让这条食材**永远算不出价格**，而「一箱等于多少 lb」
+    在这条路上根本没人要问。
 
-    - `case` 的换算必须走箱规（一箱等于多少基础单位是人确认过的事实），
-      identity 放行等于让包装单位悄悄混进标准化价格；
-    - 拼错的单位在换算入口就被挡住，而不是静默返回一个看起来对的数。
-
-    `docs/stru_dev.md` 09.1 写的「同单位也要校验输入」指的就是这件事。
+    ⚠️ 真正该挡的那件事没有松：`case → bottle` 与 `case → lb` 照旧报错，
+    见 `test_countable_package_units_can_be_a_base_unit_but_convert_only_to_themselves`。
+    `docs/stru_dev.md` 09.1 写的「同单位也要校验输入」指的是**校验**，不是**拒绝**。
     """
-    with pytest.raises(UnknownUnitError) as caught:
-        convert(Decimal("2"), "case", "case")
-
-    assert "包装单位" in str(caught.value)
-    assert caught.value.details["packaging_unit"] == "case"
+    assert convert(Decimal("2"), "case", "case") == Decimal("2")
+    assert convert(Decimal("2"), "箱", "cases") == Decimal("2")
 
 
 def test_identical_measurement_units_pass_through_after_validation() -> None:
@@ -96,12 +103,44 @@ def test_unknown_unit_is_refused_even_when_both_sides_are_the_same() -> None:
 # --- 09.2：单位表与制式 -----------------------------------------------------
 
 
-def test_every_step_03_base_unit_is_convertible() -> None:
-    """步骤 03 白名单里的每个基础单位都必须能换算。
+def test_every_measurement_base_unit_is_convertible() -> None:
+    """白名单的**计量单位**那一段，每一个都必须有换算系数。
 
     少一个的后果是「食材建得出来、价格永远算不出来」，而且不报错。
     """
-    assert set(BASE_UNITS) == set(UNIT_FACTORS)
+    assert set(MEASUREMENT_BASE_UNITS) == set(UNIT_FACTORS)
+
+
+def test_base_units_are_exactly_the_two_tiers() -> None:
+    """白名单 = 计量单位 + 计件单位，没有第三段，也没有漏下的（U21）。
+
+    漏一个计件单位的后果是**那种单位在这里认得、在基础单位那一格选不到**——
+    U19 那个怎么点都不动的按钮会换个单位再长出来一次。
+    """
+    assert set(BASE_UNITS) == set(MEASUREMENT_BASE_UNITS) | COUNTABLE_PACKAGE_UNITS
+    assert COUNTABLE_PACKAGE_UNITS == PACKAGING_UNIT_TOKENS
+
+
+def test_countable_package_units_can_be_a_base_unit_but_convert_only_to_themselves() -> None:
+    """计件单位的全部能力：当基础单位、和自己换，仅此。
+
+    ⚠️ 三条断言各挡一种失败：
+    1. 选得上（否则可乐这类商品还是建不出来）；
+    2. 同单位通（否则「20 箱」算不出「每箱多少钱」，这条食材永远 pending）；
+    3. 跨计件单位**不通**（否则「1 箱 = 1 瓶」会悄悄成立，`pack_specs` 连同它
+       守着的那条「差 6 倍」的教训一起静默失效——这一条是整条设计的受力点）。
+    """
+    assert canonical_base_unit("瓶") == "bottle"
+    assert canonical_base_unit("箱") == "case"
+    assert canonical_unit("瓶") is None
+
+    assert convert(Decimal("20"), "case", "case") == Decimal("20")
+
+    with pytest.raises(IncompatibleUnitError):
+        convert(Decimal("1"), "case", "bottle")
+    with pytest.raises(IncompatibleUnitError):
+        convert(Decimal("1"), "case", "lb")
+    assert package_dimension("bottle") == dimension_of("bottle") != dimension_of("can")
 
 
 def test_us_volume_system_is_pinned_to_the_defining_values() -> None:
@@ -214,10 +253,14 @@ def test_container_nouns_are_packaging_units_not_volume_units(raw: str) -> None:
 
 
 def test_packaging_units_are_not_measurement_units() -> None:
-    """包装单位不在换算表里：没有箱规之前，一箱不能换成任何基础单位。"""
+    """包装单位不在换算表里：没有箱规之前，一箱换不成 lb / g / ml 中的任何一个。
+
+    ⚠️ U21 之后它们**是**合法的基础单位，这条测试守的仍然是换算那一半。
+    """
     for token in PACKAGING_UNIT_TOKENS:
         assert canonical_unit(token) is None
         assert is_packaging_unit(token)
+        assert canonical_base_unit(token) == token
 
 
 def test_packaging_tokens_match_step_04_synonyms() -> None:
@@ -234,17 +277,27 @@ def test_packaging_unit_spellings_normalize(raw: str, expected: str) -> None:
     assert canonical_packaging_unit(raw) == expected
 
 
-def test_require_measurement_unit_rejects_packaging_units_with_a_reason() -> None:
-    """箱规的内部单位不能又是一个包装单位，否则「1 箱 = 6 箱」会存进库里。"""
-    with pytest.raises(UnknownUnitError) as caught:
-        require_measurement_unit("case", field="pack_unit")
+def test_require_base_unit_takes_both_tiers_and_rejects_nonsense() -> None:
+    """箱规的内部单位可以是计量单位**也可以是计件单位**（U21）。
 
-    assert "箱规" in str(caught.value)
+    ⚠️ 这条测试**替换**了原先那条「包装单位一律拒绝」。原来那道闸门挡错了东西：
+    真正不能存的是「1 箱 = N 箱」，而不是「1 箱 = 24 瓶」——后者恰恰是箱规这张表
+    最该装的那句话，却因为那道闸门一直写不进来，于是可乐只能写成「1 箱 = 8520 ml」。
+    循环定义改由 `PriceService.save_pack_spec()` 按「内部单位 == 那个包装单位」拦，
+    见 `tests/test_prices_service.py`。
+    """
+    assert require_base_unit("lb", field="pack_unit") == "lb"
+    assert require_base_unit("瓶", field="pack_unit") == "bottle"
+
+    with pytest.raises(UnknownUnitError) as caught:
+        require_base_unit("件/2", field="pack_unit")
+
     assert caught.value.details["field"] == "pack_unit"
 
 
-def test_require_measurement_unit_accepts_base_units() -> None:
-    assert require_measurement_unit("lbs.", field="pack_unit") == "lb"
+def test_require_base_unit_normalizes_the_paper_spelling() -> None:
+    assert require_base_unit("lbs.", field="pack_unit") == "lb"
+    assert require_base_unit("箱", field="pack_unit") == "case"
 
 
 # --- 包装规格原文 -----------------------------------------------------------

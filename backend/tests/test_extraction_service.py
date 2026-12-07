@@ -920,17 +920,18 @@ def test_two_lines_with_the_same_description_share_one_auto_created_item(
     assert first.food_item.id == second.food_item.id
 
 
-def test_a_line_without_a_usable_unit_is_not_auto_created(
+def test_a_packaging_unit_line_is_auto_created_with_the_paper_unit(
     migrated_database: Database, storage: LocalFileStorage, config: Config
 ) -> None:
-    """⚠️ **绝不拿 `each` 兜底。**
+    """⚠️ **这一条在 U21 翻了一半**：单位是「箱」的行现在建得出来，base_unit = `case`。
 
-    `samples/real/ground_truth/` 的 48 行里，34 行小票纸面**根本没印单位**、
-    1 行是包装单位「箱」——占 73%。给它们随便填一个 `each`，和步骤 09
-    「算不出来时标准化价格是 `null` 而不是 `0`」是同一类错误：把"不知道"写成一个
-    具体的值，不报错、不可察觉，然后喂进换算。
+    翻的只是「箱」这一半。原来的断言是「箱 → 不建，让老板点一下基础单位」，
+    而实跑撞出来的事实是**那一下他点不下去**：这一行只能填 lb / g / ml，而纸上
+    写的是箱，他得先自己算出一箱等于多少（U19 那个怎么点都不动的按钮）。
+    现在记下纸面上那个单位——那是单据上的事实，不是兜底猜的值。
 
-    做的是**把表单预填好**，让老板点一下基础单位。
+    ⚠️ 自动建出来的这条仍然 `needs_review`（10.13），而且价格响应里会说明
+    「一箱里装多少没有登记」（`PriceService._package_unit_notes`）。
     """
     recognizer = _StubRecognizer(
         [
@@ -950,6 +951,44 @@ def test_a_line_without_a_usable_unit_is_not_auto_created(
     extraction.run_pending(limit=5)
 
     line = _line_of(invoices, view.id)
+    assert line.food_item is not None
+    assert line.food_item.base_unit == "case"
+    assert line.food_item.name == "WHEAT FLOUR"
+    assert line.food_item.needs_review is True
+    assert line.food_item_match is not None
+    assert line.food_item_match["reason"] == "keyword_created"
+
+
+def test_a_line_with_a_unit_nobody_defined_is_not_auto_created(
+    migrated_database: Database, storage: LocalFileStorage, config: Config
+) -> None:
+    """⚠️ **绝不拿 `each` 兜底。** 这是上一条**没有**翻掉的那一半。
+
+    `samples/real/ground_truth/` 的 48 行里，34 行小票纸面**根本没印单位**——
+    占 71%。给它们随便填一个 `each`，和步骤 09「算不出来时标准化价格是 `null`
+    而不是 `0`」是同一类错误：把"不知道"写成一个具体的值，不报错、不可察觉，
+    然后喂进换算。U21 放开的是**认得出来的计件单位**，不是「什么都收」。
+
+    做的是**把表单预填好**，让老板点一下基础单位。
+    """
+    recognizer = _StubRecognizer(
+        [
+            _line(
+                1,
+                item_description="麻薯粉 WHEAT FLOUR 1000g x 10",
+                quantity="20",
+                unit="件/2",
+                unit_price="52.00",
+                line_amount="1040.00",
+            )
+        ]
+    )
+    invoices, extraction = _services(migrated_database, storage, recognizer, config)
+
+    view = _upload(invoices, _printed_page(), "printed.jpg")
+    extraction.run_pending(limit=5)
+
+    line = _line_of(invoices, view.id)
     assert line.food_item is None
     # 猜测照样给出来，界面据此把新建表单预填好、光标落在基础单位那一格。
     assert line.food_item_match is not None
@@ -958,7 +997,7 @@ def test_a_line_without_a_usable_unit_is_not_auto_created(
     assert line.food_item_match["suggested_name_zh"] == "麻薯粉"
     assert line.food_item_match["suggested_category_id"] is not None
     # 单位原文留着给老板看——他要据此判断该填什么。
-    assert line.food_item_match["unit_raw"] == "箱"
+    assert line.food_item_match["unit_raw"] == "件/2"
 
 
 def test_handwritten_pages_never_get_a_keyword_guess(

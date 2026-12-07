@@ -59,8 +59,13 @@ from src.services.shared.validation import (
 #
 # 步骤 09 的 `services/catalog/units.py` 会接管单位体系（换算系数、包装规格、制式），
 # 届时以它为准；食材的 `base_unit` 取值必须始终是那套规范单位的子集。
+#
+# ⚠️ **白名单分两段**（U21，2026-12-07）：下面这段是**计量单位**（有换算系数、
+# 同量纲之间能互转）；另一段是**计件单位**（瓶 / 罐 / 箱……，只能和自己换），
+# 从 `PACKAGING_UNIT_SYNONYMS` 的值域推出来，所以 `BASE_UNITS` 定义在那张表之后。
+# 两段的区别不是「能不能当基础单位」，而是「能不能和别的单位互转」。
 
-BASE_UNITS: Final[tuple[str, ...]] = (
+MEASUREMENT_BASE_UNITS: Final[tuple[str, ...]] = (
     "lb",
     "oz",
     "g",
@@ -134,20 +139,27 @@ BASE_UNIT_SYNONYMS: Final[dict[str, str]] = {
     "打": "dozen",
 }
 
-# 包装单位：它们不是基础单位。必须先知道「1 case = 多少 lb」才能算出标准化价格，
-# 包装规格与换算由步骤 09 的 `services/catalog/units.py` + `pack_specs` 表承担。单独识别
-# 它们是为了给出能看懂的错误，而不是笼统地说「单位无效」
+# 包装单位：**不是计量单位**。必须先知道「1 case = 多少 lb」才能和 lb / g / ml
+# 这些单位互转，包装规格与换算由步骤 09 的 `services/catalog/units.py` + `pack_specs`
+# 表承担。单独识别它们是为了给出能看懂的错误，而不是笼统地说「单位无效」
 # （docs/imp_notes.md Feature 2：没有包装规格不能换算）。
 #
-# ⚠️ **容器名词（can / cup / jar / bottle）是步骤 09 按真实单据补的，而且刻意归到
-# 这里而不是基础单位**。依据与理由：
+# ⚠️ **「不是计量单位」≠「不能当基础单位」**（U21，2026-12-07 改口径）。这一整段
+# 原先既拦换算也拦基础单位，于是可乐这类商品**建不出来**：纸面上写 `20 箱`，
+# 而基础单位只能填 ml，得老板自己算出 `24 × 355 = 8520`，再补一条箱规才看得到
+# 第一个价格，而那个价格是 `$/ml`。现在计件单位可以当基础单位
+# （见上面的 `COUNTABLE_PACKAGE_UNITS`），**换算仍然只能走箱规**。
+#
+# ⚠️ **容器名词（can / cup / jar / bottle）是步骤 09 按真实单据补到这里的**，
+# 依据与理由（这部分没变，它说的是「不能当体积单位」）：
 #
 # - `samples/real/sample_grocery_supplier_invoices.pdf` 上写着 `48 cups`（原味酸奶）
 #   与 `48 cans`（甜玉米罐头）。
 # - `cup` 在美制里**也是一个体积单位**（1 US cup = 236.588 mL）。把它当体积单位
-#   加进 `BASE_UNITS` 会出大错：单据上的「48 cups 酸奶」指的是 **48 个杯装**，
-#   不是 48 杯容积。两种读法差的正好是一杯装里有多少——而那恰恰是箱规要回答的
-#   问题。所以 `cup` 走箱规（「1 cup = 170 g」或「1 cup = 1 each」），由人说一次。
+#   加进 `MEASUREMENT_BASE_UNITS` 会出大错：单据上的「48 cups 酸奶」指的是
+#   **48 个杯装**，不是 48 杯容积。两种读法差的正好是一杯装里有多少——而那恰恰是
+#   箱规要回答的问题。所以 `cup` 作为**计件**单位存在：`48 cup` 就是 48 个杯装，
+#   要换成 g 得有一条「1 cup = 170 g」，由人说一次。
 # - 同理 `can`：一罐玉米是 15 oz 还是一件，取决于老板怎么盘货，系统不猜。
 PACKAGING_UNITS: Final[frozenset[str]] = frozenset(
     {
@@ -224,6 +236,40 @@ PACKAGING_UNIT_SYNONYMS: Final[dict[str, str]] = {
     "瓶": "bottle",
 }
 
+# 计件单位：**可以**当食材的基础单位，但只能和自己换（U21，2026-12-07）。
+#
+# 口径是从 `PACKAGING_UNIT_SYNONYMS` 的值域推出来的，不另列一份：同一个词既是
+# 「单据上的采购单位」又是「这条食材的计量口径」，两张表各自演化的后果是某种写法
+# 在录入时归成 `bottle`、比价时却不认识它——那些记录从两边同时消失。
+#
+# ⚠️ **为什么这一段原先被整个挡在基础单位之外，现在放进来**：挡住它的理由是
+# 「一箱等于多少必须先有一条箱规」，而那条理由只对**跨单位换算**成立。可乐这类
+# 商品根本没有「换算」这一步——纸面上写 `20 箱`，老板心里算的是「一箱多少钱」，
+# 而不是「一毫升多少钱」。强行要求基础单位是 ml 的代价实测有三条：
+#
+# 1. `$0.0021/ml` 这个数没有人看得懂，而它是这个应用唯一的产出。
+# 2. 要先知道「一箱 = 8520 ml」才建得出这条食材——那个数纸面上没有，
+#    得老板自己乘（24 × 355）。
+# 3. 没有那条箱规之前，这条食材**一个价格都算不出来**（`pending_pack_spec`）。
+#
+# 换算仍然挡着：`convert()` 不认「1 箱 = 1 瓶」，跨计件单位的换算照旧只能靠
+# `pack_specs`（见 `services/catalog/units.py`）。放开的只是「这条食材按什么计量」
+# 这一个标识。⚠️ 代价要说明白：基础单位选了 `case` 的食材，供应商把一箱从 24 瓶
+# 改成 12 瓶时，`$/箱` 看起来不会变——那正是这个应用要抓的涨价。**所以这种食材的
+# 价格响应里带一句说明**（`services/purchasing/prices.py` 的 `notes`），
+# 而想要 `$/瓶` 的人把基础单位选成 `bottle`、再补一条「1 箱 = 24 瓶」。
+COUNTABLE_PACKAGE_UNITS: Final[frozenset[str]] = frozenset(
+    PACKAGING_UNIT_SYNONYMS.values()
+)
+
+# 食材 `base_unit` 的完整白名单：计量单位 + 计件单位。
+#
+# ⚠️ 顺序有意义：计量单位在前，于是 `/api/prices/units` 与错误提示里先出现
+# lb / g / ml 这些**能互相比较**的单位，计件单位排在后面。
+BASE_UNITS: Final[tuple[str, ...]] = MEASUREMENT_BASE_UNITS + tuple(
+    sorted(COUNTABLE_PACKAGE_UNITS)
+)
+
 # --- 搜索与分页 -------------------------------------------------------------
 
 DEFAULT_LIMIT: Final[int] = 20
@@ -289,6 +335,13 @@ def normalize_unit_token(value: str | None) -> str:
     四步：`normalize_name` → 去掉尾部句点 → 同义词映射 → 空格换下划线
     （让 `fl oz` 与 `fl_oz` 落到同一个 token）。
 
+    ⚠️ **同义词映射查两张表**：先计量单位（`lbs.` → `lb`），不中再查包装单位
+    （`箱` → `case`、`瓶` → `bottle`）。U21 之后计件单位也能当基础单位，而
+    「什么写法算同一个单位」必须只有一处定义——否则 `瓶` 在这里归不出 `bottle`，
+    基础单位那一格就还是认不出原件上的写法，U19 那个点不动的按钮会换个地方再长出来。
+    ⚠️ 这**不会**让 `canonical_unit()` 认下包装单位：它判的是
+    `in UNIT_FACTORS`，而计件单位刻意不在那张系数表里。
+
     ⚠️ **为什么要去尾部句点**：真实供应商发票上印的是 `lbs.`——步骤 07 的 6 张
     印刷件 Ground Truth 里**每一行**的单位列都带这个句点。不去掉的话 `lbs.` 既
     不在同义词表里也不在白名单里，这些行的单位全部"认不出"，于是步骤 09 一条
@@ -303,28 +356,35 @@ def normalize_unit_token(value: str | None) -> str:
     if not candidate:
         return ""
     candidate = candidate.rstrip(".。").strip()
-    candidate = BASE_UNIT_SYNONYMS.get(candidate, candidate)
-    return candidate.replace(" ", "_")
+    mapped = BASE_UNIT_SYNONYMS.get(candidate)
+    if mapped is None:
+        mapped = PACKAGING_UNIT_SYNONYMS.get(candidate, candidate)
+    return mapped.replace(" ", "_")
 
 
 def normalize_base_unit(value: str) -> str:
-    """把用户输入的单位归一到白名单 token；不认识就抛 ValidationError。"""
+    """把用户输入的单位归一到白名单 token；不认识就抛 ValidationError。
+
+    ⚠️ **计件单位（瓶 / 罐 / 箱……）从 U21 起是合法的基础单位**，原先在这里被
+    拒绝。拒绝它的理由是「一箱等于多少必须先有箱规」，而那条理由只对**换算**
+    成立：可乐这类商品根本不走换算，纸面上写 `20 箱`，老板要的就是「一箱多少钱」。
+    理由与代价见 `COUNTABLE_PACKAGE_UNITS` 那段。
+    """
     candidate = normalize_unit_token(value)
     if not candidate:
         raise ValidationError("基础单位不能为空。", details={"field": "base_unit"})
     if candidate in BASE_UNITS:
         return candidate
-    if candidate in PACKAGING_UNITS or candidate.replace("_", " ") in PACKAGING_UNITS:
-        raise ValidationError(
-            f"{value!r} 是包装单位，不能作为基础单位："
-            "必须先知道一箱/一包折合多少基础单位，才能比较价格。"
-            f"请选择基础单位（{', '.join(BASE_UNITS)}）；包装规格另行维护，"
-            "确定一箱/一包折合多少之后才能比较价格。",
-            details={"field": "base_unit", "allowed": list(BASE_UNITS)},
-        )
     raise ValidationError(
-        f"基础单位 {value!r} 不在支持范围内，可选值：{', '.join(BASE_UNITS)}。",
-        details={"field": "base_unit", "allowed": list(BASE_UNITS)},
+        f"基础单位 {value!r} 不在支持范围内。"
+        f"可以按计量单位（{', '.join(MEASUREMENT_BASE_UNITS)}）"
+        f"或按件计数（{', '.join(sorted(COUNTABLE_PACKAGE_UNITS))}）。",
+        details={
+            "field": "base_unit",
+            "allowed": list(BASE_UNITS),
+            "measurement_units": list(MEASUREMENT_BASE_UNITS),
+            "package_units": sorted(COUNTABLE_PACKAGE_UNITS),
+        },
     )
 
 
@@ -594,7 +654,6 @@ class IngredientService:
         name_zh: str | None = None,
         specification: str | None = None,
         needs_review: bool = False,
-        allow_purchase_unit_base: bool = False,
         session: Session | None = None,
     ) -> FoodItemView:
         """快速新增：只要求名称、分类与基础单位，其余可选。
@@ -616,12 +675,11 @@ class IngredientService:
         clean_base = self._require_text(
             base_unit, field="base_unit", max_length=BASE_UNIT_MAX_LENGTH
         )
-        # Invoice confirmation has already normalized its purchase unit. A package
-        # token can be the first observed unit, but stays unpriced until its pack
-        # size is known; the ordinary food-item form keeps the stricter rule.
-        unit = normalize_unit_token(clean_base) if allow_purchase_unit_base else normalize_base_unit(clean_base)
-        if allow_purchase_unit_base and unit not in BASE_UNITS and unit not in PACKAGING_UNITS:
-            raise ValidationError("采购单位不能用作食材的首个单位。", details={"field": "base_unit"})
+        # ⚠️ 原先这里有一个 `allow_purchase_unit_base` 开关：发票确认那条路要让
+        # 包装单位当「首次看到的单位」，而这张表单上同一个值必须被拒绝，于是同一个
+        # 字段有两套校验。U21 把计件单位放进 `BASE_UNITS` 之后两套合成了一套，
+        # 开关也就没有了——`normalize_base_unit()` 现在是唯一的那道闸门。
+        unit = normalize_base_unit(clean_base)
 
         with self._database.unit_of_work(session) as session:
             self._require_category(session, category_id)

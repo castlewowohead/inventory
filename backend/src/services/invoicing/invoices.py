@@ -316,6 +316,7 @@ class InvoiceLineView:
     missing_fields: tuple[str, ...]
     match_candidates: tuple[MatchCandidateView, ...]
     amount_check: "RowAmountCheck"
+    unit_price_from_amount: Decimal | None
     created_at: datetime
     updated_at: datetime
 
@@ -354,9 +355,43 @@ class InvoiceLineView:
             missing_fields=_missing_fields(line, food_item_id=line.food_item_id),
             match_candidates=candidates,
             amount_check=RowAmountCheck.of(line),
+            unit_price_from_amount=_unit_price_from_amount(line),
             created_at=line.created_at,
             updated_at=line.updated_at,
         )
+
+
+def _unit_price_from_amount(line: InvoiceLine) -> Decimal | None:
+    """纸上没印单价时，用 `金额 ÷ 数量` 算出来的单价**候选**（2026-12-07 用户决定）。
+
+    真发票一般单价与数量都印；没印单价的那种多半是数量为 1（R01 第 1 行就是：
+    数量 1、金额 60，纸上没有单价那一格）。那种行以前只能让人把金额再敲一遍。
+
+    ⚠️ **它是候选，不是放行。** `_released_cells()` 填的是**纸面读数**，纸上有，
+    算术只是复核；这个值纸面上一个字都没有，是系统算的。所以它不进草稿——界面
+    把它当 `suggestion` 显示成灰字，人点过「此数据正确」才落下去。进价格历史的
+    每一个单价仍然是人点头过的。
+
+    ⚠️ **除不尽就不给，而且这一步不许量化、不许留容差。** 量化到
+    `UNIT_PRICE_SCALE` 之后乘回数量，必须**精确**等于纸面金额。
+    `60 ÷ 7 = 8.5714` 乘回去是 `59.9998`：给出去就等于由系统亲手造一行
+    「数量 × 单价 ≠ 金额」，而那正是 U14 要当场喊出来的错。
+    ⚠️ 乘回去之后**再 quantize 一次就白检查了**——`59.9998` 四舍五入到分正好是
+    `60.00`，于是除不尽的行全部通过。这一条是实跑测试撞出来的，不是看代码看出来的。
+
+    ⚠️ **不落列**，每次读单据重算，与 `RowAmountCheck`、标准化价格同一条。
+    """
+    quantity, amount = line.quantity, line.line_amount
+    if line.unit_price is not None or quantity is None or amount is None:
+        return None
+    # 录入那一层已经不收 0 和负数（`parse_decimal`），这里仍然自己挡一次：
+    # 这个函数不该靠调用方的校验才不会把一个除零崩在读单据的路上。
+    if quantity <= 0:
+        return None
+    price = (amount / quantity).quantize(Decimal(1).scaleb(-UNIT_PRICE_SCALE))
+    if price * quantity != amount:
+        return None
+    return price
 
 
 @dataclass(frozen=True, slots=True)
@@ -790,6 +825,8 @@ class FoodItemIntakeEntry:
 
     description: str
     description_normalized: str
+    suggested_name: str
+    suggested_name_zh: str | None
     line_count: int
     invoice_ids: tuple[int, ...]
     line_ids: tuple[int, ...]
@@ -2388,9 +2425,14 @@ class InvoiceService:
                     entry["invoice_ids"].append(invoice.id)
                     entry["line_ids"].append(line.id)
             def entry_view(key: str, data: dict[str, Any]) -> FoodItemIntakeEntry:
+                keywords = matching.extract_keywords(data["description"])
                 return FoodItemIntakeEntry(
                     description=data["description"],
                     description_normalized=key,
+                    suggested_name=(
+                        keywords.name or keywords.name_zh or data["description"]
+                    ),
+                    suggested_name_zh=(keywords.name_zh if keywords.name else None),
                     line_count=len(data["line_ids"]),
                     invoice_ids=tuple(sorted(set(data["invoice_ids"]))),
                     line_ids=tuple(data["line_ids"]),
@@ -3223,9 +3265,7 @@ class InvoiceService:
                 )
             # 复用步骤 03 的快速新增，并加入**同一个事务**：确认失败就不会留下
             # 一条谁也没要的食材。
-            created = self._ingredients.create_food_item(
-                session=session, allow_purchase_unit_base=use_line_unit, **payload
-            )
+            created = self._ingredients.create_food_item(session=session, **payload)
             return created.id
         if option.food_item_id is not UNSET:
             return option.food_item_id

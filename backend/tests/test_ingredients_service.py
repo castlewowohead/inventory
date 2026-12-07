@@ -16,6 +16,8 @@ from src.db import Database
 from src.errors import ConflictError, NotFoundError, ValidationError
 from src.services.catalog.ingredients import (
     BASE_UNITS,
+    COUNTABLE_PACKAGE_UNITS,
+    MEASUREMENT_BASE_UNITS,
     IngredientService,
     build_search_text,
     normalize_base_unit,
@@ -129,14 +131,33 @@ def test_base_unit_synonyms_collapse_to_one_token(raw: str, expected: str) -> No
     assert normalize_base_unit(raw) == expected
 
 
-@pytest.mark.parametrize("unit", ["case", "CASE", "pack", "箱", "carton"])
-def test_packaging_units_are_rejected_with_their_own_message(unit: str) -> None:
-    """包装单位不是基础单位：没有包装规格就换算不出标准价（imp_notes Feature 2）。"""
-    with pytest.raises(ValidationError) as excinfo:
-        normalize_base_unit(unit)
+@pytest.mark.parametrize(
+    "unit, expected",
+    [
+        ("case", "case"),
+        ("CASE", "case"),
+        ("pack", "pack"),
+        ("箱", "case"),
+        ("瓶", "bottle"),
+        ("carton", "carton"),
+    ],
+)
+def test_countable_package_units_are_accepted_as_a_base_unit(
+    unit: str, expected: str
+) -> None:
+    """⚠️ **这一条与它替换掉的那条相反**（U21，2026-12-07）。
 
-    assert "包装单位" in excinfo.value.message
-    assert excinfo.value.details["field"] == "base_unit"
+    原来的断言是「包装单位一律拒绝，并且用它自己的那句话解释为什么」，依据写的是
+    `imp_notes.md` Feature 2「Case、pack 等包装单位必须知道具体包装规格后才能换算」。
+    那句依据没有变，变的是它管不管「基础单位」这一格：**它说的是换算**。
+    可乐这类商品不走换算——纸面上写 `20 箱`，老板要的就是「一箱多少钱」，而原来的
+    规则要求他先算出 `24 × 355 = 8520` 再补一条箱规，才看得到第一个价格，
+    而那个价格是 `$/ml`。
+
+    换算那一半没有松：见 `tests/test_units.py` 里 `case → bottle` / `case → lb`
+    仍然报错的那条。
+    """
+    assert normalize_base_unit(unit) == expected
 
 
 @pytest.mark.parametrize("unit", ["斤", "两", "bushel", "zzz"])
@@ -147,10 +168,16 @@ def test_unknown_units_are_rejected_and_list_the_allowed_values(unit: str) -> No
     assert excinfo.value.details["allowed"] == list(BASE_UNITS)
 
 
-def test_packaging_units_are_not_in_the_base_unit_whitelist() -> None:
-    """白名单里不能悄悄混进 case / pack。"""
-    assert "case" not in BASE_UNITS
-    assert "pack" not in BASE_UNITS
+def test_the_base_unit_whitelist_keeps_the_two_tiers_apart() -> None:
+    """白名单两段都在，而且**没有一个计件单位混进计量单位那一段**（U21）。
+
+    混进去的后果不是报错，是 `convert()` 会给 `case → lb` 编出一个系数来——
+    那条「一箱等于多少」必须由人确认一次的规则就此静默失效。
+    """
+    assert "case" in BASE_UNITS and "bottle" in BASE_UNITS
+    assert "case" not in MEASUREMENT_BASE_UNITS
+    assert "pack" not in MEASUREMENT_BASE_UNITS
+    assert COUNTABLE_PACKAGE_UNITS.isdisjoint(MEASUREMENT_BASE_UNITS)
 
 
 # --- 初始分类 ---
@@ -398,12 +425,24 @@ def test_create_food_item_rejects_an_unknown_category(
     assert excinfo.value.details["field"] == "category_id"
 
 
-def test_create_food_item_rejects_a_packaging_base_unit(
+def test_create_food_item_takes_a_countable_package_base_unit(
     ingredient_service: IngredientService, meat_category_id: int
 ) -> None:
+    """按「箱」建得出来（U21）。这是可乐那类商品在这个应用里的入口。"""
+    view = ingredient_service.create_food_item(
+        name="Beef Case", category_id=meat_category_id, base_unit="箱"
+    )
+
+    assert view.base_unit == "case"
+
+
+def test_create_food_item_still_rejects_a_unit_nobody_defined(
+    ingredient_service: IngredientService, meat_category_id: int
+) -> None:
+    """放开的是计件单位，不是「什么都收」。"""
     with pytest.raises(ValidationError):
         ingredient_service.create_food_item(
-            name="Beef Case", category_id=meat_category_id, base_unit="case"
+            name="Beef Jin", category_id=meat_category_id, base_unit="斤"
         )
 
 

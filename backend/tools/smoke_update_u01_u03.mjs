@@ -309,10 +309,14 @@ try {
   }
   assert(findings.no_total_text.status === 'no_total' && findings.no_total_text.amount === '12.00',
     `没有总额时可按双模型一致放行金额：${JSON.stringify(findings.no_total_text)}`)
+  // ⚠️ 这句提示 2026-12-07 起**不说依据**（`InvoiceDetail.autoFillChecked()` 里写了
+  // 理由：放行分几类证据是实现的事，站在这一页前的人要知道的只有「哪些已经填好了」）。
+  // 这里原先等的是「商品名称或采购单位两个模型读法一致」那一长串，代码改了之后它
+  // 再也等不到——这条断言在本次改动之前就已经是红的。真正拦得住事故的是下面那一条：
+  // 无总额页**不许**把这一下说成整页对账通过。
   findings.no_total_note = await waitUntil(async () => {
     const note = await cdp.eval(`(document.querySelector('.auto-filled')||{innerText:''}).innerText.trim()`)
-    return note.includes('商品名称或采购单位两个模型读法一致')
-      && note.includes('格数字两个模型读法一致') ? note : null
+    return note.includes('已自动填好') ? note : null
   }, 'agreed-description auto-fill note')
   assert(!findings.no_total_note.includes('整页对账通过'),
     `无总额页的提示不能声称整页对账通过：${findings.no_total_note}`)
@@ -437,10 +441,12 @@ try {
     && findings.editor_food_fields.buttons.length === 0,
     `填表页没有食材表单：${JSON.stringify(findings.editor_food_fields)}`)
 
-  // --- U15：没有「保存这一行」，离开这一行时自动保存 -----------------------
+  // --- U15 / U16：没有「保存这一行」，离开**那一格**就自动保存 ---------------
   //
   // ⚠️ 两条都要断言，少一条就白做：①按钮真的没了；②改动**真的落了库**。
   // 只查第 ① 条的话，一个「按钮撤了但没接自动保存」的实现照样能过。
+  // ⚠️ U16（2026-12-07）把第 ② 条的时点提前了：验的是**还停在这一行上**就已经
+  // 存下去了，不能再靠「点另一行」把它顺带存掉——那样 U15 的实现也能过 U16。
   findings.no_save_button = await cdp.eval(
     `[...document.querySelectorAll('.editor button,.editor uni-button')]
        .map((n)=>n.textContent.trim()).filter((t)=>t.includes('保存'))`)
@@ -451,20 +457,41 @@ try {
     const node = found.tagName === 'INPUT' ? found : found.querySelector('input');
     node.value = 'ea'; node.dispatchEvent(new Event('input', { bubbles: true }));
     node.dispatchEvent(new Event('change', { bubbles: true })); return true })()`)
-  findings.autosave_hint = await cdp.eval(
-    `document.querySelector('.editor .saved-note')?.innerText.trim() ?? ''`)
-  assert(findings.autosave_hint.includes('自动保存'),
-    `改了之后要说一句会自动保存：${JSON.stringify(findings.autosave_hint)}`)
+  // ⚠️ U18（2026-12-07）：改了还没存下去的这一刻，这一行**一个字都不说**。
+  // 那句「改了 N 项，光标离开这一格就会自动保存」撤掉了（人正在打字时讲一件他不用
+  // 管的事），而且不许退回去挂着上一次那句「已保存」——一句过时的「已保存」比没有
+  // 话说糟，它正好在人以为自己存上了的那一刻骗他。
+  findings.dirty_note = await cdp.eval(
+    `document.querySelector('.editor > .saved-note')?.innerText.trim() ?? ''`)
+  assert(findings.dirty_note === '',
+    `改了还没存下去时这一行不该说话：${JSON.stringify(findings.dirty_note)}`)
 
-  // 离开这一行 = 点另一行的标题。**没有点过任何保存**。
+  // 离开那一格 = 这一格失焦。**没有换行、没有点过任何按钮。**
+  await cdp.eval(`(() => { const found = document.querySelector('.editor [aria-label="采购单位"]');
+    const node = found.tagName === 'INPUT' ? found : found.querySelector('input');
+    node.dispatchEvent(new Event('blur', { bubbles: true })); return true })()`)
+  await waitUntil(async () => (await api(`/api/invoices/${balanced}`))
+    .lines.some((line) => line.purchase_unit === 'ea'), '这一格失焦之后服务端就存下了它')
+  findings.autosaved_unit = (await api(`/api/invoices/${balanced}`))
+    .lines.map((line) => line.purchase_unit)
+  findings.autosaved_still_on_line = await cdp.eval(
+    `!!document.querySelector('.line-wrap.active .editor')`)
+  assert(findings.autosaved_still_on_line, '存下去的时候人还在这一行上')
+
+  // ⚠️ 结果照旧要说出来：撤掉的是「正在改」那句过程话，不是「已保存」。
+  // 不验这一条的话，一个把 `.saved-note` 整块删掉的实现也能过上面那条。
+  // ⚠️ 这里要等一拍：上面那条 waitUntil 问的是**服务端**，而这句话要等 PATCH 的回包
+  // 走回组件。直接断言会在「落库了但还没渲染」的那几十毫秒里偶发失败。
+  findings.saved_note = await waitUntil(async () => await cdp.eval(
+    `(document.querySelector('.editor > .saved-note')?.innerText.trim() ?? '').includes('保存')
+       ? document.querySelector('.editor > .saved-note').innerText.trim() : ''`),
+    '存下去之后要说一句已保存')
+
+  // 换行本身照旧要能走（最后一格没失焦就要走的那种），顺手留着这一步。
   await cdp.eval(`(() => { const open = document.querySelector('.line-wrap.active');
     const other = [...document.querySelectorAll('.line-wrap')].find((n)=>n!==open);
     if(!other) throw new Error('只有一行，验不了离开'); other.querySelector('.line').click();
     return true })()`)
-  await waitUntil(async () => (await api(`/api/invoices/${balanced}`))
-    .lines.some((line) => line.purchase_unit === 'ea'), '离开这一行之后服务端存下了那一格')
-  findings.autosaved_unit = (await api(`/api/invoices/${balanced}`))
-    .lines.map((line) => line.purchase_unit)
 
   // ⚠️ 2026-12-07：「确认此行」**一分钱都不入账**。按钮上写的是「确认此行」
   // （不是「确认此行并入账」），点下去之后采购记录条数**一条都不能多**。
@@ -566,22 +593,79 @@ try {
     `再按一次取消选择但保留卡片：${JSON.stringify(findings.library_choice_cancelled)}`)
   await cdp.eval(`[...document.querySelectorAll('.intake-page .entry')]
     .find((card) => card.textContent.includes('Lychee Jelly'))
-    .querySelector('.entry-actions button,.entry-actions uni-button').click()`)
+    .querySelector('.create-toggle').click()`)
   await waitUntil(async () => (await cdp.eval('document.body.innerText')).includes('请选择分类'),
     'create form')
-  findings.create_form = await cdp.eval(`({
-    name: document.querySelector('.create-form [aria-label="食材名称"] input')?.value,
-    unit: document.querySelector('.create-form [aria-label="基础单位"] input')?.value
-  })`)
-  assert(findings.create_form.name === 'Lychee Jelly' && findings.create_form.unit === 'each',
+  // 原件上的单位**对得上单位目录时照样预填**（这一行是 each）。单位目录是异步读的，
+  // 所以等它落下来再看。对不上的那一类（「箱」）在脚本最后的 U19 一段里单独验。
+  findings.create_form = await waitUntil(async () => {
+    const seen = await cdp.eval(`({
+      name: document.querySelector('.create-form [aria-label="食材名称"] input')?.value,
+      unit: document.querySelector('.create-form .unit-select .select-face')?.textContent.trim()
+    })`)
+    return seen.unit?.includes('each') ? seen : null
+  }, '新建表单预填')
+  assert(findings.create_form.name === 'Lychee Jelly',
     `新建表单预填：${JSON.stringify(findings.create_form)}`)
-  await cdp.eval(`document.querySelector('.picker-face').click()`)
-  await cdp.eval(`[...document.querySelectorAll('.uni-picker-item')]
-    .find((n)=>n.textContent.trim()==='未分类').click()`)
-  await cdp.eval(`document.querySelector('.uni-picker-action-confirm').click()`)
-  await waitUntil(async () => (await cdp.eval(`document.querySelector('.create-form .picker-face')?.textContent.trim()`)) === '未分类',
+
+  // ⚠️ 2026-12-07：这摞表单要**看得出是「建一个新食材」那一下的结果**——按钮和表单
+  // 在同一个框里（`.create-block.open` 同时装着两者），按钮自己报 `aria-expanded`。
+  findings.create_block = await cdp.eval(`(() => {
+    const block = document.querySelector('.intake-page .create-block.open');
+    const toggle = block && block.querySelector('.create-toggle');
+    return { toggleInside: !!toggle, formInside: !!(block && block.querySelector('.create-form')),
+      expanded: toggle && toggle.getAttribute('aria-expanded') }
+  })()`)
+  assert(findings.create_block.toggleInside && findings.create_block.formInside
+    && findings.create_block.expanded === 'true',
+    `表单要和展开它的按钮在同一个框里：${JSON.stringify(findings.create_block)}`)
+
+  // ⚠️ 2026-12-07：分类菜单**贴着那一格展开，不盖住整屏**。两条都验：不是全屏，
+  // 而且就在那一格正下方。只验「不是全屏」的话，一个飘到页脚去的菜单照样能过。
+  await cdp.eval(`document.querySelector('.create-form .category-select .select-face').click()`)
+  await waitUntil(async () => (await cdp.eval(
+    `!!document.querySelector('.create-form .category-select .select-menu')`)), '分类下拉展开')
+  findings.category_menu = await cdp.eval(`(() => {
+    const menu = document.querySelector('.create-form .category-select .select-menu').getBoundingClientRect();
+    const face = document.querySelector('.create-form .category-select .select-face').getBoundingClientRect();
+    return { coversScreen: menu.width >= innerWidth * 0.9 && menu.height >= innerHeight * 0.9,
+      gapBelowFace: Math.round(menu.top - face.bottom), leftOffset: Math.round(menu.left - face.left) }
+  })()`)
+  assert(!findings.category_menu.coversScreen
+    && Math.abs(findings.category_menu.gapBelowFace) <= 24
+    && Math.abs(findings.category_menu.leftOffset) <= 4,
+    `分类菜单要贴着那一格展开：${JSON.stringify(findings.category_menu)}`)
+
+  // ⚠️ 2026-12-07：**当场建分类**。没有这一下，碰到现有分类装不下的商品，人要离开
+  //    这一页去分类管理里建，回来之后这张表单填的东西全没了。
+  //    类型要验到服务端：周报按它把食材和杂货分开统计，默认成食材是会算错的。
+  const beforeCategories = (await api('/api/categories')).items.length
+  await cdp.eval(clickByText('新建一个分类', '.select-foot button,.select-foot uni-button'))
+  await cdp.eval(`(() => { const found = document.querySelector('.new-category [aria-label="新分类名称"]');
+    const node = found.tagName === 'INPUT' ? found : found.querySelector('input');
+    node.value = '一次性餐具'; node.dispatchEvent(new Event('input', { bubbles: true })); return true })()`)
+  await cdp.eval(clickByText('杂货', '.kind-row button,.kind-row uni-button'))
+  await cdp.eval(clickByText('建好并选上', '.new-category button,.new-category uni-button'))
+  const madeCategory = await waitUntil(async () => (await api('/api/categories')).items
+    .find((row) => row.name === '一次性餐具'), '当场建出来的分类')
+  findings.inline_category = { kind: madeCategory.kind,
+    added: (await api('/api/categories')).items.length - beforeCategories,
+    face: await cdp.eval(`document.querySelector('.create-form .category-select .select-face').textContent.trim()`),
+    menuClosed: await cdp.eval(`!document.querySelector('.create-form .category-select .select-menu')`) }
+  assert(findings.inline_category.kind === 'supplies' && findings.inline_category.added === 1
+    && findings.inline_category.face.includes('一次性餐具') && findings.inline_category.menuClosed,
+    `当场建的分类要按选的类型存下并直接选上：${JSON.stringify(findings.inline_category)}`)
+
+  // 回到原来那条路：选「未分类」再建食材。
+  await cdp.eval(`document.querySelector('.create-form .category-select .select-face').click()`)
+  await waitUntil(async () => (await cdp.eval(
+    `!!document.querySelector('.create-form .category-select .select-menu')`)), '分类下拉再次展开')
+  await cdp.eval(`[...document.querySelectorAll('.create-form .category-select .select-option')]
+    .find((n)=>n.textContent.trim().startsWith('未分类')).click()`)
+  await waitUntil(async () => (await cdp.eval(
+    `document.querySelector('.create-form .category-select .select-face')?.textContent.trim()`))?.includes('未分类'),
     'category selected')
-  await cdp.eval(clickByText('建好并挂上', '.create-form button,.create-form uni-button'))
+  await cdp.eval(clickByText('新建并使用', '.create-form button,.create-form uni-button'))
   const afterCreate = await waitUntil(async () => {
     const current = await api(`/api/invoices/${balanced}/food-item-intake`)
     return current.ready_line_count === 1 ? current : null
@@ -820,6 +904,46 @@ try {
     && findings.row_off_panel.includes('金额填的是 78.00'),
     `面板要写出两个数：${JSON.stringify(findings.row_off_panel)}`)
 
+  // ②b U16（2026-12-07）：**改完一格就重新算一遍对不对**，不等换行、不等入账。
+  // ⚠️ 这一条验的是结论会变，不是面板会消失：先把金额改成算得平的 76（面板该没了、
+  // 服务端该说 balanced），再改回纸面上的 78（面板该回来）。只验前一半的话，一个
+  // 「把面板藏起来但没重算」的实现照样能过。
+  const blurMoney = (label, value) => `(() => {
+    const found = document.querySelector('.editor [aria-label="${label}"]');
+    const node = found.tagName === 'INPUT' ? found : found.querySelector('input');
+    node.value = '${value}'; node.dispatchEvent(new Event('input', { bubbles: true }));
+    node.dispatchEvent(new Event('blur', { bubbles: true })); return true })()`
+  await cdp.eval(blurMoney('金额', '76'))
+  await waitUntil(async () => (await api(`/api/invoices/${rowOff}`))
+    .lines[0].amount_check.status === 'balanced', '离开那一格就存下并重算')
+  await waitUntil(async () => (await cdp.eval(
+    `document.querySelectorAll('.editor .mismatch').length`)) === 0, '算得平了，面板自己没了')
+  findings.row_off_recheck = { after_fix: 'balanced' }
+  // 改回纸面上写的那个数——下面第 ③ 步要的还是「对不上」。
+  await cdp.eval(blurMoney('金额', '78'))
+  // 先等服务端重新算成「对不上」，再等界面跟上。分成两步是为了让失败说得清是哪一头：
+  // 没存下去（服务端还说 balanced）和存下去了但界面没跟上，是两件完全不同的事。
+  findings.row_off_recheck.after_restore = (await waitUntil(async () => {
+    const check = (await api(`/api/invoices/${rowOff}`)).lines[0].amount_check
+    return check.status === 'mismatch' ? check : null
+  }, '改回去之后服务端重新算成对不上')).status
+  // ⚠️ 等的是**那个按钮回来**，不是「面板在那儿」：改动还没存下去的时候面板也在，
+  // 只是写着「正在重新核对」、按钮收着——这时候点第 ③ 步会点空。
+  try {
+    await waitUntil(async () => (await cdp.eval(
+      `[...document.querySelectorAll('.editor .mismatch button,.editor .mismatch uni-button')]
+         .some((n)=>n.textContent.includes('原件上就是这个数'))`)), '改回去又说对不上')
+  } catch (error) {
+    throw new Error(`${error.message}；当时页面上是：${JSON.stringify(await cdp.eval(
+      `({ panel: (document.querySelector('.editor .mismatch')||{innerText:''}).innerText.trim(),
+          note: (document.querySelector('.editor .saved-note')||{innerText:''}).innerText.trim(),
+          error: (document.querySelector('.editor .error-text')||{innerText:''}).innerText.trim(),
+          amount: (document.querySelector('.editor [aria-label="金额"] input')||{value:''}).value })`))
+    }；服务端：${JSON.stringify((await api(`/api/invoices/${rowOff}`)).lines[0].amount_check)}`)
+  }
+  assert(findings.row_off_recheck.after_restore === 'mismatch',
+    `改回去要重新算成对不上：${JSON.stringify(findings.row_off_recheck)}`)
+
   // ③ 人点过「原件上就是这个数」之后，整页那一下才带着 accept 入账。
   //    ⚠️ 闸门仍在服务端：没有那个 flag，`create_purchase` 就是 400。
   const beforeAccept = (await api('/api/purchases?limit=50')).total
@@ -835,6 +959,124 @@ try {
     .filter((row) => row.amount_mismatch).map((row) => row.line_amount)
   assert(findings.row_off_booked.includes('78.00'),
     `按纸面金额入账并标成金额异常：${JSON.stringify(findings.row_off_booked)}`)
+
+  // --- U19 + U21：原件写「箱」时，这一格要填得上，那一下要点得动 -------------
+  //
+  // 2026-12-07 用户实跑撞到的：原件单位是「箱」，表单照抄过来当基础单位，点「新建
+  // 并使用」被服务端拒绝，而那句解释被前端的「这句话像不像内部报错」误伤掉，
+  // 人只看到一句「暂时无法完成操作」，对着一个怎么点都不动的按钮。
+  //
+  // ⚠️ **U21 把被拒绝的那条规则本身改掉了**：瓶 / 罐 / 箱这类计件单位现在就是合法的
+  // 基础单位（可乐按箱入账不该被要求折成 ml）。所以这一段的三条断言跟着翻了方向
+  // ——验的不再是「拦得住、解释得清」，而是**填得上、选得到、点得动**：
+  //   ① 服务端直接收下 `base_unit: '箱'`，并归一成 `case`；
+  //   ② 表单**预填**上 `case`（不再留空，也不再有那句「箱用不了」的说明）；
+  //   ③ 单位目录里**有** case / bottle，而且 `each` / `lb` 照旧在；
+  //   ④ 不改这一格直接点「新建并使用」→ **真的成了**，一条红字都不剩。
+  // ⚠️ ④ 仍然是最重要的那条：少了它就只是「界面好看了但还是点不动」。
+  const packUnit = seedInvoice({
+    amounts: ['35'], quantities: ['1'], prices: ['35'], total: '35',
+    descriptions: ['响铃卷'],
+  })
+  const packLine = (await api(`/api/invoices/${packUnit}`)).lines[0]
+  await api(`/api/invoices/${packUnit}/lines/${packLine.id}`, json('PATCH', {
+    description: '响铃卷', quantity: '1', unit_price: '35', line_amount: '35',
+    purchase_unit: '箱', purchase_date: '2026-09-21',
+  }))
+  // ① 服务端收下「箱」并归一成 `case`。⚠️ 名字和这张单上那个商品**刻意不同**：
+  // 同名会被下面那一下当成「已有食材」直接复用，于是 ②③④ 什么都验不到。
+  const packAccept = await fetch(`http://127.0.0.1:${API}/api/food-items`, json('POST', {
+    name: 'Pack Unit Probe', name_zh: null, specification: null,
+    category_id: (await api('/api/categories')).items[0].id, base_unit: '箱',
+  }))
+  findings.pack_unit_accepted = { status: packAccept.status,
+    base_unit: (await packAccept.json()).base_unit ?? '' }
+  assert(findings.pack_unit_accepted.status === 201
+    && findings.pack_unit_accepted.base_unit === 'case',
+    `服务端要收下「箱」并归一成 case：${JSON.stringify(findings.pack_unit_accepted)}`)
+
+  await cdp.eval(`location.href='http://127.0.0.1:${WEB}/?view=review&invoice=${packUnit}'`)
+  await waitUntil(async () => (await cdp.eval(
+    `document.body.innerText`)).includes('入账并完成'), '回到这张单')
+  await cdp.eval(clickByText('入账并完成', '.page-finish button,.page-finish uni-button'))
+  await waitUntil(async () => (await cdp.eval(
+    `!!document.querySelector('.intake-page .create-toggle')`)), '食材页')
+  await cdp.eval(`document.querySelector('.intake-page .create-toggle').click()`)
+  await waitUntil(async () => (await cdp.eval(
+    `!!document.querySelector('.create-form .unit-select .select-face')`)), '新建食材表单')
+  // ② ⚠️ 等的是**那一格填上了**：这一格一开始是空的（`openCreate` 先清空，单位目录
+  // 回来之后才按别名把原件上的「箱」归到 `case`），所以不能拿「空着」或「有没有那句
+  // 说明」当条件——第一次轮询就过了，验不到任何东西。
+  findings.pack_unit_form = await waitUntil(async () => {
+    const face = await cdp.eval(
+      `document.querySelector('.create-form .unit-select .select-face').textContent.trim()`)
+    return face.includes('case') ? { face, hint: await cdp.eval(
+      `document.querySelector('.create-form .unit-select .unit-hint')?.innerText.trim() ?? ''`) } : null
+  }, '原件上的「箱」预填成 case')
+  // 填上了就不该再有那句「这个写法认不出来」——它只留给真正认不出来的写法。
+  assert(findings.pack_unit_form.hint === '',
+    `「箱」既然填得上，就不该再解释它为什么填不上：${JSON.stringify(findings.pack_unit_form)}`)
+
+  await cdp.eval(`document.querySelector('.create-form .unit-select .select-face').click()`)
+  await waitUntil(async () => (await cdp.eval(
+    `!!document.querySelector('.create-form .unit-select .select-menu')`)), '单位目录展开')
+  findings.unit_options = await cdp.eval(
+    `[...document.querySelectorAll('.create-form .unit-select .select-option')]
+       .map((n)=>n.textContent.trim())`)
+  // ③ 计量单位和计件单位**都要在**：少了前者是回归，少了后者就是 U21 没落地
+  // ——后端认了「箱」而界面上选不到，等于什么都没改。
+  assert(findings.unit_options.includes('each') && findings.unit_options.includes('lb')
+    && findings.unit_options.includes('case') && findings.unit_options.includes('bottle'),
+    `单位目录要同时有计量单位和计件单位：${JSON.stringify(findings.unit_options)}`)
+
+  await cdp.eval(`document.querySelector('.create-form .unit-select .select-face').click()`)
+  await cdp.eval(`document.querySelector('.create-form .category-select .select-face').click()`)
+  await waitUntil(async () => (await cdp.eval(
+    `!!document.querySelector('.create-form .category-select .select-menu')`)), '分类展开')
+  await cdp.eval(`document.querySelector('.create-form .category-select .select-option').click()`)
+  await cdp.eval(clickByText('新建并使用', '.create-form button,.create-form uni-button'))
+  // ④ **不改那一格**（就用预填的 `case`）点下去，这一下真的成了：不再是一句
+  // 「暂时无法完成操作」，也不用人先去想一箱折合多少。
+  findings.pack_unit_created = await waitUntil(async () => {
+    const current = await api(`/api/invoices/${packUnit}/food-item-intake`)
+    return current.ready_line_count === 1 ? {
+      ready: current.ready_line_count,
+      error: await cdp.eval(
+        `document.querySelector('.intake-page .field-error')?.textContent.trim() ?? ''`)
+    } : null
+  }, '按目录选了单位之后新建成功')
+  assert(findings.pack_unit_created.error === '',
+    `建成了就不该还挂着一条红字：${JSON.stringify(findings.pack_unit_created)}`)
+
+  // --- U20：「新建并使用」失败时，话要落在那个按钮旁边 ---------------------
+  //
+  // 2026-12-07 用户实跑：一张单上两个新商品，两个都填了，结果只入库了一项。
+  // 原因是这一下的错误只写在**页顶**，而表单展开之后按钮在屏幕中间、页顶早滚出了
+  // 视口（实测错误框 top = -87，按钮 top = 611）——人点下去什么都没看见，表单还开着、
+  // 字也还在，他当成建好了，接着去点「入库这 N 行」，只进去了另一条。
+  await cdp.eval(`document.querySelector('.intake-page .create-toggle').click()`)
+  await waitUntil(async () => (await cdp.eval(
+    `!!document.querySelector('.create-form .unit-select .select-face')`)), '表单重新展开')
+  await cdp.eval(clickByText('新建并使用', '.create-form button,.create-form uni-button'))
+  findings.create_error_near_button = await waitUntil(async () => await cdp.eval(`(() => {
+    const error = document.querySelector('.create-form .field-error')
+    if (!error) return null
+    const button = [...document.querySelectorAll('.create-form button,.create-form uni-button')]
+      .find((node) => node.textContent.includes('新建并使用'))
+    const box = error.getBoundingClientRect()
+    return { message: error.textContent.trim(),
+      visible: box.bottom > 0 && box.top < window.innerHeight,
+      belowButton: box.top >= button.getBoundingClientRect().top }
+  })()`), '失败的那一下要在按钮旁边说话')
+  assert(findings.create_error_near_button.visible
+    && findings.create_error_near_button.belowButton,
+    `错误要落在「新建并使用」旁边：${JSON.stringify(findings.create_error_near_button)}`)
+  // ⚠️ 顺带钉住「它不再只写在页顶」：页顶那一条是给 assign / book 用的，这一下不该
+  // 污染它——不验这条的话，一个两边都写的实现照样能过上面那条，而人会看见两遍。
+  findings.create_error_not_at_top = await cdp.eval(
+    `document.querySelector('.intake-page > .field-error')?.textContent.trim() ?? ''`)
+  assert(findings.create_error_not_at_top === '',
+    `页顶不该跟着再说一遍：${JSON.stringify(findings.create_error_not_at_top)}`)
 
   console.log(JSON.stringify({ passed: true, ...findings }, null, 2))
 } finally {

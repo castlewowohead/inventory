@@ -477,6 +477,110 @@ def test_release_never_overwrites_a_value_a_person_typed(
     assert {cell.line_no for cell in check.released} == {1, 3}
 
 
+def test_a_row_with_no_printed_unit_price_gets_one_from_the_amount(
+    invoice_service: InvoiceService, migrated_database: Database
+) -> None:
+    """R01 第 1 行的形状：纸上只印了金额，数量是 1，单价那一格是空的。
+
+    真发票一般单价与数量都印；没印单价的那种多半是数量为 1，让人把金额再敲一遍
+    是白敲。⚠️ 它只是**候选**——`unit_price` 本身仍然是空的，要人在界面上点过
+    「此数据正确」才落进草稿，所以进价格历史的单价仍然每一个都是人点头过的。
+    """
+    invoice_id = handwritten_invoice(
+        migrated_database, amounts=["60", "35", "23.99"], total="118.99"
+    )
+    first = next(
+        line for line in invoice_service.get_invoice(invoice_id).lines if line.line_no == 1
+    )
+    invoice_service.update_line(invoice_id, first.id, quantity="1", line_amount="60.00")
+
+    line = next(
+        item for item in invoice_service.get_invoice(invoice_id).lines if item.line_no == 1
+    )
+    assert line.unit_price is None
+    assert line.unit_price_from_amount == Decimal("60")
+
+
+def test_the_derived_unit_price_divides_by_the_quantity_not_just_by_one(
+    invoice_service: InvoiceService, migrated_database: Database
+) -> None:
+    """数量不是 1 也照算，只要除得尽：R01 第 2 行是 `10 罐 × 3.50 = 35`。"""
+    invoice_id = handwritten_invoice(
+        migrated_database, amounts=["60", "35", "23.99"], total="118.99"
+    )
+    second = next(
+        line for line in invoice_service.get_invoice(invoice_id).lines if line.line_no == 2
+    )
+    invoice_service.update_line(invoice_id, second.id, quantity="10", line_amount="35.00")
+
+    line = next(
+        item for item in invoice_service.get_invoice(invoice_id).lines if item.line_no == 2
+    )
+    assert line.unit_price_from_amount == Decimal("3.5")
+
+
+def test_a_unit_price_that_does_not_divide_evenly_is_not_offered(
+    invoice_service: InvoiceService, migrated_database: Database
+) -> None:
+    """⚠️ 除不尽就不给，**而且不留容差**。
+
+    `60 ÷ 7 = 8.5714…`，量化到 4 位再乘回 7 是 `59.9998`。按容差判会把它放过去
+    （四舍五入到分正好是 `60.00`），于是系统亲手造出一行「数量 × 单价 ≠ 金额」
+    ——那正是 U14 要当场喊出来的那种错。宁可让人自己填。
+    """
+    invoice_id = handwritten_invoice(
+        migrated_database, amounts=["60", "35", "23.99"], total="118.99"
+    )
+    first = next(
+        line for line in invoice_service.get_invoice(invoice_id).lines if line.line_no == 1
+    )
+    invoice_service.update_line(invoice_id, first.id, quantity="7", line_amount="60.00")
+
+    line = next(
+        item for item in invoice_service.get_invoice(invoice_id).lines if item.line_no == 1
+    )
+    assert line.unit_price_from_amount is None
+
+
+def test_no_derived_unit_price_when_the_row_already_has_one(
+    invoice_service: InvoiceService, migrated_database: Database
+) -> None:
+    """已经有单价就不再给候选——它是填空的，不是拿算出来的值去盖人填的值。"""
+    invoice_id = handwritten_invoice(
+        migrated_database, amounts=["60", "35", "23.99"], total="118.99"
+    )
+    first = next(
+        line for line in invoice_service.get_invoice(invoice_id).lines if line.line_no == 1
+    )
+    invoice_service.update_line(
+        invoice_id, first.id, quantity="1", unit_price="60.00", line_amount="60.00"
+    )
+
+    line = next(
+        item for item in invoice_service.get_invoice(invoice_id).lines if item.line_no == 1
+    )
+    assert line.unit_price_from_amount is None
+
+
+def test_a_row_still_waiting_for_its_quantity_gets_no_derived_unit_price(
+    invoice_service: InvoiceService, migrated_database: Database
+) -> None:
+    """只有金额、数量还空着就算不出单价——`金额 ÷ 数量` 要两个数都在。"""
+    invoice_id = handwritten_invoice(
+        migrated_database, amounts=["60", "35", "23.99"], total="118.99"
+    )
+    first = next(
+        line for line in invoice_service.get_invoice(invoice_id).lines if line.line_no == 1
+    )
+    invoice_service.update_line(invoice_id, first.id, line_amount="60.00")
+
+    line = next(
+        item for item in invoice_service.get_invoice(invoice_id).lines if item.line_no == 1
+    )
+    assert line.quantity is None
+    assert line.unit_price_from_amount is None
+
+
 def test_skipped_lines_leave_the_page_check(
     invoice_service: InvoiceService, migrated_database: Database
 ) -> None:
@@ -867,6 +971,23 @@ def test_data_settled_but_not_booked_is_derived_not_stored(
         stored = session.get(InvoiceModel, invoice_id)
         assert [row.status for row in stored.lines] == ["pending"]
         assert all(not row.purchases for row in stored.lines)
+
+
+def test_food_item_intake_suggests_separate_names_for_bilingual_description(
+    invoice_service: InvoiceService, migrated_database: Database,
+) -> None:
+    from src.api.schemas.invoicing import food_item_intake_entry_payload
+
+    invoice_id = handwritten_invoice(migrated_database, amounts=["60"], total="60")
+    line = invoice_service.get_invoice(invoice_id).lines[0]
+    raw = "白魚丸(散裝)(*8BT551) *White Fish Ball"
+    complete_line(invoice_service, invoice_id, line, description=raw)
+
+    entry = invoice_service.food_item_intake([invoice_id]).entries[0]
+    payload = food_item_intake_entry_payload(entry)
+    assert payload["description"] == raw
+    assert payload["suggested_name"] == "White Fish Ball"
+    assert payload["suggested_name_zh"] == "白魚丸散裝"
 
 
 def test_an_exact_hit_in_the_purchase_history_books_without_asking_anyone(

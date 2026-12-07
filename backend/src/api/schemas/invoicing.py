@@ -151,6 +151,15 @@ def invoice_line_payload(view: InvoiceLineView) -> dict[str, Any]:
             ),
             "tolerance": format_money(view.amount_check.tolerance),
         },
+        # 2026-12-07：纸上没印单价时 `金额 ÷ 数量` 算出来的**候选**（除得尽才有，
+        # 见 `_unit_price_from_amount`）。⚠️ 它和上面那些不同——**纸面上没有这个
+        # 数**，所以界面只把它摆成灰字候选，人点过「此数据正确」才进草稿。
+        # 除法同样在这里做完，理由与 `amount_check` 那条一样。
+        "unit_price_from_amount": (
+            format_money(view.unit_price_from_amount)
+            if view.unit_price_from_amount is not None
+            else None
+        ),
         "match_candidates": [
             match_candidate_payload(candidate) for candidate in view.match_candidates
         ],
@@ -294,6 +303,8 @@ def food_item_intake_entry_payload(entry: FoodItemIntakeEntry) -> dict[str, Any]
     return {
         "description": entry.description,
         "description_normalized": entry.description_normalized,
+        "suggested_name": entry.suggested_name,
+        "suggested_name_zh": entry.suggested_name_zh,
         "line_count": entry.line_count,
         "invoice_ids": list(entry.invoice_ids),
         "line_ids": list(entry.line_ids),

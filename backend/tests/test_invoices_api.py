@@ -71,7 +71,10 @@ def test_numbers_are_strings_and_unreadable_values_are_null(
     assert first["line_amount"] == "60.00"
     assert second["unit_price"] is None
     assert second["raw_fields"]["fields"]["unit_price"]["status"] == "unreadable"
-    assert second["missing_fields"] == ["unit_price", "food_item_id"]
+    # ⚠️ U21 之后这里**只剩单价**。第 2 行的单位是 `case`，原先 10.C 不给它建食材
+    # （包装单位当不了基础单位），于是 `food_item_id` 也算一格要人填；现在按纸面
+    # 那个单位建得出来，要人填的就真的只有那一格了。
+    assert second["missing_fields"] == ["unit_price"]
 
 
 def test_upload_without_files_is_rejected(migrated_client: FlaskClient) -> None:
@@ -646,9 +649,19 @@ def test_first_purchase_creates_food_item_from_line_unit(migrated_client: FlaskC
     assert item["base_unit"] == "lb"
 
 
-def test_first_purchase_with_case_keeps_original_unit_without_inventing_a_price(
+def test_first_purchase_with_case_prices_per_case_and_says_what_is_missing(
     migrated_client: FlaskClient,
 ) -> None:
+    """⚠️ **这一条在 U21 翻了**：按箱计量、按箱入账，现在**算得出价格**。
+
+    原来的断言是 `pending_pack_spec`——这条食材一个价格都没有，要等有人填一条
+    「1 箱 = 多少 lb」。对可乐这类商品那条箱规是个纸面上没有的数，于是这条食材
+    永远停在「暂无数据」，而老板心里早就有「一箱多少钱」这个数了。
+
+    ⚠️ 代价没有被藏起来，而是跟着同一个响应发出去：`notes` 里说明一箱里装多少
+    没有登记，所以供应商改了包装规格的话每箱的价格看起来不会变。
+    这与本模块「不可比的数据不静默混算、数出来摆在同一个响应里」是同一条。
+    """
     payload = post_invoice(migrated_client)
     line_id = payload["lines"][0]["id"]
     migrated_client.patch(
@@ -666,7 +679,10 @@ def test_first_purchase_with_case_keeps_original_unit_without_inventing_a_price(
     assert item["base_unit"] == "case"
     history = migrated_client.get(f"/api/prices/food-items/{item['id']}/history")
     assert history.status_code == 200
-    assert history.get_json()["items"][0]["conversion"]["status"] == "pending_pack_spec"
+    body = history.get_json()
+    assert body["items"][0]["conversion"]["status"] == "available"
+    assert body["items"][0]["conversion"]["normalized_unit_price"] is not None
+    assert any("装多少没有登记" in note for note in body["notes"])
 
 
 def test_delete_confirmed_invoice_requires_matching_line_ids(migrated_client: FlaskClient) -> None:

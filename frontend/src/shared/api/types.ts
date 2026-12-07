@@ -322,6 +322,14 @@ export interface InvoiceLine {
     difference: DecimalText
     tolerance: string
   }
+  /**
+   * 纸上没印单价时，服务端用 `金额 ÷ 数量` 算出来的单价**候选**（除得尽才有）。
+   *
+   * ⚠️ 它和 `page_check.released` 不是一回事：那些是**纸面读数**，直接进草稿；
+   * 这个数**纸面上没有**，所以界面只把它摆成灰字候选，人点过「此数据正确」
+   * 才落进草稿。进价格历史的单价仍然每一个都是人点头过的。
+   */
+  unit_price_from_amount: DecimalText
   match_candidates: MatchCandidate[]
   food_item_match: {
     reason: string
@@ -438,6 +446,9 @@ export interface PurchaseDocHint {
 export interface FoodItemIntakeEntry {
   description: string
   description_normalized: string
+  /** 与自动建食材共用的名称拆分结果；仅用于新建表单预填。 */
+  suggested_name: string
+  suggested_name_zh: string | null
   /** 这一批里有几行写着这句话。点一下，它们一起挂上。 */
   line_count: number
   invoice_ids: number[]
@@ -560,7 +571,19 @@ export interface ItemList<T> {
 
 export interface PriceUnits {
   volume_system: string
-  dimensions: Array<{ name: string; units: Array<{ unit: string; per_reference_unit: string }> }>
+  /**
+   * `label` 是分组的中文显示名，`aliases` 是原件上可能出现的写法（`箱` / `CS` →
+   * `case`）。两者都由服务端给（U21）：这一格在食材库表单与入库前那一页上各有
+   * 一个，前端各翻译一份、各认一遍中文写法的后果是同一个单位在两页上表现不同。
+   *
+   * ⚠️ `per_reference_unit` 对**计件单位是 null**：一瓶等于多少不是单位体系能
+   * 回答的问题，摆一个 1 在那里会让人读成「1 瓶 = 1 个」。
+   */
+  dimensions: Array<{
+    name: string
+    label: string
+    units: Array<{ unit: string; per_reference_unit: string | null; aliases: string[] }>
+  }>
   packaging_units: string[]
   rules: string[]
 }

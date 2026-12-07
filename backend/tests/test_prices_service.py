@@ -128,6 +128,139 @@ def gram_item(ingredient_service: IngredientService) -> FoodItemView:
     )
 
 
+@pytest.fixture
+def bottle_item(ingredient_service: IngredientService) -> FoodItemView:
+    """按「瓶」计量的食材：可乐。U21 之前这条食材**建不出来**。"""
+    return ingredient_service.create_food_item(
+        name="Coca-Cola 355ml", name_zh="可乐", category_id=1,
+        specification="355ml x 24", base_unit="瓶",
+    )
+
+
+# --- U21 按件计量的商品（2026-12-07 用户反馈） -------------------------------
+#
+# 用户原话：「现在食材库里的食材不能用瓶、箱做单位，这个设计要改。如果遇到比如说
+# 可乐这种商品入账，肯定不能用 ml 来做计算」。
+#
+# 下面四条是那句话的全部落点，按「这一条挡住的是哪种失败」排：买瓶、买箱、
+# 两种混着买、以及**不能因此放过去的那一条**。
+
+
+def test_u21_a_bottle_item_prices_per_bottle(
+    price_service: PriceService, purchase_service: PurchaseService, bottle_item
+) -> None:
+    """买 24 瓶 $28.80 → $1.20/瓶。
+
+    ⚠️ 这一条之前的样子不是「算错」，是**这条食材建不出来**：基础单位只能填 ml，
+    于是老板得先自己算出一箱 8520 ml，而算出来之后看到的价格是 `$0.0034/ml`。
+    """
+    record(purchase_service, bottle_item, quantity="24", purchase_unit="瓶",
+           unit_price="1.20", line_amount="28.80")
+
+    report = price_service.price_history(bottle_item.id)
+
+    assert report.base_unit == "bottle"
+    row = report.items[0]
+    assert row.conversion.status == CONVERSION_AVAILABLE
+    assert row.conversion.base_quantity == Decimal("24.0000")
+    assert row.conversion.normalized_unit_price == Decimal("1.2000")
+
+
+def test_u21_a_case_purchase_prices_per_bottle_once_the_pack_spec_exists(
+    price_service: PriceService, purchase_service: PurchaseService, bottle_item
+) -> None:
+    """买 2 箱 $57.60，一箱 24 瓶 → $1.20/瓶。
+
+    ⚠️ **这是放开计件单位真正换来的东西**：「1 箱 = 24 瓶」以前**写不进箱规**
+    （内部单位必须是计量单位），所以可乐只能写成「1 箱 = 8520 ml」——一个纸面上
+    没有、要老板自己乘出来的数。现在这句话是他从箱子上读得出来的。
+    """
+    price_service.save_pack_spec(
+        food_item_id=bottle_item.id, purchase_unit="箱",
+        pack_size="24", pack_unit="瓶", spec_text="355ml x 24",
+    )
+    record(purchase_service, bottle_item, quantity="2", purchase_unit="箱",
+           unit_price="28.80", line_amount="57.60")
+
+    report = price_service.price_history(bottle_item.id)
+    row = report.items[0]
+
+    assert row.conversion.status == CONVERSION_AVAILABLE
+    assert row.conversion.base_quantity == Decimal("48.0000")
+    assert row.conversion.normalized_unit_price == Decimal("1.2000")
+
+
+def test_u21_buying_by_the_case_and_by_the_bottle_lands_in_one_average(
+    price_service: PriceService, purchase_service: PurchaseService, bottle_item
+) -> None:
+    """同一条食材上「2 箱」与「24 瓶」要进同一个均价。
+
+    ⚠️ 这一条挡的是最贵的那种失败：两种买法各自都算得出价格，但落在**不同的
+    单位**上，于是均价是两个不可比的数平均出来的——不报错，而且看起来完全正常。
+    48 瓶 × $1.20 + 24 瓶 × $1.50 = $93.60 / 72 瓶 = $1.30/瓶。
+    """
+    price_service.save_pack_spec(
+        food_item_id=bottle_item.id, purchase_unit="箱",
+        pack_size="24", pack_unit="瓶",
+    )
+    record(purchase_service, bottle_item, quantity="2", purchase_unit="箱",
+           unit_price="28.80", line_amount="57.60")
+    record(purchase_service, bottle_item, quantity="24", purchase_unit="瓶",
+           unit_price="1.50", line_amount="36.00")
+
+    report = price_service.monthly_prices(bottle_item.id, months=1)
+    current = report.comparison.current
+
+    assert report.base_unit == "bottle"
+    assert current.purchase_count == 2
+    assert current.total_base_quantity == Decimal("72.0000")
+    assert current.weighted_average_unit_price == Decimal("1.3000")
+
+
+def test_u21_a_case_base_unit_prices_per_case_and_says_what_it_cannot_see(
+    price_service: PriceService,
+    purchase_service: PurchaseService,
+    ingredient_service: IngredientService,
+) -> None:
+    """基础单位就是「箱」时按箱比价，**而且响应里说明看不见什么**。
+
+    ⚠️ 这一条是放开计件单位的**代价**，不是它的好处。按箱比价的食材，供应商把
+    一箱从 24 瓶改成 12 瓶时 `$/箱` 看起来一点没涨——而那正是这个应用唯一要抓的
+    事。所以它跟着同一个响应一起说出来，口径与本模块第 3、7 条一致：不可比的
+    东西不静默混算，**数出来摆在同一个响应里**。
+    """
+    item = ingredient_service.create_food_item(
+        name="Sprite Case", name_zh="雪碧整箱", category_id=1, base_unit="箱"
+    )
+    record(purchase_service, item, quantity="20", purchase_unit="箱",
+           unit_price="26.00", line_amount="520.00")
+
+    report = price_service.price_history(item.id)
+
+    assert report.base_unit == "case"
+    assert report.items[0].conversion.status == CONVERSION_AVAILABLE
+    assert report.items[0].conversion.normalized_unit_price == Decimal("26.0000")
+    assert any("装多少没有登记" in note for note in report.notes)
+
+
+def test_u21_a_pack_spec_cannot_define_a_unit_in_terms_of_itself(
+    price_service: PriceService, bottle_item
+) -> None:
+    """「1 箱 = 6 箱」仍然拦住——放开的是计件单位，不是循环定义。
+
+    ⚠️ 这条防护原先靠「内部单位不能是包装单位」实现，那道闸门同时挡掉了
+    「1 箱 = 24 瓶」。现在按**同一个 token**拦，拦得准确得多：它只挡真正算不出
+    任何东西的那一种。
+    """
+    with pytest.raises(ValidationError) as caught:
+        price_service.save_pack_spec(
+            food_item_id=bottle_item.id, purchase_unit="箱",
+            pack_size="6", pack_unit="箱",
+        )
+
+    assert caught.value.details["field"] == "pack_unit"
+
+
 # --- 09.10 验收算例 ---------------------------------------------------------
 
 
@@ -1223,14 +1356,33 @@ def test_units_catalog_states_the_volume_system_and_the_two_refusals() -> None:
         "jar",
         "pack",
     ]
-    # ⚠️ `cup` 在包装单位里而**不在** mass/volume/count 任何一个量纲里。
+    # ⚠️ `cup` 在 `package` 那一组里，**不在** mass/volume/count 任何一个里。
     # 1 US cup = 236.588 mL 是真的，但单据上的「48 cups 酸奶」指 48 个杯装，
     # 不是 48 杯容积；差的正好是一杯装里有多少，而那是箱规要回答的问题。
-    all_units = {
-        entry["unit"]
+    #
+    # ⚠️ U21 改的是它**在不在这份目录里**：原先计件单位一个都不发出去，于是
+    # 基础单位那一格（U19 之后只从这份目录里选）永远选不到「瓶」。
+    by_dimension = {
+        dimension["name"]: {entry["unit"] for entry in dimension["units"]}
+        for dimension in catalog["dimensions"]
+    }
+    assert "cup" in by_dimension["package"] and "can" in by_dimension["package"]
+    assert "cup" not in by_dimension["volume"]
+    assert set(by_dimension["package"]) == set(catalog["packaging_units"])
+    # 计件单位**不带系数**：摆一个 1 在那里会让人读成「1 瓶 = 1 个」。
+    assert all(
+        entry["per_reference_unit"] is None
+        for entry in next(
+            d for d in catalog["dimensions"] if d["name"] == "package"
+        )["units"]
+    )
+    # 原件上的写法要跟着发出去，否则界面拿「箱」对不上 `case`，那一格永远空着。
+    aliases = {
+        alias
         for dimension in catalog["dimensions"]
         for entry in dimension["units"]
+        for alias in entry["aliases"]
     }
-    assert "cup" not in all_units and "can" not in all_units
+    assert {"箱", "瓶", "lbs"} <= aliases
     assert any("密度" in rule for rule in catalog["rules"])
     assert any("箱规" in rule for rule in catalog["rules"])

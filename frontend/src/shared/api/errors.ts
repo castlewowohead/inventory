@@ -33,12 +33,25 @@ const fieldNames: Record<string, string> = {
   confirmed_line_ids: '已入账明细', pack_size: '包装数量', pack_unit: '包装单位'
 }
 
+/**
+ * 单位目录里唯一一个带下划线的 token（`fl oz` 的规范写法）。
+ *
+ * ⚠️ 它是**给人看的**，不是内部字段名：后端拒绝一个包装单位时会把可选的基础单位
+ * 全列出来（「请选择基础单位（lb, oz, g, kg, gallon, qt, pt, fl_oz, l, ml, each,
+ * dozen）」），下面那条「这句话像不像内部报错」的判断会被这一个 token 绊倒，
+ * 于是整句写得明明白白的解释被换成「暂时无法完成操作」——人拿着一句什么都没说的
+ * 话，对着一个永远点不动的按钮（2026-12-07 实跑撞到的就是这一下）。
+ * 所以判断之前先把它摘掉。
+ */
+const USER_FACING_TOKENS = /\bfl_oz\b/g
+
 /** The API may return useful validation details with internal field names. */
 export function userMessage(message: string): string {
   const translated = message
     .replace(/\b(?:purchase_date|invoice_date|source_name|invoice_number|invoice_total|quantity|purchase_unit|unit_price|line_amount|food_item_id|category_id|base_unit|name_zh|line_kind|currency|date_from|date_to|header_row|threshold_percent|source_ids|confirmed_line_ids|pack_size|pack_unit)\b/g, (key) => fieldNames[key])
     .replace(/\bnull\b/g, '留空')
-  if (/\/api\/|\b(?:GET|POST|PATCH|DELETE|HTTP|Flask|JSON)\b|\b[a-z]+_[a-z_]+\b/.test(translated)) {
+  const probe = translated.replace(USER_FACING_TOKENS, '')
+  if (/\/api\/|\b(?:GET|POST|PATCH|DELETE|HTTP|Flask|JSON)\b|\b[a-z]+_[a-z_]+\b/.test(probe)) {
     return '暂时无法完成操作，请检查填写的内容后重试。'
   }
   return translated

@@ -696,7 +696,7 @@ def test_reparsing_a_page_that_was_never_recognised_is_a_conflict(
     _, items = ingest(intake_ingest_service, intake_service, "scan.jpg", jpeg_bytes())
     intake_service.classify_item(items[0], source_name="Costco Wholesale")
 
-    with pytest.raises(ConflictError, match="还没有保存下来的识别原文"):
+    with pytest.raises(ConflictError, match="这张卡片还没读过"):
         stub_recognition.reparse_date(items[0])
 
 

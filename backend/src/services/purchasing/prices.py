@@ -78,6 +78,10 @@ from src.repositories.purchasing.prices import (
 )
 from src.repositories.purchasing.purchases import PurchaseRepository
 from src.services.catalog.ingredients import (
+    BASE_UNITS,
+    BASE_UNIT_SYNONYMS,
+    COUNTABLE_PACKAGE_UNITS,
+    PACKAGING_UNIT_SYNONYMS,
     DEFAULT_LIMIT,
     MAX_LIMIT,
     FoodItemView,
@@ -93,17 +97,20 @@ from src.services.purchasing.purchases import (
 from src.services.catalog.units import (
     CALCULATION_PRECISION,
     DIMENSIONS,
+    DIMENSION_LABELS,
+    PACKAGE_DIMENSION_PREFIX,
     PACKAGING_UNIT_TOKENS,
     UNIT_FACTORS,
     VOLUME_SYSTEM,
     UnitError,
+    canonical_base_unit,
     canonical_packaging_unit,
     canonical_unit,
     convert,
     dimension_of,
     find_pack_spec_in_description,
     is_packaging_unit,
-    require_measurement_unit,
+    require_base_unit,
     units_of_dimension,
 )
 from src.services.shared.validation import (
@@ -684,7 +691,17 @@ class PriceService:
         size = parse_decimal(
             pack_size, field="pack_size", scale=PACK_SIZE_SCALE, allow_zero=False
         )
-        inner_unit = require_measurement_unit(pack_unit, field="pack_unit")
+        inner_unit = require_base_unit(pack_unit, field="pack_unit")
+        # 「1 箱 = 6 箱」这种循环定义要拦，但拦的是**同一个 token**，不是「内部单位
+        # 是个包装单位」（U21）。原先那道闸门按后者拦，于是「1 箱 = 24 瓶」——箱规
+        # 这张表最该装的那句话——写不进来，可乐只能写成「1 箱 = 8520 ml」。
+        if inner_unit == unit_token:
+            raise ValidationError(
+                f"「1 {unit_token} = {{N}} {unit_token}」是循环定义，算不出任何价格："
+                "请写明一" + unit_token + "里装的是多少个**别的**单位"
+                "（例如「1 case = 24 bottle」或「1 case = 30 lb」）。",
+                details={"field": "pack_unit", "purchase_unit": unit_token},
+            )
         clean_source = optional_text(
             source_name, field="source_name", max_length=SOURCE_NAME_MAX_LENGTH
         )
@@ -923,7 +940,9 @@ class PriceService:
                 convertible_count=counts[CONVERSION_AVAILABLE],
                 excluded=excluded,
                 available_currencies=available,
-                notes=self._notes(excluded, extra=()),
+                notes=self._notes(
+                    excluded, extra=self._package_unit_notes(food_item.base_unit)
+                ),
             )
 
     # --- 月度加权均价与期间比较 ---
@@ -990,7 +1009,8 @@ class PriceService:
             )
             notes = self._notes(
                 excluded,
-                extra=self._period_notes(comparison),
+                extra=self._period_notes(comparison)
+                + self._package_unit_notes(food_item.base_unit),
             )
             return MonthlyPriceReport(
                 food_item=FoodItemView.of(food_item),
@@ -1058,7 +1078,11 @@ class PriceService:
                 comparison=comparison,
                 excluded=excluded,
                 available_currencies=available,
-                notes=self._notes(excluded, extra=self._period_notes(comparison)),
+                notes=self._notes(
+                    excluded,
+                    extra=self._period_notes(comparison)
+                    + self._package_unit_notes(food_item.base_unit),
+                ),
             )
 
     # --- 来源比价 ---
@@ -1194,6 +1218,7 @@ class PriceService:
                         )
 
             extra_notes: list[str] = [
+                *self._package_unit_notes(food_item.base_unit),
                 "只保证基础计量单位可比；规格与品质要靠原始商品描述自己判断，"
                 "系统不会把不同食材放在一起比较。"
             ]
@@ -1402,29 +1427,64 @@ class PriceService:
 
     @staticmethod
     def units_catalog() -> dict[str, Any]:
-        """支持的单位、量纲与两条拒绝规则。纯静态，不查库。"""
+        """可选的单位、量纲与换算规则。纯静态，不查库。
+
+        这是**基础单位那一格的唯一数据源**：食材库的 `IngredientForm` 与入库前
+        那一页的「新建并使用」都从这里取（U19 定下「不让人手打」）。所以 U21 放开
+        计件单位之后，必须在这里**也**摆出来，否则后端认了、界面上选不到。
+
+        每个单位带一份 `aliases`（`箱` / `CS` / `cases` → `case`）：界面要拿原件上
+        的单位去预填这一格，而原件写的是「箱」。不给别名的话前端只能拿 token 做
+        字符串相等比较，于是中文写法一律对不上、这一格永远空着——U19 验收时留下
+        的正是这个尾巴。
+        """
+        aliases: dict[str, set[str]] = {token: {token} for token in BASE_UNITS}
+        for spelling, token in (*BASE_UNIT_SYNONYMS.items(), *PACKAGING_UNIT_SYNONYMS.items()):
+            if token in aliases:
+                aliases[token].add(spelling)
+
+        def unit_entry(token: str, *, factor: Decimal | None) -> dict[str, Any]:
+            return {
+                "unit": token,
+                "per_reference_unit": (
+                    format_decimal(factor) if factor is not None else None
+                ),
+                "aliases": sorted(aliases[token]),
+            }
+
         return {
             "volume_system": VOLUME_SYSTEM,
             "dimensions": [
+                *(
+                    {
+                        "name": dimension,
+                        "label": DIMENSION_LABELS[dimension],
+                        "units": [
+                            unit_entry(token, factor=UNIT_FACTORS[token][1])
+                            for token in units_of_dimension(dimension)
+                        ],
+                    }
+                    for dimension in DIMENSIONS
+                ),
+                # 计件单位（U21）。**没有 `per_reference_unit`**：一瓶等于多少不是
+                # 单位体系能回答的问题，摆一个 1 在那里会让人以为「1 瓶 = 1 个」。
                 {
-                    "name": dimension,
+                    "name": PACKAGE_DIMENSION_PREFIX,
+                    "label": DIMENSION_LABELS[PACKAGE_DIMENSION_PREFIX],
                     "units": [
-                        {
-                            "unit": token,
-                            "per_reference_unit": format_decimal(
-                                UNIT_FACTORS[token][1]
-                            ),
-                        }
-                        for token in units_of_dimension(dimension)
+                        unit_entry(token, factor=None)
+                        for token in sorted(COUNTABLE_PACKAGE_UNITS)
                     ],
-                }
-                for dimension in DIMENSIONS
+                },
             ],
             "packaging_units": sorted(PACKAGING_UNIT_TOKENS),
             "rules": [
                 "体积与重量之间不换算：没有密度，gallon 与 lb 不能互转。",
-                "包装单位（case / pack / box / carton / bag）必须先有一条箱规"
-                "说明「1 个包装单位 = 多少基础单位」才能算标准化价格。",
+                "按件计数的单位（bottle / can / case / pack…）可以当基础单位，"
+                "但它们之间以及和 lb / g / ml 之间都不自动换算：按箱计量、按箱入账"
+                "算得出价格；要把「箱」折成「瓶」或「磅」，得先有一条箱规。",
+                "箱规说明的是「1 个包装单位 = 多少另一个单位」，内部单位不能和它"
+                "自己相同（「1 箱 = 6 箱」算不出任何价格）。",
                 f"体积单位按{VOLUME_SYSTEM}制（1 gallon = 3.785411784 L）。",
             ],
         }
@@ -1445,6 +1505,15 @@ class PriceService:
         food_item = purchase.food_item
         assert food_item is not None  # 调用方只传有食材的采购行
         base_unit = food_item.base_unit
+
+        # ⚠️ **按什么计量就按什么入账时，这里一步都不用换**（U21）。
+        # 可乐按「箱」计量、单据上写的也是「20 箱」：20 箱就是 20 箱。这一条必须
+        # 排在包装单位那条分支**前面**，否则它会去找一条「1 箱 = 多少箱」的箱规
+        # ——那条箱规是循环定义，`save_pack_spec()` 根本不让存，于是这条食材永远
+        # 停在 `pending_pack_spec`，而它其实是这一页上最该算得出价格的那种。
+        same_unit = canonical_base_unit(purchase.purchase_unit)
+        if same_unit is not None and same_unit == base_unit:
+            return self._priced(purchase, base_unit, purchase.quantity, None, None)
 
         measurement = canonical_unit(purchase.purchase_unit)
         if measurement is not None:
@@ -1703,6 +1772,25 @@ class PriceService:
         if day.month == 12:
             return day.replace(year=day.year + 1, month=1, day=1)
         return day.replace(month=day.month + 1, day=1)
+
+    @staticmethod
+    def _package_unit_notes(base_unit: str) -> tuple[str, ...]:
+        """基础单位是计件单位时要跟着统计一起说的那句话（U21）。
+
+        ⚠️ **这句话是放开计件单位的代价本身，不是客套**。按「箱」比价的食材，
+        供应商把一箱从 24 瓶改成 12 瓶时 `$/箱` 看起来**一点没涨**——而那正是这个
+        应用唯一要抓的事。口径与本模块第 3、7 条一致：不可比的东西不静默混算，
+        **数出来、摆在同一个响应里**。
+        """
+        if base_unit not in PACKAGING_UNIT_TOKENS:
+            return ()
+        return (
+            f"这条食材按「{base_unit}」计量，所以标准化价格是每 {base_unit} 多少钱。"
+            f"⚠️ 一{base_unit}里装多少没有登记：供应商改了包装规格的话，"
+            f"每 {base_unit} 的价格看起来不会变。"
+            f"想按里面的东西比价，就补一条「1 {base_unit} = 多少……」的箱规，"
+            "并把基础单位改成那个单位。",
+        )
 
     @staticmethod
     def _notes(excluded: ExclusionSummary, *, extra: tuple[str, ...]) -> tuple[str, ...]:

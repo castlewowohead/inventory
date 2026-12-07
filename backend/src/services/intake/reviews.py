@@ -167,7 +167,7 @@ class IntakeReviewService:
                         "这一页已归档为「不是进货单」。要给它填表，请先撤销归档。",
                         details={"item_id": ident})
                 if item.version != version or item.handed_off_at is not None:
-                    raise ConflictError("内容版本或送审状态已变化，请刷新。", details={
+                    raise ConflictError("这一项刚被改过或已送去填表，请刷新后再试。", details={
                         "item_id": ident, "current_version": item.version})
                 if suggested_group is None and (not item.decided_purchase_date or not item.decided_source_name):
                     raise ConflictError("请先人工确认采购日期与商家，再送入审核。",
@@ -416,7 +416,7 @@ class IntakeReviewService:
                 if item is None or item.batch_file.batch_id != batch_id:
                     raise NotFoundError("内容不在这个批次中。", details={"item_id": ident})
                 if item.version != version:
-                    raise ConflictError("内容版本已变化，请刷新。", details={
+                    raise ConflictError("这一项刚被改过，请刷新后再试。", details={
                         "item_id": ident, "current_version": item.version})
                 if item.handed_off_at is None:
                     raise ConflictError("这一项还没有开始填表，不需要撤回。",
@@ -523,7 +523,7 @@ class IntakeReviewService:
                 if item is None or item.batch_file.batch_id != batch_id:
                     raise NotFoundError("内容不在这个批次中。", details={"item_id": ident})
                 if item.version != version:
-                    raise ConflictError("内容版本已变化，请刷新。", details={
+                    raise ConflictError("这一项刚被改过，请刷新后再试。", details={
                         "item_id": ident, "current_version": item.version})
                 if item.handed_off_at is None:
                     raise ConflictError("这一项还没有开始填表，不需要重新填写。",
@@ -649,7 +649,7 @@ class IntakeReviewService:
             for link in links:
                 item = link.item
                 if item.version != supplied[item.id]:
-                    raise ConflictError("内容版本已变化，请刷新后重试。", details={
+                    raise ConflictError("这一项刚被改过，请刷新后再试。", details={
                         "item_id": item.id, "current_version": item.version})
             old_header = {"purchase_date": invoice.invoice_date,
                           "source_name": invoice.source_name,
@@ -711,7 +711,7 @@ class IntakeReviewService:
                 raise ConflictError("草稿已有确认或已完成，请先走审核撤销与修订流程。")
             for ident, version in selected.items():
                 if by_id[ident].item.version != version:
-                    raise ConflictError("内容版本已变化，请刷新。", details={"item_id": ident})
+                    raise ConflictError("这一项刚被改过，请刷新后再试。", details={"item_id": ident})
             if target_invoice_id is None:
                 if set(selected) == set(by_id):
                     raise ValidationError("拆分须保留至少一个内容在原草稿。")

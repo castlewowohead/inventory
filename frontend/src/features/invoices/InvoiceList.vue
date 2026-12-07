@@ -699,7 +699,6 @@ defineExpose({ refresh: load, showCompleted })
     <view v-if="state === 'ready' && selected === 'pending' && batches.length" class="intake-folders">
       <view class="folders-heading">
         <text class="folders-title">还没整理完的上传任务 · {{ batchTotal }}</text>
-        <text class="muted folders-hint">一次上传是一个文件夹；点开进它的文件页</text>
       </view>
       <view class="icon-grid" aria-label="还没整理完的上传任务">
         <view v-for="batch in batches" :key="`batch-${batch.id}`" class="ui-card icon-card icon-folder" :data-batch-id="batch.id">
@@ -838,7 +837,6 @@ defineExpose({ refresh: load, showCompleted })
 .intake-folders { display: flex; flex-direction: column; gap: 10px; }
 .folders-heading { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; }
 .folders-title { color: var(--ink); font-size: 15px; font-weight: 700; }
-.folders-hint { font-size: 13px; }
 .folders-more { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; }
 .batch-notice { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; padding: 12px 16px; border-color: var(--green); background: #f3f8f3; color: var(--ink); font-size: 14px; line-height: 1.6; }
 .batch-notice > text { flex: 1 1 240px; min-width: 0; }

@@ -1206,7 +1206,7 @@ class IntakeService:
             if batch_file.batch_id != batch_id:
                 raise NotFoundError("内容不在这个批次中。", details={"item_id": item_id})
             if item.version != version:
-                raise ConflictError("内容版本已变化，请刷新。", details={"item_id": item_id, "current_version": item.version})
+                raise ConflictError("这一项刚被改过，请刷新后再试。", details={"item_id": item_id, "current_version": item.version})
             if item.handed_off_at is not None or IntakeReviewRepository(session).is_handed_off(item_id):
                 raise ConflictError("这张内容已经开始填表，请删除对应的整张单据。", details={"item_id": item_id})
             IntakeMoveRepository(session).forget_items([item_id])
@@ -1262,7 +1262,7 @@ class IntakeService:
                     )
                 if item.version != chosen["version"]:
                     raise ConflictError(
-                        "内容版本已变化，请刷新。",
+                        "这一项刚被改过，请刷新后再试。",
                         details={
                             "item_id": item.id,
                             "expected_version": chosen["version"],
@@ -1342,7 +1342,7 @@ class IntakeService:
                 raise NotFoundError("内容不在这个批次中。", details={"item_id": item_id})
             if item.version != version:
                 raise ConflictError(
-                    "内容版本已变化，请刷新。",
+                    "这一项刚被改过，请刷新后再试。",
                     details={"item_id": item_id, "current_version": item.version},
                 )
             if not_purchase and (
