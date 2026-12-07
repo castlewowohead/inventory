@@ -18,10 +18,11 @@ def candidate(field: str, value: str, *, raw: str | None = None,
 
 
 def item(file_id: int, raw: str, *dates: tuple[str, str], source: str = "Moy's Market",
-         decided_date: date | None = None):
+         decided_date: date | None = None, not_purchase: bool = False):
     return SimpleNamespace(
         batch_file_id=file_id, decided_purchase_date=decided_date,
         decided_source_name=None, decided_at=None,
+        not_purchase_at=object() if not_purchase else None,
         candidates=[candidate("source_name", source)] + [
             candidate("purchase_date", value, raw=raw, reading=reading)
             for value, reading in dates
@@ -75,3 +76,21 @@ def test_explicit_clear_keeps_a_paper_suggestion_in_pending():
     cleared.decided_at = object()
     projected = project_items([cleared])[0]
     assert (projected.purchase_date, projected.source_name, projected.suggested) == (None, None, False)
+
+
+def test_a_page_archived_as_not_a_purchase_leaves_the_projection_entirely():
+    """U01a：归档过的那一页不在任何一组里，也不把商家借给同一份文件的别的页。
+
+    ⚠️ 第二条是关键：外卖平台出餐单上印的是**本店自己的名字**，让它进
+    `file_sources` 就等于把本店名挂到同一份 PDF 的邻页上。
+    """
+    archived = item(1, "6/8/2026", ("2026-06-08", "mdy"),
+                    source="Ji Bei Chuan Noodles", not_purchase=True)
+    neighbour = SimpleNamespace(
+        batch_file_id=1, decided_purchase_date=None, decided_source_name=None,
+        decided_at=None, not_purchase_at=None, candidates=[])
+
+    projected = project_items([archived, neighbour])
+
+    assert [row.item for row in projected] == [neighbour]
+    assert projected[0].source_name is None

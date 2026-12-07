@@ -336,6 +336,7 @@ defineExpose({ reload: render })
         <button class="ui-button secondary small" :disabled="zoomIndex >= ZOOM_STEPS.length - 1" @click="changeZoom(1)">放大</button>
       </view>
       <button v-if="current && (!reviewPages || reviewPages.length === pageCount)" class="ui-button secondary small" @click="downloadCurrent">下载原件</button>
+      <slot name="actions" />
     </view>
 
     <scroll-view class="canvas" :class="{ fit: fitContent }" scroll-x :scroll-y="!fitContent"

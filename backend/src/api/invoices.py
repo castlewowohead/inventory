@@ -47,10 +47,12 @@ from __future__ import annotations
 
 import mimetypes
 
-from flask import Blueprint, Response, current_app, jsonify, request, send_file
+from flask import Blueprint, Request, Response, current_app, jsonify, request, send_file
 
 from src.api.schemas.invoicing import (
     confirm_outcome_payload,
+    confirm_result_payload,
+    food_item_intake_payload,
     invoice_line_payload,
     invoice_page_payload,
     invoice_payload,
@@ -59,6 +61,7 @@ from src.api.schemas.invoicing import (
 from src.api.schemas.request import (
     field,
     json_object,
+    optional_body_flag,
     query_bool,
     query_int,
     query_text,
@@ -114,6 +117,8 @@ UNCONFIRM_FIELDS = ("version", "reason")
 def service() -> InvoiceService:
     """按请求创建 Service。依赖全部来自应用工厂的注入，不读模块级全局量。"""
     return build_services(current_app)[0]
+
+
 
 
 def extraction() -> ExtractionService:
@@ -295,6 +300,124 @@ def complete_invoice(invoice_id: int) -> tuple[Response, int]:
                     f"跳过 {reconciliation.skipped_count} 行，"
                     f"共 {len(view.files)} 个原始文件。"
                 ),
+                "invoice": invoice_payload(view),
+            }
+        ),
+        200,
+    )
+
+
+@invoices_bp.post("/invoices/<int:invoice_id>/not-purchase")
+def mark_not_purchase(invoice_id: int) -> tuple[Response, int]:
+    """「这不是进货单」：一下归档整张单据（U01a）。
+
+    不建草稿、不写采购记录、不要求逐行写跳过原因；原件、草稿行与整理页上的那几页
+    一个字都不删，可以撤销（`DELETE` 同一条路径）。已经入账的行会被 409 挡住，
+    消息里说得出下一步。**零模型调用**：它不依赖 U01b 那句提示。
+    """
+    view = service().mark_not_purchase(invoice_id)
+    return (
+        jsonify(
+            {
+                "status": "not_purchase",
+                "message": "已归档为「不是进货单」。原件与已填的内容都留着，可以撤销。",
+                "invoice": invoice_payload(view),
+            }
+        ),
+        200,
+    )
+
+
+@invoices_bp.delete("/invoices/<int:invoice_id>/not-purchase")
+def clear_not_purchase(invoice_id: int) -> tuple[Response, int]:
+    """撤销归档。单据与整理页上的那几页一起回到原来的样子。"""
+    view = service().clear_not_purchase(invoice_id)
+    return (
+        jsonify(
+            {
+                "status": "restored",
+                "message": "已撤销归档，这张单据回到原来的状态。",
+                "invoice": invoice_payload(view),
+            }
+        ),
+        200,
+    )
+
+
+@invoices_bp.get("/invoices/<int:invoice_id>/food-item-intake")
+def invoice_food_item_intake(invoice_id: int) -> tuple[Response, int]:
+    """入库前那一页，单张单据版（U03）。
+
+    整批版在 `/api/intake-batches/<id>/food-item-intake`——同一个服务方法，只是
+    单据 id 从批次里取。单张上传的单据没有批次，所以这条路也要有。
+    """
+    return jsonify(food_item_intake_payload(service().food_item_intake([invoice_id]))), 200
+
+
+@invoices_bp.post("/invoices/<int:invoice_id>/food-item-intake/assign")
+def invoice_assign_food_item(invoice_id: int) -> tuple[Response, int]:
+    """把一句描述挂到一个食材上（这张单据里所有写着这句话的待入库行一起挂）。"""
+    payload = json_object(request)
+    reject_unknown_fields(payload, ("description_normalized", "food_item_id"))
+    view = service().assign_food_item(
+        [invoice_id],
+        description_normalized=payload.get("description_normalized"),
+        food_item_id=payload.get("food_item_id"),
+    )
+    return jsonify(food_item_intake_payload(view)), 200
+
+
+@invoices_bp.post("/invoices/<int:invoice_id>/food-item-intake/unassign")
+def invoice_unassign_food_item(invoice_id: int) -> tuple[Response, int]:
+    """撤销这张单据中一句描述的食材选择。"""
+    payload = json_object(request)
+    reject_unknown_fields(payload, ("description_normalized",))
+    view = service().unassign_food_item(
+        [invoice_id], description_normalized=payload.get("description_normalized")
+    )
+    return jsonify(food_item_intake_payload(view)), 200
+
+
+@invoices_bp.post("/invoices/<int:invoice_id>/food-item-intake/book")
+def invoice_book_ready_lines(invoice_id: int) -> tuple[Response, int]:
+    """把「数据定稿、食材已知」的行入库。**不阻断**：没挂上食材的行原样留着。
+
+    ⚠️ 可选的 `accept_amount_mismatch`（2026-12-07）：入账收口到整张单据之后，
+    逐行那个「仍按纸面金额入账」没有了入口，而「原件上写的确实是这个数吗」
+    只有人答得上来。**默认 false**——第一次 book 照旧把那几行报成 `failed`，
+    界面把差额写给人看、人点过之后才带 true 重发。
+    """
+    outcome = service().book_ready_lines(
+        [invoice_id],
+        accept_amount_mismatch=optional_body_flag(request, "accept_amount_mismatch"),
+    )
+    return (
+        jsonify(
+            {
+                "booked": outcome["booked"],
+                "failed": outcome["failed"],
+                "results": [confirm_result_payload(row) for row in outcome["results"]],
+                "intake": food_item_intake_payload(outcome["intake"]),
+            }
+        ),
+        200,
+    )
+
+
+@invoices_bp.post("/invoices/<int:invoice_id>/page-numbers/accept")
+def accept_page_numbers(invoice_id: int) -> tuple[Response, int]:
+    """整页放行：把对账验过的数字一次写进草稿（U02）。
+
+    只有 `page_check.status == "balanced"` 时才做得了；对不平时 409，`details`
+    里带着当时的状态。放行的格子与依据在响应的 `invoice.page_check.released` 里
+    （这一次调用之后它会变空——那些格子已经有值了）。
+    """
+    view = service().accept_page_numbers(invoice_id)
+    return (
+        jsonify(
+            {
+                "status": "released",
+                "message": "整页对账通过，这一页的数字已经按纸面填好，请核对后保存。",
                 "invoice": invoice_payload(view),
             }
         ),

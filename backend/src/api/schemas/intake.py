@@ -13,9 +13,12 @@ from __future__ import annotations
 from typing import Any
 
 from src.services.intake.batches import (
+    DeletedBatch,
+    DeletedItems,
     IntakeBatchView,
     IntakeCandidateView,
     IntakeFileRefView,
+    IntakeUnfinishedPage,
     IntakeItemPage,
     IntakeItemView,
     collapse_legacy_readings,
@@ -127,6 +130,11 @@ def intake_item_payload(view: IntakeItemView) -> dict[str, Any]:
         "review_invoice_id": view.review_invoice_id,
         "review_status": view.review_status,
         "pile_excluded": view.pile_excluded,
+        # U01a：人点过「这不是进货单」的时刻。不为 null 的卡片不在任何一组里，
+        # 整理页把它们单独列在「已归档」区，可以撤销。
+        "not_purchase_at": (
+            view.not_purchase_at.isoformat() if view.not_purchase_at else None
+        ),
         "row_values": view.row_data.get("values") if isinstance(view.row_data, dict) else None,
         "candidates": [
             intake_candidate_payload(candidate) for candidate in view.candidates
@@ -193,6 +201,23 @@ def intake_item_page_payload(page: IntakeItemPage) -> dict[str, Any]:
     }
 
 
+def intake_unfinished_payload(page: IntakeUnfinishedPage) -> dict[str, Any]:
+    """还没整理完的批次，一页（U06），加上单据库横幅要说的那两个数（U05）。
+
+    ⚠️ **`item_total` 与各行的 `unfinished_item_count` 不是同一个口径**，相加对不上
+    是对的：前者是「还没变成单据的页」，后者「这一批还没走完的项」含填表中。
+    说明写在 `services/intake/batches.py::IntakeUnfinishedPage` 上。
+    """
+    return {
+        "batches": [intake_batch_payload(batch) for batch in page.batches],
+        "batch_total": page.batch_total,
+        "item_total": page.item_total,
+        "file_total": page.file_total,
+        "limit": page.limit,
+        "offset": page.offset,
+    }
+
+
 def intake_batch_payload(view: IntakeBatchView) -> dict[str, Any]:
     """一个整理批次。
 
@@ -212,6 +237,42 @@ def intake_batch_payload(view: IntakeBatchView) -> dict[str, Any]:
         "closed_at": view.closed_at.isoformat() if view.closed_at else None,
         "discarded_at": view.discarded_at.isoformat() if view.discarded_at else None,
         "files": [intake_file_payload(item) for item in view.files],
+    }
+
+
+def intake_deleted_batch_payload(result: DeletedBatch) -> dict[str, Any]:
+    """一次「删除整批」的结果（U07）。
+
+    ⚠️ **`kept_items` 不是错误，是这次删除的一半结果**：已经开始填表的页留下来了，
+    每一项都带着它那张草稿的 `invoice_id`，界面据此说出「1 项已经开始填表，它的
+    草稿是单据 #46，要删去那张单据上删」。`batch.status` 因此也可能还是 `open`：
+    只有一项不剩时那一批才变成 `discarded`。
+    """
+    return {
+        "batch": intake_batch_payload(result.batch),
+        "removed_item_count": result.removed_item_count,
+        "removed_file_count": result.removed_file_count,
+        "kept_items": [
+            {
+                "item_id": item.item_id,
+                "invoice_id": item.invoice_id,
+                "review_status": item.review_status,
+            }
+            for item in result.kept_items
+        ],
+    }
+
+
+def intake_deleted_items_payload(result: DeletedItems) -> dict[str, Any]:
+    """一次「删除选中的 N 项」的结果（U07）。
+
+    `removed_file_count` 是因为最后一项被删掉而一并撤下的文件数——那份文件重新
+    上传时会当作全新的一份（第 16 节），所以它要说出来。
+    """
+    return {
+        "deleted": True,
+        "item_ids": list(result.item_ids),
+        "removed_file_count": result.removed_file_count,
     }
 
 

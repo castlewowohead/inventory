@@ -44,6 +44,17 @@ class IntakeReviewService:
     def __init__(self, database: Database) -> None:
         self.database = database
 
+    def invoice_ids(self, batch_id: int) -> list[int]:
+        """这个批次送审出去的那几张草稿（U03 的食材页整批一页）。
+
+        ⚠️ 这里**只回答「有哪几张」**，食材页本身由 `InvoiceService` 算——
+        「这句描述以前确认到哪个食材」属于 invoicing/purchasing，不属于整理阶段。
+        """
+        with self.database.unit_of_work() as session:
+            if session.get(IntakeBatch, batch_id) is None:
+                raise NotFoundError("找不到整理批次。", details={"batch_id": batch_id})
+            return IntakeReviewRepository(session).invoice_ids_in_batch(batch_id)
+
     def suggestions(self, batch_id: int, *, purchase_date: str | None,
                     source_name: str | None, limit: int = 200,
                     offset: int = 0) -> dict[str, Any]:
@@ -150,6 +161,11 @@ class IntakeReviewService:
                     raise NotFoundError("内容不在这个批次中。", details={"item_id": ident})
                 if item.batch_file.status != INTAKE_FILE_STATUS_READY or item.batch_file.discarded_at:
                     raise ConflictError("文件尚未准备好或已移出批次。", details={"item_id": ident})
+                if item.not_purchase_at is not None:
+                    # U01a：归档成「不是进货单」的那一页不该变成一张草稿。
+                    raise ConflictError(
+                        "这一页已归档为「不是进货单」。要给它填表，请先撤销归档。",
+                        details={"item_id": ident})
                 if item.version != version or item.handed_off_at is not None:
                     raise ConflictError("内容版本或送审状态已变化，请刷新。", details={
                         "item_id": ident, "current_version": item.version})

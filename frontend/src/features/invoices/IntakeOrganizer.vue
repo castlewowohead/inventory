@@ -39,12 +39,13 @@
  */
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import {
-  ApiError, closeIntakeBatch, createIntakeDateGroup, deleteIntakeDateGroup, deleteIntakeItem, errorMessage, getIntakeBatch, getIntakeGroupItems, getIntakeGroups, getInvoice, voidInvoice,
+  ApiError, closeIntakeBatch, createIntakeDateGroup, deleteIntakeDateGroup, deleteIntakeItem, deleteIntakeItems, errorMessage, getIntakeBatch, getIntakeGroupItems, getIntakeGroups, getInvoice, voidInvoice,
   getCurrentIntakeBatch, getIntakeItems, moveIntakeItems, processIntakeBatch, startIntakeForms,
   recognizeIntakeBatch,
-  refillIntakeForm, undoIntakeMove, withdrawIntakeForms,
+  refillIntakeForm, setIntakeItemNotPurchase, undoIntakeMove, withdrawIntakeForms,
   type IntakeBatch, type IntakeGroup, type IntakeItem, type IntakeSource, type Invoice
 } from '../../shared/api'
+import FoodItemIntakePage from './FoodItemIntakePage.vue'
 import { isNarrowViewport, watchViewport } from '../../shared/platform/viewport'
 import { attachFloatingHandle, boardDragSupported, cancelBoardDrag, startBoardDrag } from '../../shared/platform/dragBoard'
 import DateFieldInput from './DateFieldInput.vue'
@@ -59,7 +60,7 @@ import {
 } from './intakeBoard'
 
 /**
- * `autoRecognize` 是上传页「开始填表」按下的那一次：每按一次加一，整理页一打开
+ * `autoRecognize` 是上传页「开始/继续填表」按下的那一次：每按一次加一，整理页一打开
  * 就自己开始识别（2026-12-02 反馈）。它是计数而不是布尔，因为同一个批次可能在
  * 上传页和整理页之间来回走好几趟，布尔说不出「这是新的一次请求」。
  */
@@ -124,11 +125,23 @@ const lastMove = ref<{ id: number; text: string } | null>(null)
 const failed = ref<{ key: string; zone: DropZone; items: IntakeItem[] } | null>(null)
 const preview = ref<IntakeItem | null>(null)
 const cardMenu = ref<IntakeItem | null>(null)
+/** U03：入库前的食材页。整批一页，所以入口在这里而不在每张草稿上。 */
+const foodIntakeOpen = ref(false)
+/** U01a：归档成「不是进货单」的那几页，以及它们那一折的开合与出错提示。 */
+const ARCHIVED_PAGE = 50
+const archived = ref<IntakeItem[]>([])
+const archivedOpen = ref(false)
+const archiveBusy = ref(false)
+const archiveError = ref('')
 const deleteAsk = ref<IntakeItem | null>(null)
 const deleteInvoice = ref<Invoice | null>(null)
 const deleteLoading = ref(false)
 const deleting = ref(false)
 const deleteError = ref('')
+/** U07：多选条上的「删除选中的 N 项」——问一次，然后一次请求全删或全不删。 */
+const deleteSelectedAsk = ref<IntakeItem[] | null>(null)
+const deletingSelected = ref(false)
+const deleteSelectedError = ref('')
 interface MovePanel {
   items: IntakeItem[]
   /** `pick` uses a date already on the board, `type` the typed one. */
@@ -304,7 +317,7 @@ const fixOpen = ref(false)
 const fixDraft = ref<{ date: string; source: string }>({ date: '', source: '' })
 /** 格子里现在装的是哪一张卡片的值。换了卡片才重新取值，否则会冲掉正在打的字。 */
 let fixDraftFor: number | null = null
-/** 已经处理过的「开始填表」计数（见 `autoRecognizeIfAsked`）。声明放在这里，是因为
+/** 已经处理过的「开始/继续填表」计数（见 `autoRecognizeIfAsked`）。声明放在这里，是因为
  *  补填队列要用它判断「识别马上就要开始」，而那段代码在上面。 */
 let autoHandled = 0
 const fixSaving = ref(false)
@@ -406,6 +419,38 @@ async function loadFailedCount(batchId: number) {
   } catch { failedCount.value = 0 }
 }
 
+/**
+ * U01a：这一批里被归档成「不是进货单」的那几页。
+ *
+ * 它们不在任何一组里（服务端的分组查询把它们排除掉了），所以必须单独读一遍——
+ * 否则「它去哪了」在界面上没有答案，而归档本来就是**可撤销**的。
+ */
+async function loadArchived(batchId: number) {
+  try {
+    archived.value = (await getIntakeItems(batchId, ARCHIVED_PAGE, 0, { notPurchase: 'true' })).items
+  } catch { archived.value = [] }
+}
+
+/**
+ * 「这不是进货单」：归档这一页，或者把归档撤销。
+ *
+ * ⚠️ 归档**不是删除**：原件、读出来的候选与人确认过的日期/商家一个字都不动，
+ * 所以这里不问「确定吗」——红色对话框留给真会清空东西的操作（第 13 节 ②）。
+ */
+async function setNotPurchase(item: IntakeItem, archive: boolean) {
+  if (!batch.value || archiveBusy.value) return
+  archiveBusy.value = true
+  archiveError.value = ''
+  cardMenu.value = null
+  try {
+    await setIntakeItemNotPurchase(batch.value.id, item.id, item.version, archive)
+    archivedOpen.value = true
+    await refresh()
+  } catch (reason) {
+    archiveError.value = errorMessage(reason)
+  } finally { archiveBusy.value = false }
+}
+
 async function loadGroups(batchId: number) {
   const collected: IntakeGroup[] = []
   for (;;) {
@@ -499,7 +544,7 @@ async function refresh(showSpinner = false) {
   try {
     const [current] = await Promise.all([
       getIntakeBatch(batch.value.id), loadGroups(batch.value.id), loadFailedCount(batch.value.id),
-      reloadFixQueue(batch.value.id)])
+      loadArchived(batch.value.id), reloadFixQueue(batch.value.id)])
     if (stopped) return
     batch.value = current
     await loadFallbackCounts(current)
@@ -520,7 +565,7 @@ async function boot() {
     batch.value = opened
     emit('opened', opened.id)
     await Promise.all([loadGroups(opened.id), loadFailedCount(opened.id), loadFallbackCounts(opened),
-      reloadFixQueue(opened.id)])
+      loadArchived(opened.id), reloadFixQueue(opened.id)])
     await reloadVisible()
   } catch (reason) {
     if (reason instanceof ApiError && reason.status === 404 && props.batchId === null) batch.value = null
@@ -546,10 +591,8 @@ async function process() {
 }
 
 /**
- * Recognition sends scanned pages to the configured OCR provider. 它由两处发起：
- * 上传页的「开始填表」（`autoRecognize`，进这一页就跑）和工具栏上的
- * 「开始/继续识别」——后者留着，是因为自动那一趟会被关页面、断网打断，
- * 失败项也要有地方重试。两条路跑的是同一个循环。
+ * Recognition sends scanned pages to the configured OCR provider. 从上传页点
+ * 「开始/继续填表」时自动读取 pending；失败项仍由「重试识别失败项」处理。
  */
 async function recognize(retryFailed = false) {
   // 没跑起来就别留着遮罩（与 `busy` 那条乘法互为双保险）。
@@ -609,7 +652,7 @@ async function reloadFixQueue(batchId: number) {
     if (!fixQueue.value.length) { fixOpen.value = false; return }
     // 第一张排进来就弹出来——除非人已经说过「先不补了」，或者遮罩还盖着。
     //
-    // ⚠️ `autoPending`：刚从上传页按着「开始填表」进来、识别**马上就要开始**时也
+    // ⚠️ `autoPending`：刚从上传页按着「开始/继续填表」进来、识别**马上就要开始**时也
     // 先不弹。那一刻 `boot` 已经读到上一轮留下的读不出的页，而遮罩还没升起来，
     // 于是面板会先弹出来、再被遮罩盖住——2026-12-02 实际遇到的就是这一幕。
     //
@@ -708,9 +751,8 @@ const delay = (ms: number) => new Promise<void>((resolve) => { setTimeout(resolv
 
 /**
  * 切页在后台跑。这时候开始识别，只会读到已经切出来的那几页，剩下的留在
- * 「等待识别」里——而自动这一趟跑完就不会再有第二趟，没人会去点那个按钮。
- * 所以先等切页落定，最多约两分钟；等不到就照常开始，工具栏上还有
- * 「开始/继续识别」和「重试文件处理」。
+ * 「等待识别」里。所以先等切页落定，最多约两分钟；等不到就照常开始，
+ * 其余内容可从上传页按「开始/继续填表」续读。失败的切页仍可点「重试文件处理」。
  */
 async function waitForSplit() {
   const pending = () => batch.value?.files.some((file) => file.status === 'pending') ?? false
@@ -729,8 +771,7 @@ async function waitForSplit() {
 }
 
 /**
- * 上传页的「开始填表」按下就是「开始识别」（2026-12-02 反馈）：人到这一页时
- * 识别已经在跑，不必再找工具栏上那个按钮。
+ * 上传页的「开始/继续填表」会触发识别；其它入口只回看，避免意外调用 OCR。
  *
  * ⚠️ 只认**新的一次**请求：`autoHandled` 记下已经处理过的计数，所以在整理页里
  * 刷新、切到财务表格再切回来都不会再发一轮 OCR 调用。
@@ -742,9 +783,7 @@ async function autoRecognizeIfAsked() {
   if (!batch.value || batch.value.status !== 'open' || recognizing.value) return
   await waitForSplit()
   if (stopped || !batch.value || batch.value.status !== 'open') return
-  // 自动这一趟才罩遮罩，而且只罩到第一批读完：人是刚从上传页按着「开始填表」
-  // 进来的，这时候板子还是空的，没什么可做。手动点识别时板子上已经有东西，
-  // 罩住只会把人挡在自己的活儿外面。
+  // 自动这一趟只罩到第一批读完；进入整理页时无需再点一次识别。
   blocking.value = true
   await recognize(false)
 }
@@ -1024,6 +1063,69 @@ async function confirmWithdraw() {
     } else error.value = errorMessage(reason)
   } finally {
     withdrawing.value = false
+  }
+}
+
+/**
+ * U07「删除选中的 N 项」：多选条上那一下。
+ *
+ * 以前挑着删几页只能逐张点「更多 → 删除」。这一条走 `DELETE /<id>/items`，形状与
+ * `/moves` 一样（`{request_key, items:[{id, version}]}`），服务端**先全量校验再写**，
+ * 所以一次点击要么全删、要么一项不动——不会留下「删了 11 项、剩 6 项没动」。
+ *
+ * ⚠️ 已经开始填表的项**在按钮上就被挡住**：按钮暗着并把原因写在自己身上
+ * （第 13 节 ⑥「按钮自己解释，而不是点下去才被拒」）。服务端仍然会拦——另一个
+ * 标签页可能刚把它送去填表。
+ *
+ * ⚠️ **不进撤销日志**：删除不可撤销，塞进去会做出一个点下去什么也恢复不了的
+ * 「撤销上一步」（第 16 节踩过这个坑）。所以删完要把 `lastMove` 清掉。
+ */
+const deleteSelectedBlocked = computed(() => {
+  const started = selection.value.filter(isHandedOff)
+  if (!canMove.value) return '这个批次已经收口或作废，不能删除内容。'
+  if (started.length) return `其中 ${started.length} 项已经开始填表，先撤回填表再删`
+  return ''
+})
+
+function askDeleteSelected() {
+  if (deleteSelectedBlocked.value || !selection.value.length) return
+  deleteSelectedAsk.value = [...selection.value]
+  deleteSelectedError.value = ''
+}
+
+function closeDeleteSelected() {
+  if (deletingSelected.value) return
+  deleteSelectedAsk.value = null
+  deleteSelectedError.value = ''
+}
+
+async function confirmDeleteSelected() {
+  const items = deleteSelectedAsk.value
+  if (!batch.value || !items || deletingSelected.value) return
+  deletingSelected.value = true
+  deleteSelectedError.value = ''
+  try {
+    const result = await deleteIntakeItems(
+      batch.value.id, nextRequestKey('delete'),
+      items.map((item) => ({ id: item.id, version: item.version })))
+    selection.value = []
+    lastMove.value = null
+    conflict.value = ''
+    deleteSelectedAsk.value = null
+    notice.value = `已删 ${result.item_ids.length} 项`
+      + (result.removed_file_count
+        ? `；其中 ${result.removed_file_count} 份文件一项不剩，已从这一批撤下，重新上传会当作全新的一份。`
+        : '。')
+    await refresh()
+  } catch (reason) {
+    deleteSelectedError.value = reason instanceof ApiError
+      ? reason.message : errorMessage(reason)
+    // 版本过期、刚被送去填表、已经被别处删掉：三种都要让人看到现在的真实样子。
+    if (reason instanceof ApiError && (reason.status === 409 || reason.status === 404)) {
+      await refresh()
+    }
+  } finally {
+    deletingSelected.value = false
   }
 }
 
@@ -1368,7 +1470,7 @@ watch(() => props.batchId, (next, previous) => {
 watch(() => props.active, (active) => {
   if (active && batch.value) void refresh()
 })
-// 组件已经挂着、只是从上传页又按了一次「开始填表」时，`boot` 不会重跑。
+// 组件已经挂着、只是从上传页又按了一次「开始/继续填表」时，`boot` 不会重跑。
 watch(() => props.autoRecognize, () => { if (!loading.value) void autoRecognizeIfAsked() })
 
 function bindSticker() {
@@ -1422,11 +1524,10 @@ onUnmounted(() => {
           </view>
         </view>
       </view>
-      <text class="muted">从上传页「开始填表」进来会自动读取日期和商家建议；中途离开过就点「开始/继续识别」接着读。扫描页可能发送到已配置的 OCR 服务；系统建议和人工修改会分别标明。</text>
+      <text class="muted">从上传页点「开始/继续填表」会自动读取尚未识别的日期和商家建议；中途离开后，返回上传页再点一次即可续读。扫描页可能发送到已配置的 OCR 服务；系统建议和人工修改会分别标明。</text>
       <view class="actions">
         <button class="ui-button secondary" @click="emit('upload')">返回上传</button>
         <button class="ui-button secondary" :disabled="loading || moving" @click="refresh(true)">刷新</button>
-        <button class="ui-button" :disabled="!batch || recognizing || processing" @click="recognize(false)">开始/继续识别</button>
         <!-- 没有失败项时这个按钮什么也做不了，所以干脆不出现（第 18 节 ①）。 -->
         <button v-if="failedCount > 0" class="ui-button secondary" :disabled="!batch || recognizing || processing"
           @click="recognize(true)">重试识别失败项（{{ failedCount }}）</button>
@@ -1637,6 +1738,35 @@ onUnmounted(() => {
               </view>
             </view>
           </view>
+          <!-- U03：入库前的食材页。**整批一页**，所以入口在这里（最后一组下面、
+               收口按钮上面），不在每张草稿上——那正是这一步要从逐行入账里拆出来的
+               东西。 -->
+          <view v-if="canMove" class="ui-card food-intake-entry">
+            <text class="muted">数字填完之后，在这里确认食材并入库。只问第一次出现的商品。</text>
+            <button class="ui-button" @click="foodIntakeOpen = true">入库前确认食材</button>
+          </view>
+          <!-- U01a：归档成「不是进货单」的那几页。它们不在任何一组里，所以单独
+               列在这里——归档是可撤销的，撤不回来的归档就是删除。 -->
+          <view v-if="archived.length" class="ui-card archived">
+            <view class="archived-head">
+              <text class="archived-title">不是进货单 · {{ archived.length }} 项</text>
+              <button class="ui-button ghost small" @click="archivedOpen = !archivedOpen">
+                {{ archivedOpen ? '收起' : '查看' }}
+              </button>
+            </view>
+            <text class="muted small">这些纸留在批次里，不会变成采购记录。原件和做过的分类都还在。</text>
+            <view v-if="archivedOpen" class="archived-rows">
+              <view v-for="item in archived" :key="item.id" class="archived-row">
+                <text class="archived-name">{{ item.original_name }} · {{ cardLocation(item) }}</text>
+                <view class="archived-actions">
+                  <button class="ui-button ghost small" @click="openPreview(item)">看原件</button>
+                  <button class="ui-button secondary small" :disabled="!canMove || archiveBusy"
+                    @click="setNotPurchase(item, false)">撤销归档</button>
+                </view>
+              </view>
+            </view>
+            <text v-if="archiveError" class="conflict-text" role="alert">{{ archiveError }}</text>
+          </view>
           <!-- 这一批填完了就在这里收口（第 22 节）。它在**最后一组的下面**，
                因为这是整理这件事做完的地方；还剩项没填完时它自己暗着并说出还差什么
                （第 13 节 ⑥），而不是点下去才被拒。 -->
@@ -1662,8 +1792,17 @@ onUnmounted(() => {
           class="ui-button secondary" :disabled="withdrawing" @click="askWithdraw([...selection])">
           撤回填表（{{ selection.filter((item) => isHandedOff(item) && item.review_status !== 'completed').length }}）
         </button>
+        <!--
+          U07 挑着删几页。⚠️ 选中项里有已经开始填表的就暗着，并把原因写在按钮的
+          `title` 上与它旁边——按钮自己解释，而不是点下去才被拒（第 13 节 ⑥）。
+        -->
+        <button class="ui-button danger" :disabled="!!deleteSelectedBlocked || deletingSelected"
+          :title="deleteSelectedBlocked || undefined" @click="askDeleteSelected">
+          删除选中（{{ selection.length }}）
+        </button>
         <button class="ui-button secondary" @click="clearSelection">清空选择</button>
       </view>
+      <text v-if="deleteSelectedBlocked" class="select-note">{{ deleteSelectedBlocked }}</text>
     </view>
 
     <view v-if="groupEdit" class="overlay" @click.self="groupEdit = null">
@@ -1760,6 +1899,12 @@ onUnmounted(() => {
       </view>
     </view>
 
+    <view v-if="foodIntakeOpen && batch" class="overlay" @click.self="foodIntakeOpen = false">
+      <view class="ui-card sheet wide food-intake-sheet" role="dialog" aria-modal="true" aria-label="入库前确认食材">
+        <FoodItemIntakePage :batch-id="batch.id" @back="foodIntakeOpen = false" @booked="refresh()" />
+      </view>
+    </view>
+
     <view v-if="cardMenu" class="overlay" @click.self="cardMenu = null">
       <view class="ui-card sheet">
         <text class="sheet-title">{{ cardMenu.original_name }}</text>
@@ -1776,6 +1921,10 @@ onUnmounted(() => {
         <template v-else>
           <button class="ui-button" :disabled="!canMove" @click="menuPanel">把这一张移到…</button>
           <button class="ui-button secondary" :disabled="!canMove" @click="menuPending">移回待归类</button>
+          <!-- U01a（导师第 8 条）：废油回收单、外卖平台出餐单一下归档，不用删掉、
+               也不用一行行写跳过原因。⚠️ 它不是红的——归档不丢任何东西。 -->
+          <button class="ui-button secondary" :disabled="!canMove || archiveBusy"
+            @click="setNotPurchase(cardMenu, true)">这不是进货单</button>
         </template>
         <button class="ui-button secondary" @click="menuToggle">
           {{ selectedIds.has(cardMenu.id) ? '取消选中' : '选中这一张' }}
@@ -1803,6 +1952,21 @@ onUnmounted(() => {
           <button class="ui-button danger" :disabled="deleting || deleteLoading || (deleteAsk.review_invoice_id !== null && !deleteInvoice)"
             @click="confirmDelete">{{ deleting ? '正在删除…' : '确认删除' }}</button>
           <button class="ui-button secondary" :disabled="deleting" @click="closeDelete">取消</button>
+        </view>
+      </view>
+    </view>
+
+    <view v-if="deleteSelectedAsk" class="overlay" @click.self="closeDeleteSelected">
+      <view class="ui-card sheet" role="dialog" aria-modal="true" aria-label="删除选中的内容">
+        <text class="sheet-title">删除选中的 {{ deleteSelectedAsk.length }} 项？</text>
+        <text class="muted">这几页/行的分类与识别建议会一起删掉，不能反悔；要恢复只能重新上传那份文件，之前做过的分类不会回来。</text>
+        <text class="muted">原件字节不动，别的批次不受影响。</text>
+        <text v-if="deleteSelectedError" class="conflict-text" role="alert">{{ deleteSelectedError }}</text>
+        <view class="sheet-actions">
+          <button class="ui-button danger" :disabled="deletingSelected" @click="confirmDeleteSelected">
+            {{ deletingSelected ? '正在删除…' : '确认删除' }}
+          </button>
+          <button class="ui-button secondary" :disabled="deletingSelected" @click="closeDeleteSelected">取消</button>
         </view>
       </view>
     </view>
@@ -1994,9 +2158,22 @@ onUnmounted(() => {
 .finish { display: flex; flex-direction: column; gap: 8px; }
 .finish-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 12px; }
 .finish-note { flex: 1 1 220px; text-align: right; }
+/* U01a 的「已归档」那一折。灰调，不抢收口按钮的注意力——它是一摞处理完的纸。 */
+.archived { gap: 8px; }
+/* U03 的入口与那一页。整批一页，所以它和收口按钮在同一列上。 */
+.food-intake-entry { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.food-intake-sheet { max-height: 86vh; overflow: auto; padding: 0; }
+.archived-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.archived-title { font-size: 15px; font-weight: 600; }
+.archived-rows { display: flex; flex-direction: column; gap: 8px; margin-top: 6px; }
+.archived-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; padding: 8px 0; border-top: 1px solid var(--line); }
+.archived-name { font-size: 14px; overflow-wrap: anywhere; }
+.archived-actions { display: flex; gap: 8px; flex-wrap: wrap; }
 .select-bar { position: fixed; left: 0; right: 0; bottom: 0; z-index: 12; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; padding: 12px 20px calc(12px + env(safe-area-inset-bottom)); border-top: 1px solid var(--line); background: #fff; }
 .select-count { font-size: 15px; font-weight: 650; }
 .select-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+/* 暗着的那个「删除选中」把原因写在这里，而不是等人点下去才说。 */
+.select-note { flex: 1 1 100%; color: var(--muted); font-size: 13px; line-height: 1.5; }
 @media (max-width: 899px), (max-width: 1199px) and (orientation: portrait), (max-width: 1199px) and (pointer: coarse) {
   .select-bar { bottom: calc(66px + env(safe-area-inset-bottom)); padding-bottom: 12px; }
 }

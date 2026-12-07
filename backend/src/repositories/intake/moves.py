@@ -77,7 +77,11 @@ class IntakeMoveRepository:
                 func.count(IntakeItem.id).label("item_count"),
             )
             .join(IntakeBatchFile, IntakeBatchFile.id == IntakeItem.batch_file_id)
-            .where(IntakeBatchFile.batch_id == batch_id, IntakeBatchFile.status != INTAKE_FILE_STATUS_DISCARDED)
+            .where(IntakeBatchFile.batch_id == batch_id,
+                   IntakeBatchFile.status != INTAKE_FILE_STATUS_DISCARDED,
+                   # U01a：归档成「不是进货单」的内容不进组，与 `list_items`、
+                   # `items_in_batch` 和 `IntakeItemRepository.group_rows` 同一条。
+                   IntakeItem.not_purchase_at.is_(None))
             .group_by(IntakeItem.decided_purchase_date, IntakeItem.decided_source_name_normalized)
             .subquery()
         )
@@ -95,6 +99,9 @@ class IntakeMoveRepository:
         conditions = [
             IntakeBatchFile.batch_id == batch_id,
             IntakeBatchFile.status != INTAKE_FILE_STATUS_DISCARDED,
+            # U01a：归档成「不是进货单」的内容不出现在任何一组里，与 `group_rows`
+            # 和 `items_in_batch` 同一条——三处都在回答「还要整理什么」。
+            IntakeItem.not_purchase_at.is_(None),
             IntakeItem.decided_purchase_date == purchase_date if purchase_date is not None
             else IntakeItem.decided_purchase_date.is_(None),
             IntakeItem.decided_source_name_normalized == source_key if source_key is not None
@@ -115,12 +122,16 @@ class IntakeMoveRepository:
         给 `services/intake/projection.py` 的派生用：组是算出来的，所以算之前要把
         这一批内容整个取回来。排序与 `list_items` 保持一致，否则同一批内容在「建议
         分组」和「某一组的内容」两处会以不同顺序出现。
+
+        ⚠️ 归档成「不是进货单」的内容**不在其中**（U01a）：它们不该出现在建议
+        分组里，也不该把一个日期标题撑着不让删。
         """
         return list(self.session.scalars(
             select(IntakeItem)
             .join(IntakeBatchFile, IntakeBatchFile.id == IntakeItem.batch_file_id)
             .where(IntakeBatchFile.batch_id == batch_id,
-                   IntakeBatchFile.status != INTAKE_FILE_STATUS_DISCARDED)
+                   IntakeBatchFile.status != INTAKE_FILE_STATUS_DISCARDED,
+                   IntakeItem.not_purchase_at.is_(None))
             .options(*item_options())
             .order_by(IntakeBatchFile.upload_order, IntakeItem.page_no,
                       IntakeItem.row_no, IntakeItem.id)

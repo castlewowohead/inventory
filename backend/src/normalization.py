@@ -364,6 +364,69 @@ def _is_digits(text: str) -> bool:
     return bool(text) and text.isdigit() and text.isascii()
 
 
+_UNIT_NUMBER_RUN: Final = re.compile(r"[0-9][0-9.,/\-]*")
+"""单位格里的一段数字，连同黏在它身上的小数点 / 千分位 / 分数线 / 连字符。
+
+⚠️ **以数字开头**，所以 `lbs.` 的那个点不会被当成数字的一部分吃掉。
+"""
+
+_UNIT_MULTIPLIER: Final = re.compile(r"(?<![A-Za-z一-鿿])[xX×*](?![A-Za-z一-鿿])")
+"""剥完数字之后剩下的乘号。`4X30` 剥成 `X`，那是数字的残渣，不是单位。"""
+
+_UNIT_LETTERS: Final = re.compile(r"[A-Za-z一-鿿]")
+
+
+def normalize_unit_text(raw: str) -> Normalized:
+    """采购单位只留单位本身，挤在同一格里的数字一律剥掉。
+
+    ### 为什么这条规则写在这里，而不是写进提示词
+
+    2026-12-07 用户定的硬规则：**采购单位里出现数字一定是错的**。它不需要模型
+    配合就能判定，所以它属于「本地可复核」的那一类——与「不能问模型有没有把握，
+    只能问这个值有没有本地可复核的落地证据」同一条。
+
+    ⚠️ **同一招在这个字段上试过一次，实测失败。** `impl_record.md` 记着：08 号
+    小票的税码 `T/FN/N` 被主模型报进 `unit`，当时加了一句「税码不是单位」进
+    `CONTENT_PROMPT`（SHA `4a36218bbf36`）再真调，**主模型仍然报 14 处**，
+    于是那个变体被撤回。而改 `CONTENT_PROMPT` 要付的代价是整套被测配置换身份证：
+    步骤 07 那批 96.6% 立刻失效、要重新花钱真调重跑。所以这条规则落在解析层。
+
+    ### 它顺手修掉的那个分歧
+
+    单据 #52 第 1 行：两个模型一个读 `lbs.`、一个读 `112.6 lbs.`，交叉裁决判成
+    分歧 → `UNREADABLE` → 那一格留给人填。剥掉数字之后两边都是 `lbs.`，
+    **裁决变成一致**，格子自己就填上了。所以必须在交叉裁决**之前**做。
+
+    ### 剥干净之后什么都不剩，就是认不出，不是空
+
+    `4X30`、`2` 这种整格都是数字的读数，剥完没有任何字母或汉字——那说明模型
+    把数量读进了单位格，**不能当成「纸面上没有单位」**。返回 `text=None` 并
+    说明原因，由调用方决定挂 `UNREADABLE` 还是 `MISSING`（文字层没有
+    `UNREADABLE` 这个状态，见 `documents/textlayer.py::_field`）。
+
+    ⚠️ **只删不改**：这里一个字符都不往里加，所以它不可能编造出一个单位。
+    删掉了什么留一条 `notes`，与 `fold_width` 同一条——必须发生但必须看得见。
+    """
+    text = raw.strip()
+    if not text:
+        return Normalized(None, problem="单位格是空的")
+    folded, notes = fold_width(text)
+    stripped = _UNIT_NUMBER_RUN.sub(" ", folded)
+    stripped = _UNIT_MULTIPLIER.sub(" ", stripped)
+    # ⚠️ 右边**不剥点**：`lbs.` 纸面上就是这么写的，而两个模型一致读出来的也正是
+    # 它——把那个点剥掉会让清洗后的值和模型读数对不上，白白再造一次分歧。
+    cleaned = " ".join(stripped.split()).lstrip(" ,./-").rstrip(" ,/-")
+    if not _UNIT_LETTERS.search(cleaned):
+        return Normalized(
+            None,
+            notes=tuple(notes),
+            problem=f"单位格里只有数字（{text!r}），剥掉之后没有单位可留——需人工核对",
+        )
+    if cleaned != folded:
+        notes.append(f"单位只留单位本身，剥掉数字：{folded!r} → {cleaned!r}")
+    return Normalized(cleaned, notes=tuple(notes))
+
+
 def normalize_date_text(
     raw: str, *, date_order: str = DATE_ORDER_STRICT, allow_short_year: bool = False
 ) -> Normalized:
@@ -617,4 +680,5 @@ __all__ = [
     "fold_width",
     "normalize_date_text",
     "normalize_number_text",
+    "normalize_unit_text",
 ]

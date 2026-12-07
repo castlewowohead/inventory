@@ -61,6 +61,7 @@ from src.contracts import (
 )
 from src.db import Database
 from src.errors import AppError, ConflictError, NotFoundError, ValidationError
+from src.integrations.crosscheck import AGREEMENT_NOTE
 from src.integrations.file_storage import LocalFileStorage
 from src.integrations.ocr import Recognizer
 from src.models import (
@@ -96,7 +97,12 @@ from src.repositories.invoicing.invoices import (
 from src.repositories.invoicing.extraction import ExtractionJobRepository
 from src.repositories.intake.moves import IntakeMoveRepository
 from src.repositories.intake.reviews import IntakeReviewRepository
-from src.normalization import normalize_date_text
+from src.normalization import (
+    NUMBER_FORMAT_AUTO,
+    fold_width,
+    normalize_date_text,
+    normalize_number_text,
+)
 from src.repositories.catalog.ingredients import FoodItemRepository
 from src.repositories.purchasing.purchases import PurchaseRepository, PurchaseRevisionRepository
 from src.services.catalog import matching
@@ -126,6 +132,7 @@ from src.services.shared.validation import (
     require_choice,
     require_limit,
     require_offset,
+    require_text,
 )
 
 logger = logging.getLogger(__name__)
@@ -155,6 +162,10 @@ INVOICE_STATUS_IN_REVIEW: Final[str] = "in_review"
 INVOICE_STATUS_READY: Final[str] = "ready_to_complete"
 INVOICE_STATUS_COMPLETED: Final[str] = "completed"
 INVOICE_STATUS_VOIDED: Final[str] = "voided"
+# U01a：人点过「这不是进货单」。它与 `voided` 分开，因为**后果不同**：作废会连原件
+# 和整理页上的那几页一起删，归档一个字都不删。界面上两者也不该说同一句话——
+# 「删掉了」与「这不是进货单，已归档」是两件事。
+INVOICE_STATUS_NOT_PURCHASE: Final[str] = "not_purchase"
 
 # 对账结果。`not_checked` 与 `no_total` 是两种不同的「没法对」，不能都显示成 0 差额。
 RECONCILIATION_NOT_CHECKED: Final[str] = "not_checked"
@@ -304,6 +315,7 @@ class InvoiceLineView:
     purchase_id: int | None
     missing_fields: tuple[str, ...]
     match_candidates: tuple[MatchCandidateView, ...]
+    amount_check: "RowAmountCheck"
     created_at: datetime
     updated_at: datetime
 
@@ -341,8 +353,55 @@ class InvoiceLineView:
             purchase_id=active.id if active is not None else None,
             missing_fields=_missing_fields(line, food_item_id=line.food_item_id),
             match_candidates=candidates,
+            amount_check=RowAmountCheck.of(line),
             created_at=line.created_at,
             updated_at=line.updated_at,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class RowAmountCheck:
+    """这一行自己的 `数量 × 单价 ≈ 金额` 对不对得上。**派生值，不落列。**
+
+    `status` 三种：
+
+    - `unknown`：三个数里有一个还空着，算不了。**不是「没问题」**，界面别说它对。
+    - `balanced`：算得平。
+    - `mismatch`：差额超过 `AMOUNT_TOLERANCE`，`expected` / `difference` 写出来。
+
+    ⚠️ **这条算术在 2026-12-07 之前就已经在算了，只是结果被丢掉了一半。**
+    `_released_cells()` 每次读单据都算同一个乘法，算得平就放行那两格、算不平
+    `continue`——于是「这一行对不平」这件事**算出来了却没有任何地方显示**，
+    人要一直填到最后点入账，才在 `create_purchase` 里撞上一个 400。
+    入账收口到整张单据之后那更难受：一张单填完了才告诉你第 3 行有问题。
+
+    ⚠️ **它不是 `review_issues`。** 那些是提取时记下来、PATCH 掉才消失的问题，
+    而这一条是**现在这三个数算出来的**：人把金额改对，它自己就没了，没有任何
+    状态要清。所以它跟「标准化价格不落列」同一条——落一列回填就会出现
+    「列里存着旧结论，而它看起来仍然像个可信的判断」。
+
+    ⚠️ **它也不改 `_line_stage()`。** 对不平的行仍然算 `READY`：能不能入账是
+    `create_purchase` 的闸门（没有 `accept_amount_mismatch` 就是 400），
+    **「要不要让人先看一眼」是界面的判断**，写在界面上，不写进这里——
+    与「识别层不做业务判断」同一条。
+    """
+
+    status: str
+    expected: Decimal | None
+    difference: Decimal | None
+    tolerance: Decimal
+
+    @classmethod
+    def of(cls, line: InvoiceLine) -> "RowAmountCheck":
+        quantity, price, amount = line.quantity, line.unit_price, line.line_amount
+        if quantity is None or price is None or amount is None:
+            return cls(status="unknown", expected=None, difference=None,
+                       tolerance=AMOUNT_TOLERANCE)
+        expected = (quantity * price).quantize(Decimal(1).scaleb(-AMOUNT_SCALE))
+        difference = expected - amount
+        return cls(
+            status="balanced" if abs(difference) <= AMOUNT_TOLERANCE else "mismatch",
+            expected=expected, difference=difference, tolerance=AMOUNT_TOLERANCE,
         )
 
 
@@ -423,11 +482,17 @@ class InvoiceView:
     header_reviewed_fields: tuple[str, ...]
     completed_at: datetime | None
     voided_at: datetime | None
+    not_purchase_at: datetime | None
     uploaded_at: datetime
     updated_at: datetime
     files: tuple[InvoiceFileView, ...]
     lines: tuple[InvoiceLineView, ...]
     reconciliation: ReconciliationView
+    page_check: PageCheckView
+    """U02：放行之前的整页对账。与 `reconciliation` 不是一回事——那一个比的是
+    **入账之后的采购记录**，来得太晚，救不回逐格确认的那一百多次点击。"""
+    purchase_doc_hint: PurchaseDocHintView | None
+    """U01b：可疑时那一句「本页可能不是进货单，请核实」，不可疑时是 None。"""
     possible_duplicate_invoice_ids: tuple[int, ...]
     entry_source: str
     import_metadata: dict[str, Any] | None
@@ -568,6 +633,11 @@ def _invoice_status(invoice: Invoice) -> str:
     """
     if invoice.voided_at is not None:
         return INVOICE_STATUS_VOIDED
+    # U01a：归档排在 `completed` 之前。一张**所有行都跳过之后收了口**的单据后来被
+    # 判成「不是进货单」时，两个时刻都在库里；界面要说的是后一句。撤销归档之后
+    # 它原样回到 `completed`，没有任何东西被覆盖。
+    if invoice.not_purchase_at is not None:
+        return INVOICE_STATUS_NOT_PURCHASE
     if invoice.completed_at is not None:
         return INVOICE_STATUS_COMPLETED
     lines = invoice.lines
@@ -591,6 +661,702 @@ def _inherited(line: InvoiceLine, invoice: Invoice, field: str):
         return getattr(line, field)
     header_field = "invoice_date" if field == "purchase_date" else field
     return getattr(line, field) or getattr(invoice, header_field)
+
+
+# --- U03：入库前的食材页 -----------------------------------------------------
+#
+# **现在的样子**：食材是确认一行的前置条件，于是员工在逐行核对数字的中途被要求做
+# 一件完全不同的事——给一个新食材挑分类。
+#
+# **改成**：行数据定稿 → 草稿定稿（**还没进采购历史**）→ 整批数据都定稿后，入库前
+# 单独一页，只列**初次入库**的食材，人在这一页建食材、选分类 → 挂上食材的那一下
+# 才写 `purchases`。
+#
+# **「初次入库」的判据**：`purchases.original_description_normalized` 上的**精确
+# 命中**（索引已在）。命中 → 食材已知，人不需要做任何决定；没命中 → 进这一页。
+# ⚠️ 判据是**采购历史**，不是「这一行有没有 food_item_id」：10.C 会按关键词自动
+# 建一条食材，那是系统猜的，不是人确认过的事实。把自动建的那条当成「已知」，
+# 就等于让一次猜测绕过这一页——而这一页存在的唯一理由就是让人看它一眼。
+# 自动建的那条仍然有用：它是这一页上的**预填**。
+#
+# **这条判据随使用次数单调递减**：第一周每张单可能 5—8 个新描述，一个月后同一家
+# 供应商的单基本全部命中，那一页是空的，员工直接点保存。
+#
+# ⚠️ **不建新表。** 「这条描述以前确认到哪个食材」从采购历史派生，与 M07「三样记忆
+# 只有一样落表」同源。「数据定稿但未入库」也是**派生**的，见 `_line_stage()`。
+
+LINE_STAGE_SKIPPED: Final[str] = "skipped"
+LINE_STAGE_BOOKED: Final[str] = "booked"
+LINE_STAGE_INCOMPLETE: Final[str] = "incomplete"
+"""数字还没齐，或者还挂着一条拦路的待核对问题。"""
+LINE_STAGE_NEEDS_FOOD_ITEM: Final[str] = "needs_food_item"
+"""数据定稿了，但这句描述是**初次入库**——等人在食材页上确认挂到哪个食材。"""
+LINE_STAGE_READY: Final[str] = "ready"
+"""数据定稿、食材已知，这一行不需要人再做任何决定，可以直接入库。"""
+
+
+FOOD_ITEM_FROM_INTAKE_PAGE: Final[str] = "intake_page"
+"""`review_metadata.food_item_match.reason` 的一个取值：**人在食材页上点的**。
+
+它存在的理由是一个时序问题：人在这一页上给一句初次入库的描述挂上食材之后，
+采购历史里**仍然没有**这句描述（`purchases` 要等入库那一下才写）。只看历史命中，
+这一行就永远停在「待建食材」上，入不了库。所以人点过的那一下要留个记号——
+记号落在 10.C 已经在用的那个地方，不另开列。"""
+
+
+def _food_item_settled(line: InvoiceLine, *, history_food_item_id: int | None) -> bool:
+    """这一行的食材算不算「定了」——定了就不必上食材页。
+
+    三条，任一成立即可：
+
+    1. **采购历史上精确命中过这句描述，而且只命中一个食材**。U03 的原话是
+       「命中 → 食材已知，**人不需要做任何决定**，这一行直接入库」，所以这一条
+       不要求这一行已经挂上了那条食材——挂上去的那一下由 `_ready_options` 在
+       入库时补（见那里的说明）。
+       ⚠️ 一句描述历史上指向过**不止一个**食材时 `history_food_item_id` 是 None
+       （05.6 的「只排序、不猜」），那时人必须在这一页上点一下。
+    2. **人在这一页上点过**（`FOOD_ITEM_FROM_INTAKE_PAGE`）。
+    3. 行上挂着食材，而且历史也命中到同一条。
+
+    ⚠️ **「这一行有没有 food_item_id」本身不算判据**：10.C 会按关键词自动建一条
+    食材，那是系统猜的，不是人确认过的事实——那一条只能当这一页上的预填。
+    """
+    match = _review_metadata(line).get("food_item_match") or {}
+    if line.food_item_id is not None and match.get("reason") == FOOD_ITEM_FROM_INTAKE_PAGE:
+        # ⚠️ **人点过的那一下排在历史前面。** 历史是老板以前的决定，这一页上的
+        # 点击是他刚做的决定；让历史压过它，就等于把一次纠正悄悄撤销。
+        return True
+    if history_food_item_id is not None:
+        return line.food_item_id is None or line.food_item_id == history_food_item_id
+    return False
+
+
+def _history_food_item_id(purchases: PurchaseRepository, description: str | None) -> int | None:
+    """这句描述以前**唯一**确认到过的那个食材；没命中或指向多个都返回 None。
+
+    与 `extraction._lookup_by_description` 同一条规则（05.6「只排序、不猜」），
+    但那边读的是草稿写入那一刻、这边读的是入库那一刻——两次之间老板可能刚纠正过
+    一条映射，而**最近纠正过的映射下一张单据就用不上**正是这条功能最容易被察觉的
+    失败方式。
+    """
+    normalized = normalize_name(description or "")
+    if not normalized:
+        return None
+    rows = purchases.description_history(normalized, limit=MATCH_HISTORY_LIMIT)
+    found = {row.food_item_id for row in rows}
+    return next(iter(found)) if len(found) == 1 else None
+
+
+def _line_stage(line: InvoiceLine, *, history_food_item_id: int | None) -> str:
+    """这一行走到哪一步了。**全部派生，没有新增列**。
+
+    `invoice_lines` 上已经有的三个状态（pending / confirmed / skipped）加上
+    「四个必填值齐不齐」「还有没有拦路的待核对问题」，正好表达得出 U03 需要的
+    那个中间态：**数据定稿但未入库** = `pending` + 必填值齐 + 没有拦路问题。
+    所以本次更新**不加列**。
+
+    ⚠️ 「人看过没有」**不单独记**，理由是这一步的设计本身：真正产生事实的那一下
+    是食材页上的入库，而**初次入库的描述一定会在那一页上被看到**；已经命中历史的
+    描述按 U03 的决定「人不需要做任何决定」。再记一个「看过了」的标记，就是给一个
+    没有人会去维护的状态找位置。
+    """
+    if line.status == LINE_STATUS_SKIPPED:
+        return LINE_STAGE_SKIPPED
+    if line.status == LINE_STATUS_CONFIRMED or _active_purchase(line) is not None:
+        return LINE_STAGE_BOOKED
+    if any(getattr(line, name) is None for name in REQUIRED_LINE_FIELDS):
+        return LINE_STAGE_INCOMPLETE
+    if _review_metadata(line).get("issues"):
+        # 这些问题在 `_confirm_one` 里本来就会拦住入账，所以这一行还没定稿。
+        return LINE_STAGE_INCOMPLETE
+    if line.line_kind == LINE_KIND_ADJUSTMENT:
+        # 运费 / 折让没有食材，也不需要这一页。
+        return LINE_STAGE_READY
+    return (
+        LINE_STAGE_READY
+        if _food_item_settled(line, history_food_item_id=history_food_item_id)
+        else LINE_STAGE_NEEDS_FOOD_ITEM
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class FoodItemIntakeEntry:
+    """食材页上的一条：一句**初次入库**的商品描述。
+
+    ⚠️ **按规范化描述去重，整批一页**（2026-12-05 已定），不按单据、不按供应商
+    分页。R04 的「Frozen Tofu Puffs 10BAGx908G/CTN」与「油豆泡 908gx10袋/箱」是
+    同一行的中英两列，去重后只问一次。
+    """
+
+    description: str
+    description_normalized: str
+    line_count: int
+    invoice_ids: tuple[int, ...]
+    line_ids: tuple[int, ...]
+    food_item: FoodItemView | None
+    """当前挂着的食材。它可能是 10.C 按关键词**自动建**的那一条——所以这一页要
+    让人看一眼，而不是直接入库。"""
+    food_item_match: dict | None
+    """这个食材是怎么来的（10.C 记的那一条），界面据此说明来历。"""
+    purchase_unit: str | None
+    source_name: str | None
+    candidates: tuple[MatchCandidateView, ...]
+    """挂到**已有**食材的候选。⚠️ 候选永远只是候选：挂哪一条由人点。"""
+
+
+@dataclass(frozen=True, slots=True)
+class FoodItemIntakeView:
+    """入库前那一页。
+
+    ⚠️ **这一页不阻断**：`ready_line_count` 那些行照常入库，`entries` 里的那些
+    挂「待建食材」，不进价格历史。
+    """
+
+    entries: tuple[FoodItemIntakeEntry, ...]
+    selected_entries: tuple[FoodItemIntakeEntry, ...]
+    """这次入库前已由人选定的描述，供重新打开页面时恢复选中态。"""
+    invoice_ids: tuple[int, ...]
+    ready_line_count: int
+    needs_food_item_line_count: int
+    incomplete_line_count: int
+    booked_line_count: int
+    notes: tuple[str, ...]
+
+
+
+# --- U01b：「这可能不是进货单」那一句提示 -------------------------------------
+#
+# ⚠️ **只提示，不折叠、不跳过、不自动归档。** 员工看到提示，要么继续填，要么点
+# U01a 那个按钮归档。判断权始终在人手里——判断题提示词没有经过步骤 07 那轮评测，
+# 模型答错是可能的，而它的产出只是一句话，答错最多让人多看一眼。
+
+HINT_MONEY_DIRECTION: Final[str] = "money_direction"
+HINT_GOODS_KIND: Final[str] = "goods_kind"
+HINT_NO_LINES_NO_AMOUNT: Final[str] = "no_lines_no_amount"
+"""不要模型的硬判据：读完了，纸上既没有商品行也没有金额。样本 R06（废油回收单）
+就是这一张——它连 `goods_kind` 都不必问。"""
+
+
+@dataclass(frozen=True, slots=True)
+class PurchaseDocHintView:
+    """「本页可能不是进货单，请核实」。只有**可疑**时才存在。"""
+
+    message: str
+    reasons: tuple[str, ...]
+    details: tuple[str, ...]
+    money_direction: str | None
+    goods_kind: str | None
+    evidence: str | None
+
+
+def _purchase_doc_hint(
+    invoice: Invoice, check: PageCheckView
+) -> PurchaseDocHintView | None:
+    """两个来源合成一句提示：U01b 的判断题，加一条不要模型的硬判据。"""
+    header = (
+        json.loads(invoice.raw_document_fields) if invoice.raw_document_fields else {}
+    )
+    answer = header.get("purchase_doc") if isinstance(header, dict) else None
+    answer = answer if isinstance(answer, dict) else {}
+    direction = answer.get("money_direction")
+    goods = answer.get("goods_kind")
+    evidence = answer.get("evidence")
+
+    reasons: list[str] = []
+    details: list[str] = []
+    if direction == "we_receive":
+        reasons.append(HINT_MONEY_DIRECTION)
+        details.append("这张纸上的钱看起来是别人付给我们的，不是我们付出去的。")
+    if goods == "prepared_food":
+        reasons.append(HINT_GOODS_KIND)
+        details.append("纸上列的像是做好的菜，不是原料与物料。")
+    # ⚠️ 硬判据要等识别跑完才算数：还没读过的单据也是 0 行 0 金额，那是「没读」，
+    # 不是「纸上什么也没有」——M05 的 `recognition_status` 分的也是这两件事。
+    if (
+        invoice.recognized_at is not None
+        and check.counted_lines == 0
+        and check.paper_total is None
+    ):
+        reasons.append(HINT_NO_LINES_NO_AMOUNT)
+        details.append("这张纸上既没有读出商品行，也没有读出金额。")
+    if not reasons:
+        return None
+    return PurchaseDocHintView(
+        message="本页可能不是进货单，请核实",
+        reasons=tuple(reasons),
+        details=tuple(details),
+        money_direction=direction if isinstance(direction, str) else None,
+        goods_kind=goods if isinstance(goods, str) else None,
+        evidence=evidence if isinstance(evidence, str) else None,
+    )
+
+
+# --- U02：放行之前的整页对账 -------------------------------------------------
+#
+# `_reconciliation()`（下面那一个）比的是**采购记录上的金额**，而且只在所有行都
+# confirmed / skipped 之后才真的比——它是**收口报告**，回答「入账的数字和纸面对得上
+# 吗」。本节这一个比的是**草稿值与纸面原文**，在提取结束那一刻就成立，回答的是另一个
+# 问题：「模型读出来的这些数字，有没有本地可复核的落地证据」。
+#
+# ⚠️ **两者都要留着，不是一个取代另一个。** 删掉收口那一个就等于删掉「漏了一整行」
+# 唯一会被拦住的时刻（见 `_invoice_status` 的说明）；而收口那一个来得太晚，救不回
+# 逐格确认的那一百多次点击。
+#
+# **为什么这是「默认相信识别结果」的前提。** 步骤 07 实测手写件中文商品名跨模型
+# 分歧率 96.0%、数字 66.9%，而且模型读不出来时会**编造**，编造出来的值看起来和
+# 真值一样；同一轮里「问模型有没有把握」的每一种手段都被实测否决了。所以能用的
+# 判据只有一条：**这个值有没有本地可复核的落地证据**。整页对账就是那条证据——
+# 第二批 8 张真实单据里能用的 6 张上，各行金额之和 = 纸面总额，6/6 分毫不差。
+#
+# ⚠️ **纸面总额必须来自纸面。** `CONTENT_PROMPT` 第 4 条禁止模型把各行相加填进
+# `invoice_total`，这条规则是本节成立的**前提**，放宽它对账就变成拿一个数跟它自己比。
+# ⚠️ **对账抓不到「模型把各行与总额一起改成自洽」的编造**，样本 R08（外卖平台出餐单）
+# 就是那个形状：203.40 + 18.04 = 221.44 完美自洽，整页对账照样通过。它归 U01 管，
+# 不归这里管——两道闸门各管各的，不互相兜底。
+
+PAGE_CHECK_BALANCED: Final[str] = "balanced"
+PAGE_CHECK_MISMATCH: Final[str] = "mismatch"
+PAGE_CHECK_NO_TOTAL: Final[str] = "no_total"
+"""纸面上没有总额（或者没读出来）。**不是 0 差额**，是没法对。"""
+PAGE_CHECK_NO_LINES: Final[str] = "no_lines"
+"""没有参与对账的行。"""
+
+LOCATED_ROW_ARITHMETIC: Final[str] = "row_arithmetic"
+LOCATED_ONLY_BLANK: Final[str] = "only_blank"
+LOCATED_EXTRA_LINE: Final[str] = "extra_line"
+
+RELEASED_PAGE_TOTAL: Final[str] = "page_total"
+RELEASED_MODEL_AGREEMENT: Final[str] = "model_agreement"
+"""第三条放行依据：**两个模型逐字读出同一个值**（`crosscheck.AGREEMENT_NOTE`）。
+
+⚠️ 它与前两条的差别是**证据的种类**，所以闸门也不一样：前两条是本地算术，
+只在纸面有总额且对得平时成立；这一条是提取结束那一刻就定下的事实，与这一页对不
+对得平无关。见 `_agreed_cells()`。
+"""
+
+TOTAL_FROM_HEADER: Final[str] = "header"
+TOTAL_FROM_PAPER_TEXT: Final[str] = "paper_text"
+
+
+@dataclass(frozen=True, slots=True)
+class ReleasedCell:
+    """一格被放行的读数：纸面原文、落进草稿的值，以及放行的依据。
+
+    `basis` 三种，**依据的种类不同，闸门也不同**：
+
+    1. `page_total`——整页对账过了（金额）。
+    2. `row_arithmetic`——这一行自己的 数量 × 单价 = 金额 也算得平（数量、单价）。
+       1 与 2 都是本地算术，只在 `status == balanced` 时给。R01 第 2 行正是靠这
+       两条同时指向 35 的。
+    3. `model_agreement`——两个模型读出同一个值（行内五格）。它背后没有算术，
+       所以**不跟着整页对账一起关**：那个事实在提取结束那一刻就定了。
+
+    ⚠️ `value` 可能是文本或 Decimal；`basis` 记录证据，不表示值的类型。
+    """
+
+    line_id: int
+    line_no: int
+    field: str
+    value: Decimal | str
+    raw_text: str
+    basis: str
+
+
+@dataclass(frozen=True, slots=True)
+class LocatedCell:
+    """差额定位到的那一格。
+
+    ⚠️ **只在单格可解释时才有值**：存在**唯一**一格，改掉它就对平。多格同时错、
+    或者无唯一解时这里是 None，界面只标整页。不划这条线，定位算法会在多错的单子上
+    给出一个看起来很确定的错误答案——那比不定位更糟。
+    """
+
+    line_id: int
+    line_no: int
+    field: str
+    current: Decimal | None
+    suggested: Decimal | None
+    reason: str
+    message: str
+
+
+@dataclass(frozen=True, slots=True)
+class PageCheckView:
+    """提取结束那一刻的整页对账（U02）。
+
+    它是**派生值**，每次读单据时重算，不落列——与「标准化价格不落列」同一条：
+    人改掉一格之后对账结果必须立刻跟着变，落一列回填就会出现「列里存着旧结论，
+    而它看起来仍然像个可信的判断」。
+    """
+
+    status: str
+    paper_total: Decimal | None
+    paper_total_source: str | None
+    line_total: Decimal | None
+    difference: Decimal | None
+    tolerance: Decimal
+    counted_lines: int
+    unreadable_lines: int
+    """金额既没填、纸面原文也解析不出来的行数。≥2 时**不给差额**：拿一个少算了
+    两格的和去报差额，看起来像一个具体的错误。"""
+    released: tuple[ReleasedCell, ...]
+    """算术放行只在对平时给；双模型一致的行内读数与整页对账结果无关。"""
+    located: LocatedCell | None
+    notes: tuple[str, ...]
+
+
+def _paper_number(raw_fields: dict | None, field: str) -> tuple[Decimal | None, str | None]:
+    """从原始识别证据里取一个数值格的（解析值, 原文）。
+
+    只认 `recognized` 的格子：`unreadable` 与 `missing` 本来就没有值，
+    而把破折号之类的原文硬解析成数字正是 `normalization` 明确拒绝的事。
+    """
+    found = (raw_fields or {}).get(field)
+    if not isinstance(found, dict) or found.get("status") != "recognized":
+        return None, None
+    raw = found.get("raw_text")
+    if not isinstance(raw, str) or not raw.strip():
+        return None, None
+    normalized = normalize_number_text(raw, number_format=NUMBER_FORMAT_AUTO)
+    if not normalized.ok:
+        return None, raw
+    return _page_decimal(normalized.text, field=field), raw
+
+
+def _page_decimal(text: str, *, field: str) -> Decimal | None:
+    scale = QUANTITY_SCALE if field == "quantity" else (
+        UNIT_PRICE_SCALE if field == "unit_price" else AMOUNT_SCALE
+    )
+    try:
+        return parse_decimal(
+            text, field=field, scale=scale, allow_zero=True, allow_negative=True
+        )
+    except ValidationError:
+        return None
+
+
+def _paper_text(
+    raw_fields: dict | None, field: str, *, max_length: int
+) -> tuple[str | None, str | None]:
+    """从原始识别证据里取一个文本格的（值, 原文）——**只在两个模型读法一致时**。
+
+    文本格没有算术可复核，它的落地证据是 `crosscheck` 写下的 `agreement`。
+    少了它，单模型配置（含 `OCR_PROVIDER=fake`、以及某个模型调用失败
+    之后只剩一个证人的那一页）下一个**没有任何证人**的读数也会被自动填进草稿——
+    而步骤 07 实测过：模型读不出来的时候会编造，编造出来的值看起来和真值一样。
+
+    ⚠️ 只做全角转半角，不清洗、不猜——与 `extraction._prepare_value` 对文本字段
+    同一份口径。
+    """
+    found = (raw_fields or {}).get(field)
+    if not isinstance(found, dict) or found.get("status") != "recognized":
+        return None, None
+    if found.get("agreement") != AGREEMENT_NOTE:
+        return None, None
+    raw = found.get("raw_text")
+    if not isinstance(raw, str) or not raw.strip():
+        return None, None
+    folded, _ = fold_width(raw)
+    text = folded.strip()[:max_length]
+    return (text or None), raw
+
+
+def _cell_value(line: InvoiceLine, field: str, raw_fields: dict | None):
+    """这一格现在算哪个值：草稿值优先，草稿是空的就用纸面原文。
+
+    返回（值, 原文, 是否来自纸面）。分歧格或不足两个模型时草稿仍可能为空；
+    原文提供对账证据。
+    """
+    stored = getattr(line, field)
+    if stored is not None:
+        return stored, None, False
+    # ⚠️ 证据摊在 `raw_fields["fields"]` 下面（`extraction._draft_from_fields` 与
+    # `_raw_document_json` 同一个形状），不是顶层。
+    value, raw = _paper_number((raw_fields or {}).get("fields"), field)
+    return value, raw, value is not None
+
+
+def _page_check(invoice: Invoice) -> PageCheckView:
+    """算一次放行之前的整页对账。口径见 `PageCheckView` 与本节开头的说明。"""
+    notes: list[str] = []
+    paper_total = invoice.invoice_total
+    paper_total_source = TOTAL_FROM_HEADER if paper_total is not None else None
+    if paper_total is None:
+        header = (
+            json.loads(invoice.raw_document_fields)
+            if invoice.raw_document_fields
+            else {}
+        )
+        value, _ = _paper_number(header.get("fields") if isinstance(header, dict) else None,
+                                 FIELD_INVOICE_TOTAL)
+        if value is not None:
+            paper_total = value
+            paper_total_source = TOTAL_FROM_PAPER_TEXT
+            notes.append(
+                "纸面总额取自识别出来的原文——单据头未能预填，"
+                "所以 `invoices.invoice_total` 是空的。它仍然是**纸面上印着/写着的"
+                "那个数**，不是各行相加出来的。"
+            )
+
+    counted: list[tuple[InvoiceLine, dict | None]] = []
+    for line in invoice.lines:
+        if line.status == LINE_STATUS_SKIPPED:
+            continue
+        counted.append((line, json.loads(line.raw_fields) if line.raw_fields else None))
+
+    if not counted:
+        return PageCheckView(
+            status=PAGE_CHECK_NO_LINES, paper_total=paper_total,
+            paper_total_source=paper_total_source, line_total=None, difference=None,
+            tolerance=AMOUNT_TOLERANCE, counted_lines=0, unreadable_lines=0,
+            released=(), located=None, notes=tuple(notes),
+        )
+
+    # 双模型一致的行内读数与整页对账无关，`no_total` / `mismatch` 也可放行。
+    agreed_cells = _agreed_cells(counted)
+
+    amounts: dict[int, Decimal] = {}
+    blanks: list[InvoiceLine] = []
+    for line, raw_fields in counted:
+        value, _, _ = _cell_value(line, "line_amount", raw_fields)
+        if value is None:
+            blanks.append(line)
+        else:
+            amounts[line.id] = value
+    line_total = sum(amounts.values(), Decimal("0.00"))
+
+    if paper_total is None:
+        notes.append(
+            "纸面上没有总额，整页对账这道闸门对这张纸不成立——手写采购单常常如此。"
+            "没有双模型一致证据的数字格仍然逐格由人核对。"
+        )
+        return PageCheckView(
+            status=PAGE_CHECK_NO_TOTAL, paper_total=None, paper_total_source=None,
+            line_total=line_total, difference=None, tolerance=AMOUNT_TOLERANCE,
+            counted_lines=len(counted), unreadable_lines=len(blanks),
+            released=agreed_cells, located=None, notes=tuple(notes),
+        )
+
+    difference = paper_total - line_total
+
+    if len(blanks) >= 2:
+        notes.append(
+            f"有 {len(blanks)} 行的金额既没填、纸面原文也解析不出来，"
+            "这一页对不了账——少算了两格的和报出来的差额会看起来像一个具体的错误。"
+        )
+        return PageCheckView(
+            status=PAGE_CHECK_MISMATCH, paper_total=paper_total,
+            paper_total_source=paper_total_source, line_total=line_total,
+            difference=None, tolerance=AMOUNT_TOLERANCE, counted_lines=len(counted),
+            unreadable_lines=len(blanks), released=agreed_cells, located=None,
+            notes=tuple(notes),
+        )
+
+    if len(blanks) == 1:
+        located = None
+        if difference > AMOUNT_TOLERANCE:
+            located = LocatedCell(
+                line_id=blanks[0].id, line_no=blanks[0].line_no, field="line_amount",
+                current=None, suggested=difference, reason=LOCATED_ONLY_BLANK,
+                message=(
+                    f"只有第 {blanks[0].line_no} 行的金额是空的，"
+                    f"纸面总额减去其余各行正好是 {difference}。请对着原件核对这一格。"
+                ),
+            )
+        else:
+            notes.append(
+                f"第 {blanks[0].line_no} 行的金额是空的，而其余各行已经等于纸面总额——"
+                "要么这一行是 0 元，要么有一行多读了。请对着原件看一眼。"
+            )
+        return PageCheckView(
+            status=PAGE_CHECK_MISMATCH, paper_total=paper_total,
+            paper_total_source=paper_total_source, line_total=line_total,
+            difference=difference, tolerance=AMOUNT_TOLERANCE,
+            counted_lines=len(counted), unreadable_lines=1, released=agreed_cells,
+            located=located, notes=tuple(notes),
+        )
+
+    if abs(difference) <= AMOUNT_TOLERANCE:
+        arithmetic_cells = _released_cells(counted, amounts)
+        arithmetic_fields = {(cell.line_id, cell.field) for cell in arithmetic_cells}
+        return PageCheckView(
+            status=PAGE_CHECK_BALANCED, paper_total=paper_total,
+            paper_total_source=paper_total_source, line_total=line_total,
+            difference=difference, tolerance=AMOUNT_TOLERANCE,
+            counted_lines=len(counted), unreadable_lines=0,
+            released=arithmetic_cells + tuple(
+                cell for cell in agreed_cells
+                if (cell.line_id, cell.field) not in arithmetic_fields
+            ), located=None,
+            notes=tuple(notes),
+        )
+
+    located, extra_notes = _locate_single_cell(counted, amounts, difference)
+    notes.extend(extra_notes)
+    return PageCheckView(
+        status=PAGE_CHECK_MISMATCH, paper_total=paper_total,
+        paper_total_source=paper_total_source, line_total=line_total,
+        difference=difference, tolerance=AMOUNT_TOLERANCE,
+        counted_lines=len(counted), unreadable_lines=0, released=agreed_cells,
+        located=located, notes=tuple(notes),
+    )
+
+
+def _released_cells(
+    counted: Sequence[tuple[InvoiceLine, dict | None]], amounts: dict[int, Decimal]
+) -> tuple[ReleasedCell, ...]:
+    """对平之后，哪些空格子可以直接用纸面读数填上。
+
+    两层，依据不同，所以 `basis` 分开记：
+
+    1. **金额**——整页对账刚刚验过这一列的和。
+    2. **数量与单价**——只在这一行自己的 `数量 × 单价 ≈ 金额` 也算得平时才放行。
+       那是**第二条独立算术**；算不平就不给，哪怕整页是平的。
+
+    ⚠️ 已经有草稿值的格子不在其中：放行是给空格子的，不是拿模型读数去覆盖人填的值。
+    ⚠️ **本函数只认算术证据**。双模型一致的行内读数在 `_agreed_cells()` 里，
+    不跟着整页对账一起关；同一格两种证据都有时保留算术依据，不重复放行。
+    """
+    released: list[ReleasedCell] = []
+    for line, raw_fields in counted:
+        amount, amount_raw, amount_from_paper = _cell_value(line, "line_amount", raw_fields)
+        if amount_from_paper and amount_raw is not None and amount is not None:
+            released.append(ReleasedCell(
+                line_id=line.id, line_no=line.line_no, field="line_amount",
+                value=amount, raw_text=amount_raw, basis=RELEASED_PAGE_TOTAL,
+            ))
+        quantity, quantity_raw, quantity_from_paper = _cell_value(line, "quantity", raw_fields)
+        price, price_raw, price_from_paper = _cell_value(line, "unit_price", raw_fields)
+        if quantity is None or price is None or amount is None:
+            continue
+        product = (quantity * price).quantize(Decimal(1).scaleb(-AMOUNT_SCALE))
+        if abs(product - amount) > AMOUNT_TOLERANCE:
+            continue
+        if quantity_from_paper and quantity_raw is not None:
+            released.append(ReleasedCell(
+                line_id=line.id, line_no=line.line_no, field="quantity",
+                value=quantity, raw_text=quantity_raw, basis=LOCATED_ROW_ARITHMETIC,
+            ))
+        if price_from_paper and price_raw is not None:
+            released.append(ReleasedCell(
+                line_id=line.id, line_no=line.line_no, field="unit_price",
+                value=price, raw_text=price_raw, basis=LOCATED_ROW_ARITHMETIC,
+            ))
+    return tuple(released)
+
+
+_TEXT_RELEASE_FIELDS: Final[dict[str, tuple[str, int]]] = {
+    "description": (FIELD_ITEM_DESCRIPTION, DESCRIPTION_MAX_LENGTH),
+    "purchase_unit": (FIELD_UNIT, PURCHASE_UNIT_MAX_LENGTH),
+}
+_NUMBER_RELEASE_FIELDS: Final[dict[str, str]] = {
+    "quantity": FIELD_QUANTITY,
+    "unit_price": FIELD_UNIT_PRICE,
+    "line_amount": FIELD_LINE_AMOUNT,
+}
+
+
+def _agreed_cells(
+    counted: Sequence[tuple[InvoiceLine, dict | None]]
+) -> tuple[ReleasedCell, ...]:
+    """行内五格：两个模型读法一致就放行，**不看整页对账**。
+
+    ⚠️ **商品名称不是食材。** 它是纸面上印着/写着的那一行字（`pork A`、`pork CT`），
+    「这一行字对应后台哪个食材」是另一件事——一个 `pork` 可以对应好几种写法——
+    在入库前那一页上统一问（U03 / U13）。这里一个字都不动 `food_item_id`。
+    原先这一格被挡在放行之外，写的理由是「品名归 U03 管：从食材库里选，不是让人
+    改文字」，那条理由把这两件事当成了一件：**选食材是一道决定，抄一行字不是**。
+
+    `purchase_unit` 保留纸面写法；是否能归一为 `lb` 等 token 是入账与标准价的
+    后续判断，认不出的写法也能存草稿。数字先按现有数值口径解析，不能解析就不放行。
+    数量 0 仍需人工核对：模型曾把税率代码当数量，且算术不能发现这种错误。
+    """
+    released: list[ReleasedCell] = []
+    for line, raw_fields in counted:
+        fields = (raw_fields or {}).get("fields")
+        for column, (evidence_field, max_length) in _TEXT_RELEASE_FIELDS.items():
+            if getattr(line, column) is not None:
+                continue
+            value, raw = _paper_text(fields, evidence_field, max_length=max_length)
+            if value is None or raw is None:
+                continue
+            released.append(ReleasedCell(
+                line_id=line.id, line_no=line.line_no, field=column,
+                value=value, raw_text=raw, basis=RELEASED_MODEL_AGREEMENT,
+            ))
+        for column, evidence_field in _NUMBER_RELEASE_FIELDS.items():
+            if getattr(line, column) is not None:
+                continue
+            evidence = (fields or {}).get(evidence_field)
+            if not isinstance(evidence, dict) or evidence.get("agreement") != AGREEMENT_NOTE:
+                continue
+            value, raw = _paper_number(fields, evidence_field)
+            if value is None or raw is None or (column == "quantity" and value == 0):
+                continue
+            released.append(ReleasedCell(
+                line_id=line.id, line_no=line.line_no, field=column,
+                value=value, raw_text=raw, basis=RELEASED_MODEL_AGREEMENT,
+            ))
+    return tuple(released)
+
+
+def _locate_single_cell(
+    counted: Sequence[tuple[InvoiceLine, dict | None]],
+    amounts: dict[int, Decimal],
+    difference: Decimal,
+) -> tuple[LocatedCell | None, list[str]]:
+    """差额定位：**只在存在唯一一格、改掉它就对平时**才指出那一格。
+
+    两类候选，都是样本 2.2 里真实发生过的：
+
+    - **这一格读错了**（R01）：这一行印着 `價格 3.5x × 數量 10盒`，行内算术说金额
+      该是 35，而纸面上那一格肉眼读像 `75`。把它换成 35，整页就从 158.99 变成
+      118.99 = 纸面总额。**两条独立算术同时指向同一格**。
+    - **这一行是划掉的**（R02）：被划掉的总额 577 减最终总额 554 = 23，正好是那条
+      划掉的行的金额——差额自己说出了多出来的是哪一行。
+
+    ⚠️ 两类候选加起来多于一个就**什么都不指**。
+    """
+    candidates: list[LocatedCell] = []
+    for line, raw_fields in counted:
+        amount = amounts.get(line.id)
+        if amount is None:
+            continue
+        quantity, _, _ = _cell_value(line, "quantity", raw_fields)
+        price, _, _ = _cell_value(line, "unit_price", raw_fields)
+        if quantity is not None and price is not None:
+            product = (quantity * price).quantize(Decimal(1).scaleb(-AMOUNT_SCALE))
+            if abs(difference - (product - amount)) <= AMOUNT_TOLERANCE and product != amount:
+                candidates.append(LocatedCell(
+                    line_id=line.id, line_no=line.line_no, field="line_amount",
+                    current=amount, suggested=product, reason=LOCATED_ROW_ARITHMETIC,
+                    message=(
+                        f"第 {line.line_no} 行：这一行写着的 数量 × 单价 = {product}，"
+                        f"而金额那一格读成了 {amount}。改成 {product} 整页就对平了——"
+                        "请对着原件核对这一格。"
+                    ),
+                ))
+        if abs(difference + amount) <= AMOUNT_TOLERANCE:
+            candidates.append(LocatedCell(
+                line_id=line.id, line_no=line.line_no, field="line_amount",
+                current=amount, suggested=None, reason=LOCATED_EXTRA_LINE,
+                message=(
+                    f"第 {line.line_no} 行的金额 {amount} 正好等于这一页多出来的差额。"
+                    "纸上这一行是不是被划掉了？确实划掉了就移除这一行。"
+                ),
+            ))
+    if len(candidates) == 1:
+        return candidates[0], []
+    if not candidates:
+        return None, [
+            "差额对不上任何单独一格，所以**只标整页、不猜是哪一格**。"
+            "请对着原件把这一页的数字看一遍。"
+        ]
+    return None, [
+        f"有 {len(candidates)} 种改法都能让这一页对平，没有唯一解，"
+        "所以只标整页、不指某一格——在多错的单子上指出一格会给出一个"
+        "看起来很确定的错误答案。"
+    ]
 
 
 def _reconciliation(invoice: Invoice) -> ReconciliationView:
@@ -1541,6 +2307,402 @@ class InvoiceService:
                 ),
             )
 
+    # --- U03：入库前的食材页 ------------------------------------------------
+
+    def food_item_intake(self, invoice_ids: Sequence[int]) -> FoodItemIntakeView:
+        """入库前那一页：这一批里**初次入库**的商品描述，按规范化描述去重。
+
+        **判据是采购历史上的精确命中**（`purchases.original_description_normalized`，
+        索引已在）。命中 → 食材已知，这一行不需要人做任何决定；没命中 → 进这一页。
+
+        ⚠️ **不拿「这一行有没有 food_item_id」当判据**：10.C 会按关键词自动建一条
+        食材，那是系统猜的。它仍然有用——它是这一页上的预填，而这一页存在的理由
+        就是让人看它一眼。
+
+        ⚠️ **整批一页，不按单据、不按供应商分页**（2026-12-05 已定）。R04 的
+        「Frozen Tofu Puffs 10BAGx908G/CTN」与「油豆泡 908gx10袋/箱」是同一行的
+        中英两列，去重后只问一次。
+
+        ⚠️ **U02 的对账不是这里的硬闸门。** 「数据定稿」只要求四个必填值齐、没有
+        拦路的待核对问题。把 `page_check == balanced` 做成硬条件会把**纸面上根本
+        没有总额**的手写单全部挡在入库之外——而那是常态（样本 R01/R02 有总额，
+        更多的手写单没有）。对账结果在单据响应里，界面照常摆出来。
+        """
+        ids = sorted({int(value) for value in invoice_ids})
+        if not ids:
+            raise ValidationError("请至少指定一张单据。", details={"field": "invoice_ids"})
+        with self._database.unit_of_work() as session:
+            repository = InvoiceRepository(session)
+            purchases = PurchaseRepository(session)
+            ready = needs = incomplete = booked = 0
+            grouped: dict[str, dict[str, Any]] = {}
+            selected_grouped: dict[str, dict[str, Any]] = {}
+            known: dict[str, int | None] = {}
+            for invoice_id in ids:
+                invoice = repository.get(invoice_id)
+                if invoice is None:
+                    raise NotFoundError(
+                        f"单据 {invoice_id} 不存在。", details={"invoice_id": invoice_id}
+                    )
+                if invoice.voided_at is not None or invoice.not_purchase_at is not None:
+                    # 作废的与归档成「不是进货单」的都不进这一页：它们不会入库。
+                    continue
+                for line in invoice.lines:
+                    key = normalize_name(line.description or "")
+                    if key and key not in known:
+                        known[key] = _history_food_item_id(purchases, line.description)
+                    stage = _line_stage(
+                        line, history_food_item_id=known.get(key) if key else None
+                    )
+                    if (
+                        line.status == LINE_STATUS_PENDING
+                        and line.line_kind == LINE_KIND_PURCHASE
+                        and line.food_item_id is not None
+                        and (_review_metadata(line).get("food_item_match") or {}).get("reason")
+                        == FOOD_ITEM_FROM_INTAKE_PAGE
+                    ):
+                        selected = selected_grouped.setdefault(key, {
+                            "description": line.description or "",
+                            "invoice_ids": [], "line_ids": [], "line": line,
+                        })
+                        selected["invoice_ids"].append(invoice.id)
+                        selected["line_ids"].append(line.id)
+                    if stage == LINE_STAGE_SKIPPED:
+                        continue
+                    if stage == LINE_STAGE_BOOKED:
+                        booked += 1
+                        continue
+                    if stage == LINE_STAGE_INCOMPLETE:
+                        incomplete += 1
+                        continue
+                    if stage == LINE_STAGE_READY:
+                        ready += 1
+                        continue
+                    needs += 1
+                    entry = grouped.setdefault(key, {
+                        "description": line.description or "",
+                        "invoice_ids": [],
+                        "line_ids": [],
+                        "line": line,
+                    })
+                    entry["invoice_ids"].append(invoice.id)
+                    entry["line_ids"].append(line.id)
+            def entry_view(key: str, data: dict[str, Any]) -> FoodItemIntakeEntry:
+                return FoodItemIntakeEntry(
+                    description=data["description"],
+                    description_normalized=key,
+                    line_count=len(data["line_ids"]),
+                    invoice_ids=tuple(sorted(set(data["invoice_ids"]))),
+                    line_ids=tuple(data["line_ids"]),
+                    food_item=(
+                        FoodItemView.of(data["line"].food_item)
+                        if data["line"].food_item is not None
+                        else None
+                    ),
+                    food_item_match=_review_metadata(data["line"]).get("food_item_match"),
+                    purchase_unit=data["line"].purchase_unit,
+                    source_name=(
+                        data["line"].source_name or data["line"].invoice.source_name
+                    ),
+                    candidates=self._match_candidates(
+                        session,
+                        description=data["description"],
+                        source_name=(
+                            data["line"].source_name or data["line"].invoice.source_name
+                        ),
+                    ),
+                )
+
+            entries = tuple(entry_view(key, data) for key, data in grouped.items())
+            selected_entries = tuple(
+                entry_view(key, data) for key, data in selected_grouped.items()
+            )
+            notes: list[str] = []
+            if not entries and not selected_entries and (ready or booked):
+                notes.append(
+                    "这一批没有初次入库的商品——每一句描述以前都确认过食材，"
+                    "直接入库即可。"
+                )
+            if incomplete:
+                notes.append(
+                    f"还有 {incomplete} 行的数字没填齐（或者挂着待核对的问题），"
+                    "它们不在这一页上，也不会入库。"
+                )
+            return FoodItemIntakeView(
+                entries=entries,
+                selected_entries=selected_entries,
+                invoice_ids=tuple(ids),
+                ready_line_count=ready,
+                needs_food_item_line_count=needs,
+                incomplete_line_count=incomplete,
+                booked_line_count=booked,
+                notes=tuple(notes),
+            )
+
+    def assign_food_item(
+        self,
+        invoice_ids: Sequence[int],
+        *,
+        description_normalized: Any,
+        food_item_id: Any,
+    ) -> FoodItemIntakeView:
+        """在食材页上把一句描述挂到一个食材上——**这一批里所有写着这句话的行一起挂**。
+
+        去重的代价在这里兑现：人点一下，同一句描述在三张单上的五行一起挂上。
+        ⚠️ 它**只改草稿上的 `food_item_id`，不写 `purchases`**。写采购记录仍然只有
+        一个入口——`confirm_lines`（步骤 05 的规则一个字都没改，只是「确认」那一下
+        挪到了这一页之后）。
+        """
+        ids = sorted({int(value) for value in invoice_ids})
+        key = require_text(
+            description_normalized, field="description_normalized",
+            max_length=DESCRIPTION_MAX_LENGTH,
+        )
+        if type(food_item_id) is not int or food_item_id < 1:
+            raise ValidationError(
+                "food_item_id 必须是正整数。", details={"field": "food_item_id"}
+            )
+        with self._database.unit_of_work() as session:
+            if FoodItemRepository(session).get(food_item_id) is None:
+                raise NotFoundError(
+                    f"食材 {food_item_id} 不存在。", details={"food_item_id": food_item_id}
+                )
+            repository = InvoiceRepository(session)
+            touched = 0
+            for invoice_id in ids:
+                invoice = repository.get(invoice_id)
+                if invoice is None:
+                    raise NotFoundError(
+                        f"单据 {invoice_id} 不存在。", details={"invoice_id": invoice_id}
+                    )
+                if invoice.voided_at is not None or invoice.not_purchase_at is not None:
+                    continue
+                for line in invoice.lines:
+                    if line.status != LINE_STATUS_PENDING:
+                        continue
+                    if line.line_kind != LINE_KIND_PURCHASE:
+                        continue
+                    if normalize_name(line.description or "") != key:
+                        continue
+                    line.food_item_id = food_item_id
+                    # 人点过的那一下要留个记号：采购历史要等入库才写，只看历史命中
+                    # 这一行会永远停在「待建食材」上。记号落在 10.C 已经在用的
+                    # 那个地方，不另开列。
+                    review = _review_metadata(line)
+                    review["food_item_match"] = {
+                        "reason": FOOD_ITEM_FROM_INTAKE_PAGE,
+                        "food_item_id": food_item_id,
+                    }
+                    line.review_metadata = json.dumps(review, ensure_ascii=False)
+                    line.version += 1
+                    touched += 1
+            if touched == 0:
+                raise ConflictError(
+                    "这一批里已经没有写着这句描述、还没入库的行了，请刷新这一页。",
+                    details={"description_normalized": key},
+                )
+            session.flush()
+        logger.info(
+            "food-item intake: %s lines mapped to food item %s", touched, food_item_id
+        )
+        return self.food_item_intake(ids)
+
+    def unassign_food_item(
+        self, invoice_ids: Sequence[int], *, description_normalized: Any
+    ) -> FoodItemIntakeView:
+        """撤销食材页上的人工选择；只处理尚未入账且由此页挂上的行。"""
+        ids = sorted({int(value) for value in invoice_ids})
+        key = require_text(
+            description_normalized, field="description_normalized",
+            max_length=DESCRIPTION_MAX_LENGTH,
+        )
+        with self._database.unit_of_work() as session:
+            repository = InvoiceRepository(session)
+            touched = 0
+            for invoice_id in ids:
+                invoice = repository.get(invoice_id)
+                if invoice is None:
+                    raise NotFoundError(
+                        f"单据 {invoice_id} 不存在。", details={"invoice_id": invoice_id}
+                    )
+                if invoice.voided_at is not None or invoice.not_purchase_at is not None:
+                    continue
+                for line in invoice.lines:
+                    if line.status != LINE_STATUS_PENDING or line.line_kind != LINE_KIND_PURCHASE:
+                        continue
+                    if normalize_name(line.description or "") != key:
+                        continue
+                    review = _review_metadata(line)
+                    if (review.get("food_item_match") or {}).get("reason") != FOOD_ITEM_FROM_INTAKE_PAGE:
+                        continue
+                    line.food_item_id = None
+                    review.pop("food_item_match", None)
+                    line.review_metadata = json.dumps(review, ensure_ascii=False)
+                    line.version += 1
+                    touched += 1
+            if touched == 0:
+                raise ConflictError(
+                    "这句描述没有可取消的食材选择，请刷新这一页。",
+                    details={"description_normalized": key},
+                )
+            session.flush()
+        return self.food_item_intake(ids)
+
+    def book_ready_lines(
+        self, invoice_ids: Sequence[int], *, accept_amount_mismatch: bool = False
+    ) -> dict[str, Any]:
+        """把「数据定稿、食材已知」的行入库——**挂上食材的那一下才写 `purchases`**。
+
+        ⚠️ **不阻断**：没挂上食材的行原样留着（「待建食材」），不进价格历史，
+        也不拦住同一批里别的行。这正是 1.3 定的那一条。
+
+        入账走的仍然是 `confirm_lines`——步骤 05 的「采购记录的唯一入口是对某一行
+        点确认」一个字都没改，只是那一下从逐行核对的中途挪到了这一页。
+
+        ⚠️ `accept_amount_mismatch` 是**这条路唯一的放宽**，2026-12-07 加的：
+        入账收口到整张单据之后，逐行的「仍按纸面金额入账」没有了入口，而
+        `AmountMismatchError` 是**人才答得上来的问题**（「原件上写的确实是这个数
+        吗」）——不给它一条路，一张行内算术对不平的单子就谁也入不了账。
+        默认仍是 `False`：第一次 book 照旧把那几行报成 `failed`，**人看过差额、
+        点过那一下**才带 `True` 重发。⚠️ 它作用在这一次 book 的**所有**行上，
+        不是只放过某几行——界面在重发之前要把是哪几行、差多少写出来。
+        """
+        ids = sorted({int(value) for value in invoice_ids})
+        view = self.food_item_intake(ids)
+        if view.ready_line_count == 0:
+            raise ConflictError(
+                "这一批没有可以入库的行：要么数字还没填齐，要么还在等食材。",
+                details={
+                    "needs_food_item_line_count": view.needs_food_item_line_count,
+                    "incomplete_line_count": view.incomplete_line_count,
+                },
+            )
+        results: list[ConfirmResult] = []
+        for invoice_id in ids:
+            options = self._ready_options(
+                invoice_id, accept_amount_mismatch=accept_amount_mismatch
+            )
+            if options:
+                results.extend(
+                    self._confirm_one(invoice_id, option) for option in options
+                )
+        booked = sum(1 for result in results if result.ok)
+        return {
+            "booked": booked,
+            "failed": len(results) - booked,
+            "results": tuple(results),
+            "intake": self.food_item_intake(ids),
+        }
+
+    def _ready_options(
+        self, invoice_id: int, *, accept_amount_mismatch: bool = False
+    ) -> tuple[ConfirmOption, ...]:
+        """这张单据上哪几行现在就能入库。读一次，确认在各自的事务里跑。"""
+        with self._database.unit_of_work() as session:
+            invoice = InvoiceRepository(session).get(invoice_id)
+            if invoice is None or invoice.voided_at is not None:
+                return ()
+            if invoice.not_purchase_at is not None:
+                return ()
+            purchases = PurchaseRepository(session)
+            known: dict[str, int | None] = {}
+            chosen: list[ConfirmOption] = []
+            for line in invoice.lines:
+                key = normalize_name(line.description or "")
+                if key and key not in known:
+                    known[key] = _history_food_item_id(purchases, line.description)
+                history_food_item_id = known.get(key) if key else None
+                if _line_stage(
+                    line, history_food_item_id=history_food_item_id
+                ) != LINE_STAGE_READY:
+                    continue
+                # ⚠️ 行上还没挂食材、而历史**唯一**指向一条时，在这里把它带上。
+                # 入库仍然要求显式给出 `food_item_id`（步骤 05 的规则没改），
+                # 而这个值来自老板自己以前确认过的那些采购记录，不是系统猜的。
+                chosen.append(ConfirmOption(
+                    line_id=line.id,
+                    version=line.version,
+                    food_item_id=(
+                        history_food_item_id
+                        if line.food_item_id is None and history_food_item_id is not None
+                        else UNSET
+                    ),
+                    accept_amount_mismatch=accept_amount_mismatch,
+                ))
+            return tuple(chosen)
+
+    def accept_page_numbers(self, invoice_id: int) -> InvoiceView:
+        """整页放行：把有落地证据的读数一次写进草稿（U02）。
+
+        导师第 1 条的原话是「从首页到存好一张两行的单子要点大约 30 下，每多一行再多
+        约 9 下」，那 9 下里有一半是逐格的「此数据正确」。这个方法把它们合成**一下**。
+
+        **闸门写在数据里，不写在界面上**：这个接口写的就是 `PageCheckView.released`
+        里的那些格子，一格不多。界面少判断一次，也就少一处可以绕过闸门的地方。
+
+        ⚠️ **判据是 `released` 非空，不是 `status == balanced`**（2026-12-07）。
+        两者原先是一回事，因为放行只有算术这一种证据；双模型一致的行内读数与
+        整页是否对平无关。纸上无总额时，也能自动填好有一致证据的格子。
+
+        **一次事务**：这是人点的**一下**，不是十次。⚠️ 这与「逐行确认一行失败不
+        回滚其它行」不冲突——那条规矩是给**入账**定的，一行一条采购记录；这里写的
+        是草稿值，没有任何一行会因此进价格历史。
+
+        **只填空格子**，不覆盖人填过的值（`_released_cells` 与 `_agreed_cells`
+        各自已经保证）。采购单位保存纸面原文，规范化留到入账时。
+        """
+        with self._database.unit_of_work() as session:
+            invoice = self._load_invoice(session, invoice_id)
+            self._require_not_voided(invoice)
+            self._require_not_archived(invoice)
+            check = _page_check(invoice)
+            if not check.released:
+                if check.status != PAGE_CHECK_BALANCED:
+                    raise ConflictError(
+                        "这一页还没对平，而且没有一格是两个模型读法一致的，不能整页"
+                        "放行。请逐格核对，或者先按提示改掉指出来的那一格。",
+                        details={
+                            "invoice_id": invoice_id,
+                            "page_check_status": check.status,
+                        },
+                    )
+                raise ConflictError(
+                    "这一页能放行的格子已经都填好了，没有需要放行的格子。",
+                    details={"invoice_id": invoice_id},
+                )
+            by_line: dict[int, list[ReleasedCell]] = {}
+            for cell in check.released:
+                by_line.setdefault(cell.line_id, []).append(cell)
+            for line in invoice.lines:
+                cells = by_line.get(line.id)
+                if not cells:
+                    continue
+                for cell in cells:
+                    setattr(line, cell.field, cell.value)
+                if line.review_metadata:
+                    review = _review_metadata(line)
+                    # ⚠️ 两套名字：`cell.field` 是草稿列名，`issues` 里的 `field` 是
+                    # 识别契约里的字段名（`LINE_FIELDS`）。三格数字两边同名，商品名称
+                    # 不同（`description` vs `item_description`），所以两个都放进去。
+                    filled = {cell.field for cell in cells}
+                    filled |= {
+                        _TEXT_RELEASE_FIELDS[name][0]
+                        for name in filled
+                        if name in _TEXT_RELEASE_FIELDS
+                    }
+                    review["issues"] = [
+                        issue for issue in review.get("issues", [])
+                        if issue["field"] not in filled
+                    ]
+                    line.review_metadata = json.dumps(review, ensure_ascii=False)
+                line.version += 1
+            session.flush()
+            logger.info(
+                "invoice %s page-released %s cells on %s lines",
+                invoice_id, len(check.released), len(by_line),
+            )
+            return self._view(session, invoice, with_candidates=True)
+
     def delete_line(self, invoice_id: int, line_id: int) -> None:
         """删掉一行。
 
@@ -1581,6 +2743,7 @@ class InvoiceService:
             with self._database.unit_of_work() as session:
                 invoice = self._load_invoice(session, invoice_id)
                 self._require_not_voided(invoice)
+                self._require_not_archived(invoice)
                 options = tuple(
                     ConfirmOption(line_id=line.id)
                     for line in invoice.lines
@@ -1655,6 +2818,98 @@ class InvoiceService:
             session.flush()
             return self._view(session, invoice, with_candidates=True)
 
+    def mark_not_purchase(self, invoice_id: int) -> InvoiceView:
+        """「这不是进货单」：一下归档整张单据（U01a）。
+
+        导师第 8 条：废油回收单（R06，没有金额）与外卖平台出餐单（R08，是销售）
+        现在只能删掉，或者一行行写原因跳过。这个方法是第三条路。
+
+        **归档做的事与不做的事**：
+
+        - **不建草稿、不写采购记录、不要求逐行写跳过原因。** 行留在原地，原件留在
+          原地，整理页上那几页也留在原地——只是这张单据不再要求任何人处理它。
+        - **可撤销**（`clear_not_purchase`），撤销之后一个字都没变。
+
+        **一道拦路：已经入账的行。** 有未作废的采购记录时报 409 并指出下一步——
+        那条路是「撤销确认」或作废单据加采购修订，不能让归档顺手把价格历史里的
+        数字删掉。⚠️ 这与 `void_invoice` 刻意不同：那个方法会作废采购记录，所以它
+        要求调用方把已确认行的 id 核对一遍；归档不碰采购记录，于是只需要挡住。
+
+        **整理页上的那几页一起归档。** 这张草稿是从哪几页来的，`intake_review_links`
+        知道；不一起标的话，整理页上那几张卡片会继续说「填表中」，而填表这件事
+        已经不存在了——那是界面上看得见、却与事实相反的残留（与第 17 节 ④ 同一条
+        理由，只是那边的处置是删、这边是归档）。
+        """
+        with self._database.unit_of_work() as session:
+            invoice = self._load_invoice(session, invoice_id)
+            self._require_not_voided(invoice)
+            if invoice.not_purchase_at is not None:
+                raise ConflictError(
+                    f"单据 {invoice_id} 已经归档为「不是进货单」了。",
+                    details={
+                        "invoice_id": invoice_id,
+                        "not_purchase_at": invoice.not_purchase_at.isoformat(),
+                    },
+                )
+            booked = [
+                line for line in invoice.lines if _active_purchase(line) is not None
+            ]
+            if booked:
+                raise ConflictError(
+                    f"这张单据有 {len(booked)} 行已经入账（第 "
+                    f"{', '.join(str(line.line_no) for line in booked)} 行）。"
+                    "请先在那几行上点「修改此行」撤销入账，再归档。",
+                    details={
+                        "invoice_id": invoice_id,
+                        "booked_line_nos": [line.line_no for line in booked],
+                    },
+                )
+            invoice.not_purchase_at = utcnow()
+            archived_item_ids = self._archive_intake_items(session, invoice, archived=True)
+            session.flush()
+            logger.info(
+                "invoice %s archived as not-a-purchase (intake items: %s)",
+                invoice_id,
+                archived_item_ids,
+            )
+            return self._view(session, invoice, with_candidates=True)
+
+    def clear_not_purchase(self, invoice_id: int) -> InvoiceView:
+        """撤销「这不是进货单」。单据与整理页上的那几页一起回到原来的样子。"""
+        with self._database.unit_of_work() as session:
+            invoice = self._load_invoice(session, invoice_id)
+            self._require_not_voided(invoice)
+            if invoice.not_purchase_at is None:
+                raise ConflictError(
+                    f"单据 {invoice_id} 没有归档过，不需要撤销。",
+                    details={"invoice_id": invoice_id},
+                )
+            invoice.not_purchase_at = None
+            self._archive_intake_items(session, invoice, archived=False)
+            session.flush()
+            return self._view(session, invoice, with_candidates=True)
+
+    @staticmethod
+    def _archive_intake_items(
+        session: Session, invoice: Invoice, *, archived: bool
+    ) -> list[int]:
+        """把这张草稿来源的整理页内容一起归档 / 撤销归档，返回受影响的 id。
+
+        ⚠️ 版本号**不动**：这些内容正在填表中（`handed_off_at` 不为 null），整理页
+        本来就不接受对它们的整理命令，动版本号只会让别的标签页上那张卡片无端 409。
+        """
+        links = IntakeReviewRepository(session).links_for_invoice(invoice.id)
+        touched: list[int] = []
+        for link in links:
+            item = link.item
+            if item is None:  # pragma: no cover - 链接的外键保证它在
+                continue
+            if (item.not_purchase_at is not None) == archived:
+                continue
+            item.not_purchase_at = invoice.not_purchase_at if archived else None
+            touched.append(item.id)
+        return touched
+
     def complete_invoice(self, invoice_id: int) -> InvoiceView:
         """收口确认：老板审完所有行，确认这张单据处理完了。
 
@@ -1668,6 +2923,7 @@ class InvoiceService:
         with self._database.unit_of_work() as session:
             invoice = self._load_invoice(session, invoice_id)
             self._require_not_voided(invoice)
+            self._require_not_archived(invoice)
             if not invoice.lines:
                 raise ConflictError(
                     "这张单据上还没有任何行，没法标成完成。"
@@ -1800,6 +3056,7 @@ class InvoiceService:
             with self._database.unit_of_work() as session:
                 invoice = self._load_invoice(session, invoice_id)
                 self._require_not_voided(invoice)
+                self._require_not_archived(invoice)
                 line = self._load_line(session, invoice, option.line_id)
                 self._check_version(line, option.version)
 
@@ -2717,11 +3974,14 @@ class InvoiceService:
             header_reviewed_fields=tuple(json.loads(invoice.header_reviewed_fields or "[]")),
             completed_at=invoice.completed_at,
             voided_at=invoice.voided_at,
+            not_purchase_at=invoice.not_purchase_at,
             uploaded_at=invoice.created_at,
             updated_at=invoice.updated_at,
             files=tuple(InvoiceFileView.of(item) for item in invoice.files),
             lines=tuple(lines),
             reconciliation=_reconciliation(invoice),
+            page_check=(page_check := _page_check(invoice)),
+            purchase_doc_hint=_purchase_doc_hint(invoice, page_check),
             possible_duplicate_invoice_ids=duplicates,
             entry_source=invoice.entry_source,
             import_metadata=json.loads(invoice.import_metadata) if invoice.import_metadata else None,
@@ -2763,6 +4023,23 @@ class InvoiceService:
             f"单据 {invoice.id} 上没有 {file_id} 号文件。",
             details={"invoice_id": invoice.id, "file_id": file_id},
         )
+
+    @staticmethod
+    def _require_not_archived(invoice: Invoice) -> None:
+        """归档成「不是进货单」之后不许再入账（U01a）。
+
+        挡的是**会产生事实的那两下**（逐行确认与收口确认），不是编辑：草稿值怎么改
+        都不会进价格历史，而拦住编辑只会让人以为自己把单据弄坏了。
+        """
+        if invoice.not_purchase_at is not None:
+            raise ConflictError(
+                f"单据 {invoice.id} 已归档为「不是进货单」，不能入账。"
+                "确实是进货单的话，请先撤销归档。",
+                details={
+                    "invoice_id": invoice.id,
+                    "not_purchase_at": invoice.not_purchase_at.isoformat(),
+                },
+            )
 
     @staticmethod
     def _require_not_voided(invoice: Invoice) -> None:
@@ -2819,6 +4096,7 @@ __all__ = [
     "INVOICE_STATUS_COMPLETED",
     "INVOICE_STATUS_DRAFT",
     "INVOICE_STATUS_IN_REVIEW",
+    "INVOICE_STATUS_NOT_PURCHASE",
     "INVOICE_STATUS_READY",
     "INVOICE_STATUS_VOIDED",
     "MAX_FILES_PER_INVOICE",

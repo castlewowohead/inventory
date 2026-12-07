@@ -405,6 +405,7 @@ def test_withdraw_clears_the_whole_draft_and_keeps_the_classification(
     before = _items_payload(migrated_client, batch_id)
     assert {before[row.id]["review_invoice_id"] for row in rows} == {invoice_id}
     assert all(before[row.id]["handed_off_at"] for row in rows)
+    assert migrated_client.get("/api/intake-batches/unfinished").json["item_total"] == 0
 
     first = intake_service.get_item(rows[0].id)
     withdrawn = migrated_client.post(f"/api/intake-batches/{batch_id}/reviews/withdraw", json={
@@ -421,6 +422,7 @@ def test_withdraw_clears_the_whole_draft_and_keeps_the_classification(
         assert card["handed_off_at"] is None and card["review_invoice_id"] is None
         assert card["decided_purchase_date"] == "2026-11-08"
         assert card["decided_source_name"] == "Costco"
+    assert migrated_client.get("/api/intake-batches/unfinished").json["item_total"] == 2
     assert migrated_client.get(f"/api/invoices/{invoice_id}").status_code == 404
     with migrated_database.unit_of_work() as session:
         assert session.scalar(select(func.count()).select_from(Invoice)) == 0
@@ -521,6 +523,48 @@ def test_withdraw_refuses_a_draft_that_already_booked_a_purchase(
         assert session.scalar(select(func.count()).select_from(Purchase)) == 1
         assert session.scalar(select(func.count()).select_from(Invoice)) == 1
     assert intake_service.get_item(row.id).handed_off_at is not None
+
+
+def test_deleting_a_whole_batch_never_touches_a_booked_purchase(
+    migrated_client, migrated_database, intake_service, intake_ingest_service,
+):
+    """U07：「整批不要了」删其余，**绝不悄悄撤销任何已入账的采购记录**。
+
+    已入账那条路是单据里的撤销确认与采购修订（第 16 节）。这里验的是删除整批
+    不碰它：那一行连同它的采购记录留着，批次也因此没有作废。
+    """
+    batch_id = intake_service.create_batch().id
+    csv = "商品描述,数量,采购单位,单价,行金额\nRice,2,lb,3.00,6.00\n".encode("utf-8-sig")
+    assert migrated_client.post(f"/api/intake-batches/{batch_id}/spreadsheets", data={
+        "file": (io.BytesIO(csv), "booked.csv"), "options": "{}"}).status_code == 201
+    intake_ingest_service.upload(
+        batch_id, UploadedFile(_pdf(1), "unfilled.pdf", "application/pdf"))
+    row = next(item for item in intake_service.list_items(batch_id).items
+               if item.kind == "row")
+    spare = next(item for item in intake_service.list_items(batch_id).items
+                 if item.kind == "page")
+    row = intake_service.classify_item(row.id, purchase_date="2026-11-08",
+                                       source_name="Costco", version=row.version)
+    invoice_id = _handoff(migrated_client, batch_id, row).json["invoice_id"]
+    line = migrated_client.get(f"/api/invoices/{invoice_id}").json["lines"][0]
+    confirmed = migrated_client.post(f"/api/invoices/{invoice_id}/confirm", json={
+        "lines": [{"line_id": line["id"], "new_food_item": {
+            "name": "Rice", "category_id": 5, "base_unit": "lb"}}]})
+    assert confirmed.status_code == 200 and confirmed.json["confirmed"] == 1
+
+    deleted = migrated_client.delete(f"/api/intake-batches/{batch_id}")
+    assert deleted.status_code == 200, deleted.json
+    assert deleted.json["removed_item_count"] == 1
+    assert [kept["invoice_id"] for kept in deleted.json["kept_items"]] == [invoice_id]
+    # 那一行留着，所以这一批还开着——半删的批次要看得见。
+    assert deleted.json["batch"]["status"] == "open"
+    assert [file["original_name"] for file in deleted.json["batch"]["files"]] == ["booked.csv"]
+    with migrated_database.unit_of_work() as session:
+        assert session.scalar(select(func.count()).select_from(Purchase)) == 1
+        assert session.get(Invoice, invoice_id).voided_at is None
+    assert [item.id for item in intake_service.list_items(batch_id).items] == [row.id]
+    assert migrated_client.get(
+        f"/api/intake-batches/{batch_id}/items/{spare.id}/original").status_code == 404
 
 
 def test_withdraw_rejects_an_item_that_never_started_a_form(

@@ -189,6 +189,10 @@ class IntakeItemView:
     ⚠️ 没有它，卡片只能一律写「编辑中」——已经入库的那张也写「编辑中」就是假话，
     而被删掉的那张会让人去点一个必然失败的「撤回填表」（第 11 节 ③）。"""
     pile_excluded: bool = False
+    not_purchase_at: datetime | None = None
+    """U01a：人点过「这不是进货单」的时刻。不是 null 的卡片不再出现在分组、识别
+    队列与送审里，但仍然在批次里可回看、可撤销——所以界面必须看得见这个时刻，
+    否则「它去哪了」就没有答案。"""
     row_data: dict[str, Any] | None = None
     """M04 存下来的表格行：解析值、单元格原文、逐行问题。页内容是 None。"""
     recognition_status: str | None = None
@@ -221,6 +225,7 @@ class IntakeItemView:
             review_invoice_id=item.review_link.invoice_id if item.review_link else None,
             review_status=_review_status(item),
             pile_excluded=item.pile_excluded,
+            not_purchase_at=item.not_purchase_at,
             candidates=_visible_candidates(item),
             row_data=_maybe_json(item.row_data),
             recognition_status=item.recognition_status,
@@ -338,7 +343,8 @@ class IntakeBatchView:
             files=tuple(IntakeFileRefView.of(batch_file) for batch_file in live),
             item_count=len(items),
             unfinished_item_count=sum(
-                1 for item in items if _review_status(item) != "completed"
+                1 for item in items
+                if item.not_purchase_at is None and _review_status(item) != "completed"
             ),
         )
 
@@ -380,9 +386,71 @@ class DiscardedFile:
 
 
 @dataclass(frozen=True)
+class KeptItem:
+    """整批删除时**留下来**的一项，以及它那张草稿的单据号（U07）。
+
+    留下来的理由只有一个：它已经开始填表。调用方要据此**点名那张单据**
+    ——「1 项已经开始填表，它的草稿是单据 #46，要删去那张单据上删」。
+    说不出单据号，这一项就变成一个人找不回来的东西。
+    """
+
+    item_id: int
+    invoice_id: int | None
+    review_status: str | None
+
+
+@dataclass(frozen=True)
+class DeletedBatch:
+    """一次「删除整批」的结果（U07）。
+
+    `batch` 是**删完之后**那一批的样子：`kept_items` 为空时它已经作废，否则它还
+    开着、清单上继续写着「还剩 N 项」——半删的批次要看得见，不能变成一个只有翻库
+    才知道的状态。
+    """
+
+    batch: IntakeBatchView
+    removed_item_count: int
+    removed_file_count: int
+    kept_items: tuple[KeptItem, ...]
+
+
+@dataclass(frozen=True)
+class DeletedItems:
+    """一次「删除选中的 N 项」的结果（U07）。
+
+    `removed_file_count` 是因为最后一项被删掉而一并撤下的文件数：那份文件重新上传
+    时会当作全新的一份（第 16 节），所以这件事要说出来，不能静悄悄发生。
+    """
+
+    item_ids: tuple[int, ...]
+    removed_file_count: int
+
+
+@dataclass(frozen=True)
 class IntakeItemPage:
     items: tuple[IntakeItemView, ...]
     total: int
+    limit: int
+    offset: int
+
+
+@dataclass(frozen=True)
+class IntakeUnfinishedPage:
+    """还没整理完的批次，加上单据库横幅要说的那两个数（U05 / U06）。
+
+    ⚠️ **两个数回答的不是同一个问题**，所以清单各行相加对不上横幅——这是对的：
+
+    - `item_total` = **还没变成单据的页**（排除任何未作废草稿）。横幅上的数。
+    - 每一批的 `unfinished_item_count` = **这一批还没走完的项**，含填表中。清单行上的数。
+
+    口径分别写在 `IntakeItemRepository.count_unfinished()` 与
+    `IntakeBatchRepository.list_unfinished()` 上。
+    """
+
+    batches: tuple[IntakeBatchView, ...]
+    batch_total: int
+    item_total: int
+    file_total: int
     limit: int
     offset: int
 
@@ -599,6 +667,45 @@ def _require_size(value: Any) -> int:
     return value
 
 
+def validated_item_versions(raw: Any, *, field: str = "items") -> list[dict[str, int]]:
+    """一次批量写里的目标列表：`[{"id": 7, "version": 3}, …]`。
+
+    一条规则一条地说清楚：1—200 条、键**恰好**是 id 与 version、两者都是正整数、
+    同一个 id 不许出现两次。
+
+    ⚠️ **只有一份实现，两处调用**（`POST /<id>/moves` 与 U07 的「删除选中的 N 项」），
+    而不是照着抄一遍：`multifiles_update.md` U07 要的是「接口形状照既有的批量写抄」。
+    抄一份出来，两边的 200 条上限、重复 id 这些规则就会在下一次改动里悄悄分叉，
+    而界面是按同一条规则生成请求的。
+    """
+    if not isinstance(raw, list) or not 1 <= len(raw) <= 200:
+        raise ValidationError(
+            f"{field} 必须是 1 到 200 个内容。", details={"field": field}
+        )
+    result: list[dict[str, int]] = []
+    seen: set[int] = set()
+    for value in raw:
+        if not isinstance(value, Mapping) or set(value) != {"id", "version"}:
+            raise ValidationError(
+                "每个内容必须只含 id 和 version。", details={"field": field}
+            )
+        item_id, version = value["id"], value["version"]
+        if any(
+            isinstance(number, bool) or not isinstance(number, int) or number < 1
+            for number in (item_id, version)
+        ):
+            raise ValidationError(
+                "id 和 version 必须是正整数。", details={"field": field}
+            )
+        if item_id in seen:
+            raise ValidationError(
+                "同一个内容不能在一次操作中重复出现。", details={"item_id": item_id}
+            )
+        seen.add(item_id)
+        result.append({"id": item_id, "version": version})
+    return result
+
+
 class IntakeService:
     """整理批次的读写原语。
 
@@ -628,6 +735,30 @@ class IntakeService:
             batch = IntakeBatchRepository(session).latest_open()
             return None if batch is None else IntakeBatchView.of(batch)
 
+    def list_unfinished(
+        self, *, limit: int = 20, offset: int = 0
+    ) -> IntakeUnfinishedPage:
+        """还没整理完的批次，最新在前——「接着整理」的落点与单据库横幅的来源（U05 / U06）。
+
+        **按批次汇总，不逐项铺开**：一张纸问的是「归到哪天哪家」，一张单据问的是
+        「逐行填数字」，把 73 张纸混进账目表正是 `docs/multifiles.md` 第 12 节否掉
+        的形状。要知道具体是哪几页，点进那一批的整理页。
+        """
+        clean_limit = require_limit(limit, max_limit=MAX_ITEMS_PER_PAGE)
+        clean_offset = require_offset(offset)
+        with self._database.unit_of_work() as session:
+            batches, batch_total = IntakeBatchRepository(session).list_unfinished(
+                limit=clean_limit, offset=clean_offset
+            )
+            return IntakeUnfinishedPage(
+                batches=tuple(IntakeBatchView.of(batch) for batch in batches),
+                batch_total=batch_total,
+                item_total=IntakeItemRepository(session).count_unfinished(),
+                file_total=IntakeBatchFileRepository(session).count_unprocessed(),
+                limit=clean_limit,
+                offset=clean_offset,
+            )
+
     def close_batch(self, batch_id: int) -> IntakeBatchView:
         """整理收口：这一批不再接收新文件。
 
@@ -655,15 +786,103 @@ class IntakeService:
             session.flush()
             return IntakeBatchView.of(batch)
 
-    def discard_batch(self, batch_id: int) -> IntakeBatchView:
-        """整批作废（软删）。原件字节不动——别的批次可能还在引用同一份字节。"""
+    def delete_batch(self, batch_id: int) -> DeletedBatch:
+        """「这一批我全都不要了」（U07）：**删其余，留下已填表的那几项**。
+
+        导师遇到的形状是：一批 18 页全都不要，界面上只有逐项的「更多 → 删除」，
+        于是要点 18 次。这个方法是那一下。
+
+        ⚠️ **碰到已经开始填表的页：删其余，留下它并点名它的单据号。**
+        调用方据此说出「已删 17 项；1 项已经开始填表，它的草稿是单据 #46，要删去
+        那张单据上删」。**绝不悄悄撤销任何已入账的采购记录**——那条路是单据里的
+        撤销确认与采购修订。这与 `discard_file` 的 409 刻意不同：那条路对的是
+        **传错了的文件**，可以要求人先撤回填表；这条路对的是**整批不要了**，把人
+        卡在一张已经填了一半的纸上，只会逼他去别处绕（U07、第 16 节）。
+
+        ⚠️ **一项不剩时才给批次打上 `discarded_at`。** 还剩已填表的项就把批次留着，
+        它继续出现在「接着整理」的清单上写着「还剩 1 项」。半删的批次要看得见。
+
+        ⚠️ **已收口的批次也能删**：收口是「不再收新文件」，不是「不许动」，所以这里
+        不走 `_require_batch_active`。已经删过的那一批是 409——没有东西可删了。
+
+        ⚠️ **不进 `moves` 的撤销日志**，反而要把日志里指向这些内容的条目删掉：
+        删除不可撤销，留下一条什么都恢复不了的「撤销上一步」是个陷阱（第 16 节）。
+        被删的那些项按判据就没有审核关联，所以**不碰** `intake_review_links`——
+        要清它就说明判据错了。原件字节与 `intake_files` 一行都不动：别的批次可能
+        还引用着同一份。
+        """
         with self._database.unit_of_work() as session:
             batch = self._load_batch(session, batch_id)
-            if batch.discarded_at is None:
+            if batch.discarded_at is not None:
+                raise ConflictError(
+                    f"批次 #{batch.id} 已经删除了。",
+                    details={"batch_id": batch.id, "status": _batch_status(batch)},
+                )
+            reviews = IntakeReviewRepository(session)
+            kept: list[KeptItem] = []
+            doomed_ids: list[int] = []
+            doomed_files: list[IntakeBatchFile] = []
+            thinned: list[tuple[IntakeBatchFile, list[IntakeItem]]] = []
+            for batch_file in list(batch.files):
+                leaving: list[IntakeItem] = []
+                staying = 0
+                for item in list(batch_file.items):
+                    if item.handed_off_at is not None or reviews.is_handed_off(item.id):
+                        kept.append(
+                            KeptItem(
+                                item_id=item.id,
+                                invoice_id=(
+                                    item.review_link.invoice_id
+                                    if item.review_link
+                                    else None
+                                ),
+                                review_status=_review_status(item),
+                            )
+                        )
+                        staying += 1
+                    else:
+                        leaving.append(item)
+                # 一项不留的文件整条撤下（页与候选随 ORM 级联），它重新上传时就是
+                # 全新的一份；还留着东西的文件只删走掉的那几项并改回页数。
+                if staying:
+                    if leaving:
+                        thinned.append((batch_file, leaving))
+                else:
+                    doomed_files.append(batch_file)
+                doomed_ids.extend(item.id for item in leaving)
+
+            if doomed_ids:
+                IntakeMoveRepository(session).forget_items(doomed_ids)
+            for batch_file, leaving in thinned:
+                for item in leaving:
+                    session.delete(item)
+                session.flush()
+                batch_file.item_count = IntakeItemRepository(session).count_in_file(
+                    batch_file.id
+                )
+            for batch_file in doomed_files:
+                session.delete(batch_file)
+            session.flush()
+            if not kept:
                 batch.discarded_at = utcnow()
             session.flush()
-            logger.info("intake batch discarded batch=%s", batch.id)
-            return IntakeBatchView.of(batch)
+            # 删掉的那几项还留在这些集合的缓存里，视图要的是删完之后的样子。
+            for batch_file, _ in thinned:
+                session.expire(batch_file, ["items"])
+            session.expire(batch, ["files"])
+            logger.info(
+                "intake batch deleted batch=%s items=%s files=%s kept=%s",
+                batch.id,
+                len(doomed_ids),
+                len(doomed_files),
+                len(kept),
+            )
+            return DeletedBatch(
+                batch=IntakeBatchView.of(batch),
+                removed_item_count=len(doomed_ids),
+                removed_file_count=len(doomed_files),
+                kept_items=tuple(kept),
+            )
 
     # --- 文件 ---------------------------------------------------------------
 
@@ -1001,6 +1220,149 @@ class IntakeService:
                 batch_file.item_count = remaining
             session.flush()
 
+    def delete_items(
+        self, batch_id: int, *, request_key: str, items: Any
+    ) -> DeletedItems:
+        """「删除选中的 N 项」：整理页多选条上那一下（U07）。
+
+        形状照既有的批量写（`POST /<id>/moves`）：`{request_key, items:[{id, version}]}`，
+        1—200 条，**先全量校验再写**，任何一条不过关就整批回滚——一次点击要么全删，
+        要么一项不动。界面上那个按钮因此永远不会做出「删了 11 项、剩下 6 项没动」
+        这种说不清的结果。
+
+        ⚠️ **已经开始填表的项拦在外面**（与 `delete_item` 同一条判据）。界面上
+        那个按钮在选中项里有这种项时就暗着，并把话写在按钮上
+        （「其中 N 项已经开始填表，先撤回填表再删」）——按钮自己解释，而不是点下去
+        才被拒（第 13 节 ⑥）。这里仍然要拦：另一个标签页可能刚把它送去填表。
+
+        ⚠️ **`request_key` 不落账，所以它不去重。** 删除不进 `moves` 的撤销日志
+        （删除不可撤销，留一条什么都恢复不了的「撤销上一步」是个陷阱，第 16 节），
+        而那张表正是 `/moves` 存幂等键的地方。所以超时后重发同一个键不会返回
+        「第一次的结果」，而是 404「内容不在这个批次中」——界面据此刷新，看到的是
+        它们确实已经没了。收这个字段是为了让两条批量写的请求体长得一样，并让
+        服务端日志能把一次点击认出来。
+
+        ⚠️ **批次结束后不删**：与 `delete_item` 一致（整批不要了走
+        `delete_batch`，它刻意允许已收口的批次）。
+        """
+        clean_key = require_text(request_key, field="request_key", max_length=80)
+        selected = validated_item_versions(items)
+        with self._database.unit_of_work() as session:
+            batch = self._load_batch(session, batch_id)
+            if batch.closed_at or batch.discarded_at:
+                raise ConflictError("这个批次已经结束，不能删除内容。")
+            reviews = IntakeReviewRepository(session)
+            # 第一遍只校验，一个字都不写：后面任何一条失败都要整批回滚。
+            rows: list[IntakeItem] = []
+            for chosen in selected:
+                item = self._load_item(session, chosen["id"])
+                if item.batch_file.batch_id != batch_id:
+                    raise NotFoundError(
+                        "内容不在这个批次中。", details={"item_id": chosen["id"]}
+                    )
+                if item.version != chosen["version"]:
+                    raise ConflictError(
+                        "内容版本已变化，请刷新。",
+                        details={
+                            "item_id": item.id,
+                            "expected_version": chosen["version"],
+                            "current_version": item.version,
+                        },
+                    )
+                if item.handed_off_at is not None or reviews.is_handed_off(item.id):
+                    raise ConflictError(
+                        "选中的内容里有已经开始填表的，先撤回填表再删；"
+                        "已入库的要去那张单据上删。",
+                        details={
+                            "item_id": item.id,
+                            "review_invoice_id": (
+                                item.review_link.invoice_id if item.review_link else None
+                            ),
+                        },
+                    )
+                rows.append(item)
+
+            item_ids = [item.id for item in rows]
+            touched = {item.batch_file for item in rows}
+            IntakeMoveRepository(session).forget_items(item_ids)
+            for item in rows:
+                session.delete(item)
+            session.flush()
+            emptied = 0
+            for batch_file in touched:
+                remaining = IntakeItemRepository(session).count_in_file(batch_file.id)
+                if remaining == 0:
+                    session.expire(batch_file, ["items"])
+                    session.delete(batch_file)
+                    emptied += 1
+                else:
+                    batch_file.item_count = remaining
+            session.flush()
+            logger.info(
+                "intake items deleted batch=%s key=%s items=%s files=%s",
+                batch_id,
+                clean_key,
+                len(item_ids),
+                emptied,
+            )
+            return DeletedItems(
+                item_ids=tuple(item_ids), removed_file_count=emptied
+            )
+
+    def set_item_not_purchase(
+        self, batch_id: int, item_id: int, *, version: int, not_purchase: bool
+    ) -> IntakeItemView:
+        """「这不是进货单」：把一页/一行归档，或者把归档撤销（U01a）。
+
+        导师第 8 条的原话是：废油回收单与外卖平台出餐单「现在只能删掉，或者一行行
+        写原因跳过」。这个方法是第三条路——**一下归档，不建草稿、不写采购记录、
+        不要求逐行写跳过原因**。
+
+        **归档不是删除。** 原件、已读出的候选、人确认过的日期与商家一个字都不动，
+        只是这一页不再出现在分组、识别队列与送审里；撤销归档它原样回来。与第 14 节
+        ②「撤下来不等于删掉」同一条，与第 16 节的「移除就当没传过」刚好相反：
+        那条路对的是**传错了的文件**，这条路对的是**收到了一张真实但不是进货的纸**。
+
+        两道拦路：
+
+        - **已经开始填表的不走这里。** 这一页的内容已经在一张草稿上，那张草稿才是
+          「这不是进货单」要归档的单位（`InvoiceService.mark_not_purchase`）。
+          与 `delete_item` 同一条口径，消息里直接指出下一步。
+        - **批次结束后不改。** 与整理页其它写操作一致。
+
+        ⚠️ **零模型调用**：它不问任何模型，也不依赖 U01b 那句提示。导师要的就是这个
+        按钮，它单独上线就已经解决了第 8 条。
+        """
+        with self._database.unit_of_work() as session:
+            batch = self._load_batch(session, batch_id)
+            if batch.closed_at or batch.discarded_at:
+                raise ConflictError("这个批次已经结束，不能再改。")
+            item = self._load_item(session, item_id)
+            if item.batch_file.batch_id != batch_id:
+                raise NotFoundError("内容不在这个批次中。", details={"item_id": item_id})
+            if item.version != version:
+                raise ConflictError(
+                    "内容版本已变化，请刷新。",
+                    details={"item_id": item_id, "current_version": item.version},
+                )
+            if not_purchase and (
+                item.handed_off_at is not None
+                or IntakeReviewRepository(session).is_handed_off(item_id)
+            ):
+                raise ConflictError(
+                    "这一页已经开始填表了。请在它的填表页上点「这不是进货单」，"
+                    "或者先撤回填表再归档。",
+                    details={"item_id": item_id},
+                )
+            if not_purchase == (item.not_purchase_at is not None):
+                # 连点两次、两个标签页：状态已经是想要的样子就原样返回，不空转一个
+                # 版本号——版本号一动，另一个标签页上那张卡片就会无缘无故 409。
+                return IntakeItemView.of(item)
+            item.not_purchase_at = utcnow() if not_purchase else None
+            item.version += 1
+            session.flush()
+            return IntakeItemView.of(item)
+
     # --- 内容与分组 ---------------------------------------------------------
 
     def get_item(self, item_id: int) -> IntakeItemView:
@@ -1015,10 +1377,16 @@ class IntakeService:
         purchase_date: str | None = None,
         source_name: str | None = None,
         missing: str | None = None,
+        not_purchase: bool | None = False,
         limit: int = 50,
         offset: int = 0,
     ) -> IntakeItemPage:
-        """分页读这个批次的可归类内容。默认不含已回收文件的内容。"""
+        """分页读这个批次的可归类内容。
+
+        默认不含已回收文件的内容，也**不含归档成「不是进货单」的内容**（U01a）：
+        这个接口回答的是「还有什么要处理」。整理页的「已归档」区传
+        `not_purchase=True` 单独取那一批。
+        """
         clean_limit = require_limit(limit, max_limit=MAX_ITEMS_PER_PAGE)
         clean_offset = require_offset(offset)
         if missing not in (None, "any", "both", "date", "source", "date_any", "source_any", "recognition_failed"):
@@ -1044,6 +1412,7 @@ class IntakeService:
                 source_key=source_key,
                 source_missing=source_missing,
                 missing=missing,
+                not_purchase=not_purchase,
                 limit=clean_limit,
                 offset=clean_offset,
             )
@@ -1462,6 +1831,8 @@ __all__ = [
     "MAX_RECOGNITION_BATCH",
     "MAX_WAITING_FILES",
     "CandidateInput",
+    "DeletedBatch",
+    "DeletedItems",
     "DiscardedFile",
     "IntakeBatchView",
     "IntakeCandidateView",
@@ -1470,5 +1841,7 @@ __all__ = [
     "IntakeItemPage",
     "IntakeItemView",
     "IntakeService",
+    "KeptItem",
     "RegisteredFile",
+    "validated_item_versions",
 ]

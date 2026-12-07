@@ -40,19 +40,15 @@
   `UNREADABLE` 必须人填。见 `integrations/crosscheck.py`。
 - **第 3 层　对照整页原件填空**：保留模型原文与行号证据，供人工审核。
 
-## 手写件一律不预填
+## 扫描件按两模型一致预填（2026-12-05 修订）
 
-步骤 07 确认连中文母语使用者都认不出这些连笔速记，模型在这些格子上读出的任何值
-都没有可信来源。所以手写件比上面的分层再严一档：**所有字段以 `UNREADABLE`
-进草稿**，模型只负责提取原文与行顺序。
+印刷与手写类别走同一条预填规则：两个内容模型都读出且规范化后相同，才进入待核对
+草稿；分歧或只剩一个模型读数时留空。各模型原文仍保留在
+`raw_fields.fields.<name>.model_values`。类别只影响结构提问等识别路径。
 
-两个模型各自读到的原文**仍然原样保留**在 `raw_fields.fields.<name>.model_values`
-里——既满足契约第 1 条「保留原文」，也让审核界面能把两种读法摆在整页原件旁边，
-让人核对，而不是在两个数字之间二选一。
-
-**数字字段的交叉验证预填口子默认关闭**（08.3k）：数字跨模型分歧率 66.9% 意味着
-「多模型一致」本身就很少成立，而一旦成立又无法排除两个模型一致地错
-（TangFa p07 的 `5 85` 被两个模型都读成 `185`，差 20 倍）。
+一致不保证正确：步骤 07 的 `5 85` 曾被两个模型一致读成 `185`。
+所以预填仍需对照原件审核，不自动确认或写入价格历史；既有的零数量可疑值闸门仍生效。
+手写件的关键词自动猜食材继续关闭，避免把读出的描述直接变成食材事实。
 
 ## 一处与文档正文不同的做法，写明理由
 
@@ -127,7 +123,11 @@ from src.documents.textlayer import (
 )
 from src.errors import AppError, ConflictError, NotFoundError, ValidationError
 from src.integrations.crosscheck import CrossCheckOutcome
-from src.integrations.dashscope import CONTENT_PROMPT_SHA12, OcrServiceError
+from src.integrations.dashscope import (
+    CONTENT_PROMPT_SHA12,
+    PURCHASE_DOC_PROMPT_SHA12,
+    OcrServiceError,
+)
 from src.integrations.file_storage import LocalFileStorage
 from src.integrations.ocr import CrossCheckRecognizer, Recognizer
 from src.models import (
@@ -203,7 +203,7 @@ STALE_RUNNING_AFTER = timedelta(minutes=30)
 # 预填来源标记，落在 `review_metadata.prefill` 上。
 PREFILL_TEXT_LAYER = "text_layer"
 PREFILL_CROSSCHECK = "crosscheck"
-PREFILL_SUPPRESSED_HANDWRITTEN = "suppressed_handwritten"
+PREFILL_NO_CONSENSUS = "no_consensus"
 PREFILL_NONE = "none"
 
 # 查「这句描述以前确认成过哪个食材」时最多回看多少条采购记录（步骤 10.C）。
@@ -638,11 +638,9 @@ class ExtractionService:
     def _resolve_food_items(self, session, plan: ExtractionPlan) -> None:
         """按商品描述里的关键词给草稿行认食材，认不出就按口径自动建一条。
 
-        **闸门是单据类别，不是模型置信度**（10.C）：手写件一律不碰，
-        用的就是 08.3h 那一条已经存在的闸门（`PREFILL_SUPPRESSED_HANDWRITTEN`），
-        不另开口子。理由不变——步骤 07 实测中文商品名跨模型分歧率 **96.0%**，
-        手写件上模型读出的任何名字几乎一定是错的，而给老板一个错名字比给他一张
-        裁剪图更慢：他得先删掉错的再重填。
+        **字段预填与自动猜食材分开**：手写件可以预填两模型一致的描述，
+        但这里仍不按关键词自动猜食材；不足两模型时也不猜。
+        步骤 07 实测中文商品名跨模型分歧率 96.0%，食材关联仍由人完成。
 
         三条分支，**分界线是基础单位能不能定出来，不是关键词像不像**：
 
@@ -670,7 +668,8 @@ class ExtractionService:
         uncategorized: int | None = None
 
         for draft in plan.lines:
-            if draft.review.get("prefill") == PREFILL_SUPPRESSED_HANDWRITTEN:
+            if (draft.review.get("doc_class") == DOC_CLASS_HANDWRITTEN_SCAN
+                    or draft.review.get("prefill") == PREFILL_NO_CONSENSUS):
                 continue
             description = draft.values.get("description")
 
@@ -1256,6 +1255,10 @@ class ExtractionService:
         if doc_class in (DOC_CLASS_HANDWRITTEN_SCAN, DOC_CLASS_UNKNOWN):
             structure = self._ask_structure(decoded, page=page, warnings=warnings)
 
+        # U01b：判断题「这张纸是不是进货单」。**印刷件也要问**——样本里最危险的
+        # 那一张（R08 外卖平台出餐单）正是印刷的，而且算术完美自洽。
+        purchase_doc = self._ask_purchase_doc(decoded, page=page, warnings=warnings)
+
         outcome, result, models, provider = self._recognize(
             decoded, page=page, warnings=warnings
         )
@@ -1264,15 +1267,9 @@ class ExtractionService:
             grid, structure, warnings, reported=len(result.lines), ink=ink
         )
         rows_for_lines = self._rows_for_lines(anchor, ink, row_cap, warnings)
-        # ⚠️ `unknown` **不再**与手写件同等对待。原先两者一起走「一律不预填」，
-        # 代价是一张印刷件只要笔画指标落在中间带，就算两个模型逐字读出同一个值，
-        # 界面上也是 15 个空格子——老板对着一张读得完全正确的单子从零手打。
-        # 手写件那条最硬的规矩不动：那里模型读出的值没有可信来源。
-        prefill = (
-            PREFILL_SUPPRESSED_HANDWRITTEN
-            if doc_class == DOC_CLASS_HANDWRITTEN_SCAN
-            else (PREFILL_CROSSCHECK if models else PREFILL_NONE)
-        )
+        # 2026-12-05 修订：扫描件的预填只看两个内容模型是否一致，不再按
+        # printed/handwritten 分别关闸。只配置一个模型时保留原文、草稿留空。
+        prefill = PREFILL_CROSSCHECK if len(models) >= 2 else PREFILL_NO_CONSENSUS
         if doc_class == DOC_CLASS_UNKNOWN and prefill == PREFILL_CROSSCHECK:
             warnings.append(
                 "⚠️ **这一页的印刷/手写判别落在中间带**（doc_class=unknown），"
@@ -1281,13 +1278,13 @@ class ExtractionService:
                 "判别器如果把这家供应商判错了，长期解法是在供应商路由上显式设 "
                 "doc_class，而不是让所有判不出的单据都退回全手打。"
             )
-        if prefill == PREFILL_SUPPRESSED_HANDWRITTEN:
+        if doc_class == DOC_CLASS_HANDWRITTEN_SCAN and prefill == PREFILL_CROSSCHECK:
             warnings.append(
-                "⚠️ **手写件：所有字段一律不预填。** 步骤 07 确认连中文母语使用者"
-                "都认不出这些连笔速记，模型读出的任何值都没有可信来源。模型在这里"
-                "只提供原文与行顺序；两个模型各自读到的原文"
-                "保留在 raw_fields 里供对照，但**不作为草稿值**。"
+                "手写件按两模型一致预填：只有两个内容模型读法一致的字段进入待核对草稿；"
+                "分歧或单模型读数留空。模型原文仍保留供对照，入账仍由人决定。"
             )
+        if prefill == PREFILL_NO_CONSENSUS:
+            warnings.append("本页没有两个内容模型可交叉裁决，草稿不预填；原文仍保留供人工核对。")
 
         plan = ExtractionPlan(
             doc_class=doc_class,
@@ -1300,10 +1297,10 @@ class ExtractionService:
             warnings=warnings,
         )
         plan.header = self._header_from(
-            result, date_order=date_order, suppress=prefill == PREFILL_SUPPRESSED_HANDWRITTEN
+            result, date_order=date_order, suppress=prefill == PREFILL_NO_CONSENSUS
         )
         plan.raw_document_fields = self._raw_document_json(
-            result, doc_class=doc_class, outcome=outcome
+            result, doc_class=doc_class, outcome=outcome, purchase_doc=purchase_doc
         )
 
         for offset, line in enumerate(result.lines):
@@ -1378,8 +1375,8 @@ class ExtractionService:
         return (
             DOC_CLASS_UNKNOWN,
             ROUTE_FROM_LOCAL_DISCRIMINATOR,
-            f"本地笔画判别判不出来：{profile.reason} 按**最保守**那条路处理"
-            "（不预填），而不是按最省钱那条。",
+            f"本地笔画判别判不出来：{profile.reason} 按手写件结构路径处理；"
+            "字段仍按两模型一致性裁决。",
         )
 
     # --- 批次 2：锚定与墨迹闸门 ---------------------------------------------
@@ -1537,6 +1534,47 @@ class ExtractionService:
             f"handwritten={answer.handwritten}。这个回答**只当上限之一**用："
             "它比模型报出的行数少时会截断，那时另给一条警告。格线检测的行容量"
             "不再参与截断——它判错过，而删掉一行真实采购是看不见的错误。"
+        )
+        return answer
+
+    def _ask_purchase_doc(self, decoded, *, page: int, warnings: list[str]):
+        """U01b：问一道判断题——这张纸是不是一张进货单。
+
+        **只问，不转录。** 与 `STRUCTURE_PROMPT` 同一个待遇，`CONTENT_PROMPT`
+        一个字都不改（改它等于换一个被测系统，步骤 07 那批 96.6% 立刻失效）。
+
+        失败、解析不出、识别器不支持，三种情况都只是**少一句提示**：返回 None，
+        这一页照常提取。U01a 那个按钮不依赖它，导师第 8 条本来就已经被按钮解决了。
+
+        ⚠️ Fake 识别器没有这个方法，于是演示与测试里 `model_calls` 不变——与第 1 层
+        同一条（`getattr` 取不到就不问）。
+        """
+        asker = getattr(self._recognizer, "recognize_purchase_doc", None)
+        if asker is None:
+            return None
+        request = RecognitionRequest(
+            content=decoded.payload,
+            content_type=decoded.media_type,
+            original_name=None,
+            source_key=None,
+        )
+        try:
+            answer = asker(request)
+        except OcrServiceError as error:
+            warnings.append(
+                f"U01b（是不是进货单）调用失败（{error.code}）：{error} "
+                "本页不给这句提示，其余照常。"
+            )
+            return None
+        if not answer.parsed:
+            warnings.append(f"U01b（是不是进货单）：{answer.note}")
+            return None
+        warnings.append(
+            f"U01b（是不是进货单，判断题、零转录）：钱的方向 "
+            f"{answer.money_direction}、商品性质 {answer.goods_kind}"
+            + (f"，依据「{answer.evidence}」" if answer.evidence else "")
+            + "。⚠️ 这个回答**只产出一句提示**：不折叠、不跳过、不自动归档，"
+            "要不要归档由人点「这不是进货单」决定。"
         )
         return answer
 
@@ -1730,9 +1768,9 @@ class ExtractionService:
         2. **规范化显式可见**（08.3e）：全角转半角、去千分位、剥货币符号每一步都
            记进 `review.normalization`，`raw_text` 原样不动。解析不了就留空 +
            记一条问题，**不报错**（报错会把整张单挡在门外）。
-        3. **手写件不预填**：`values` 全部为空，但证据照样齐全。
+        3. **不足两个内容模型时不预填**：`values` 全部为空，但证据照样齐全。
         """
-        suppress = prefill == PREFILL_SUPPRESSED_HANDWRITTEN
+        suppress = prefill == PREFILL_NO_CONSENSUS
         values: dict[str, Any] = {}
         evidence_fields: dict[str, Any] = {}
         # ⚠️ 未决问题用**与步骤 06 导入通路相同的结构**（`field` / `code` /
@@ -1826,8 +1864,7 @@ class ExtractionService:
             review["normalization"] = normalization
         if suppress:
             review["prefill_note"] = (
-                "手写件默认不预填：模型读到的原文在 raw_fields 里，但不作为草稿值。"
-                "商品名需对照整页原件，从食材库里选。"
+                "不足两个内容模型完成交叉裁决：原文保存在 raw_fields，草稿值留空。"
             )
 
         evidence: dict[str, Any] = {
@@ -1885,7 +1922,7 @@ class ExtractionService:
     def _header_from(
         self, result: RecognitionResult, *, date_order: str, suppress: bool = False
     ) -> dict[str, Any]:
-        """单据头的预填值。手写件同样不预填。"""
+        """单据头的预填值；不足两个内容模型时不预填。"""
         if suppress:
             return {}
         header: dict[str, Any] = {}
@@ -1923,7 +1960,14 @@ class ExtractionService:
     def _raw_document_json(
         self, result: RecognitionResult, *, doc_class: str,
         outcome: CrossCheckOutcome | None = None,
+        purchase_doc=None,
     ) -> str:
+        """单据头的原始识别证据，一列 JSON。
+
+        U01b 的判断题答案也落在这里（`purchase_doc`），**不新开一列**：它与
+        `fields` 里那些东西同一个性质——模型的原始产出，只被原样读出来给人看，
+        不参与查询、排序与统计（`InvoiceLine.raw_fields` 的那段说明同理）。
+        """
         return json.dumps(
             {
                 "provider": result.provider,
@@ -1947,6 +1991,16 @@ class ExtractionService:
                     if (found := result.document_field(name)) is not None
                 },
                 "raw_response": result.raw_response,
+                "purchase_doc": (
+                    {
+                        "money_direction": purchase_doc.money_direction,
+                        "goods_kind": purchase_doc.goods_kind,
+                        "evidence": purchase_doc.evidence,
+                        "prompt_sha12": PURCHASE_DOC_PROMPT_SHA12,
+                    }
+                    if purchase_doc is not None
+                    else None
+                ),
             },
             ensure_ascii=False,
         )
@@ -2127,7 +2181,7 @@ __all__ = [
     "OcrRouteView",
     "PREFILL_CROSSCHECK",
     "PREFILL_NONE",
-    "PREFILL_SUPPRESSED_HANDWRITTEN",
+    "PREFILL_NO_CONSENSUS",
     "PREFILL_TEXT_LAYER",
     "STALE_RUNNING_AFTER",
 ]

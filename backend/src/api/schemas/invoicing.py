@@ -22,9 +22,15 @@ from src.services.invoicing.invoices import (
     InvoiceFileView,
     InvoiceLineView,
     InvoicePage,
+    FoodItemIntakeEntry,
+    FoodItemIntakeView,
     InvoiceView,
+    LocatedCell,
     MatchCandidateView,
+    PageCheckView,
+    PurchaseDocHintView,
     ReconciliationView,
+    ReleasedCell,
 )
 from src.services.purchasing.purchases import format_money, format_quantity
 
@@ -127,6 +133,24 @@ def invoice_line_payload(view: InvoiceLineView) -> dict[str, Any]:
         "confirmed_at": view.confirmed_at.isoformat() if view.confirmed_at else None,
         "purchase_id": view.purchase_id,
         "missing_fields": list(view.missing_fields),
+        # 2026-12-07：这一行自己的 `数量 × 单价 ≈ 金额` 对不对得上。**派生值**，
+        # 每次读单据重算（见 `RowAmountCheck`）。⚠️ 乘法在这里做完才发出去：
+        # 前端的契约是「数值全程是字符串、不做乘除」，让它自己算等于把那条契约
+        # 破在一个最容易出错的地方。
+        "amount_check": {
+            "status": view.amount_check.status,
+            "expected": (
+                format_money(view.amount_check.expected)
+                if view.amount_check.expected is not None
+                else None
+            ),
+            "difference": (
+                format_money(view.amount_check.difference)
+                if view.amount_check.difference is not None
+                else None
+            ),
+            "tolerance": format_money(view.amount_check.tolerance),
+        },
         "match_candidates": [
             match_candidate_payload(candidate) for candidate in view.match_candidates
         ],
@@ -182,11 +206,139 @@ def category_total_payload(row: CategoryTotal) -> dict[str, Any]:
     }
 
 
+def released_cell_payload(cell: ReleasedCell) -> dict[str, Any]:
+    """一格被放行的读数。`raw_text` 一起给出来，界面才能写「纸面写的是 19x」。
+
+    ⚠️ **`value` 不一定是个数。** 商品名称和采购单位已经是字符串，不走金额/数量的格式化——拿
+    `format_money` 去格式化一段文本会在这里炸掉。
+    """
+    if isinstance(cell.value, str):
+        value = cell.value
+    elif cell.field == "quantity":
+        value = format_quantity(cell.value)
+    else:
+        value = format_money(cell.value)
+    return {
+        "line_id": cell.line_id,
+        "line_no": cell.line_no,
+        "field": cell.field,
+        "value": value,
+        "raw_text": cell.raw_text,
+        "basis": cell.basis,
+    }
+
+
+def located_cell_payload(cell: LocatedCell) -> dict[str, Any]:
+    """差额定位到的那一格。`message` 是服务端的原话，界面照着显示。"""
+    return {
+        "line_id": cell.line_id,
+        "line_no": cell.line_no,
+        "field": cell.field,
+        "current": format_money(cell.current) if cell.current is not None else None,
+        "suggested": format_money(cell.suggested) if cell.suggested is not None else None,
+        "reason": cell.reason,
+        "message": cell.message,
+    }
+
+
+def page_check_payload(view: PageCheckView) -> dict[str, Any]:
+    """放行之前的整页对账（U02）。
+
+    `status` 四态：`balanced`（对平，`released` 非空时可以整页放行）、`mismatch`、
+    `no_total`（纸面上没有总额）、`no_lines`。
+
+    ⚠️ **放行这道闸门写在数据里，不写在界面上**：界面填的就是 `released` 里的格子。
+    算术证据只在 `balanced` 时进 `released`；双模型一致的行内读数与整页对账
+    无关，所以 `no_total` / `mismatch` 上 `released` 也可能非空。
+    ⚠️ **`located` 只在单格可解释时非空**：存在唯一一格、改掉它就对平。多格同时错时
+    它是 null，界面只标整页，不猜。
+    """
+    return {
+        "status": view.status,
+        "paper_total": format_money(view.paper_total) if view.paper_total is not None else None,
+        "paper_total_source": view.paper_total_source,
+        "line_total": format_money(view.line_total) if view.line_total is not None else None,
+        "difference": format_money(view.difference) if view.difference is not None else None,
+        "tolerance": format_money(view.tolerance),
+        "counted_lines": view.counted_lines,
+        "unreadable_lines": view.unreadable_lines,
+        "released": [released_cell_payload(cell) for cell in view.released],
+        "located": located_cell_payload(view.located) if view.located is not None else None,
+        "notes": list(view.notes),
+    }
+
+
+def purchase_doc_hint_payload(view: PurchaseDocHintView) -> dict[str, Any]:
+    """「本页可能不是进货单，请核实」（U01b）。
+
+    ⚠️ 它**只是一句提示**：界面不得据此折叠、跳过或自动归档。要归档，人去点
+    「这不是进货单」那个按钮（U01a），那条路一次模型调用都不用。
+    """
+    return {
+        "message": view.message,
+        "reasons": list(view.reasons),
+        "details": list(view.details),
+        "money_direction": view.money_direction,
+        "goods_kind": view.goods_kind,
+        "evidence": view.evidence,
+    }
+
+
+def food_item_intake_entry_payload(entry: FoodItemIntakeEntry) -> dict[str, Any]:
+    """食材页上的一条：一句**初次入库**的商品描述（U03）。
+
+    `line_count` 与 `invoice_ids` 是去重换来的东西：人点一下，同一句描述在三张单上
+    的五行一起挂上。`food_item` 不为 null 时**不表示已经定了**——它可能是 10.C 按
+    关键词自动建的那一条，`food_item_match.reason` 说得出它的来历。
+    """
+    return {
+        "description": entry.description,
+        "description_normalized": entry.description_normalized,
+        "line_count": entry.line_count,
+        "invoice_ids": list(entry.invoice_ids),
+        "line_ids": list(entry.line_ids),
+        "food_item": (
+            food_item_ref_payload(entry.food_item)
+            if entry.food_item is not None
+            else None
+        ),
+        "food_item_match": entry.food_item_match,
+        "purchase_unit": entry.purchase_unit,
+        "source_name": entry.source_name,
+        "candidates": [
+            match_candidate_payload(candidate) for candidate in entry.candidates
+        ],
+    }
+
+
+def food_item_intake_payload(view: FoodItemIntakeView) -> dict[str, Any]:
+    """入库前那一页（U03）。
+
+    ⚠️ **这一页不阻断**：`ready_line_count` 那些行照常入库，`entries` 里的挂
+    「待建食材」，不进价格历史。`selected_entries` 只保存尚未入账的人工选择，
+    让页面重新打开时仍可撤销；已有采购历史的精确命中不列在其中。
+    """
+    return {
+        "entries": [food_item_intake_entry_payload(entry) for entry in view.entries],
+        "selected_entries": [
+            food_item_intake_entry_payload(entry) for entry in view.selected_entries
+        ],
+        "invoice_ids": list(view.invoice_ids),
+        "ready_line_count": view.ready_line_count,
+        "needs_food_item_line_count": view.needs_food_item_line_count,
+        "incomplete_line_count": view.incomplete_line_count,
+        "booked_line_count": view.booked_line_count,
+        "notes": list(view.notes),
+    }
+
+
 def invoice_payload(view: InvoiceView) -> dict[str, Any]:
     """一张单据。
 
     `status` 是**派生值**（由各行状态算出来，数据库里没这一列）：
-    draft / in_review / ready_to_complete / completed / voided。
+    draft / in_review / ready_to_complete / completed / voided / not_purchase。
+    ⚠️ `not_purchase`（U01a）与 `voided` 不是一回事：作废会连原件和整理页上那几页
+    一起删，归档一个字都不删，而且可以撤销。
 
     `recognition.is_fake` 为 true 表示这张草稿来自 Fake 识别器——本轮只有它。这个
     标记必须一路传到界面上：演示时不能让假数据看起来像真识别。
@@ -222,11 +374,20 @@ def invoice_payload(view: InvoiceView) -> dict[str, Any]:
         "uploaded_at": view.uploaded_at.isoformat(),
         "completed_at": view.completed_at.isoformat() if view.completed_at else None,
         "voided_at": view.voided_at.isoformat() if view.voided_at else None,
+        # U01a：归档成「不是进货单」的时刻。与 `voided_at` 分开给，因为后果不同：
+        # 作废连原件一起删，归档一个字都不删。
+        "not_purchase_at": view.not_purchase_at.isoformat() if view.not_purchase_at else None,
         "updated_at": view.updated_at.isoformat(),
         "files": [invoice_file_payload(item) for item in view.files],
         "intake_sources": list(view.intake_sources),
         "lines": [invoice_line_payload(line) for line in view.lines],
         "reconciliation": reconciliation_payload(view.reconciliation),
+        "page_check": page_check_payload(view.page_check),
+        "purchase_doc_hint": (
+            purchase_doc_hint_payload(view.purchase_doc_hint)
+            if view.purchase_doc_hint is not None
+            else None
+        ),
         "possible_duplicate_invoice_ids": list(view.possible_duplicate_invoice_ids),
         "entry_source": view.entry_source,
         "import_metadata": view.import_metadata,

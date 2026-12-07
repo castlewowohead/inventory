@@ -77,6 +77,7 @@ from src.contracts import (
     RecognizedLine,
     RecognizedPage,
 )
+from src.normalization import normalize_unit_text
 
 logger = logging.getLogger(__name__)
 
@@ -140,6 +141,59 @@ STRUCTURE_PROMPT = """这是一张餐厅采购单据的扫描件。**不要转�
 4. handwritten 表示内容是手写的还是印刷的。
 5. 不要输出任何商品名、数量或金额。
 6. 只输出 JSON，不要解释。"""
+
+# U01b 的判断题：**这张纸是不是一张进货单**。
+#
+# 与 `STRUCTURE_PROMPT` / `ROW_NUMBER_PROMPT` 同一个待遇：**一个字都不要求转录**。
+# 理由是步骤 07 的实测——结构化提问（「把这个表填满」）正是诱发编造的那一步，而
+# **判断题模型答得准**。
+#
+# ⚠️ **`CONTENT_PROMPT` 一个字都不改。** 改它等于换一个被测系统，步骤 07 那批
+# 96.6% 立刻失效、要重跑（当前 `CONTENT_PROMPT_SHA12 = "67fb7df1217b"`）。
+#
+# 只问两件事，都是 2026-12-05 与用户确认过的判据：
+#
+# 1. **钱往哪边走。** 样本 R08（外卖平台出餐单）有日期、12 行商品、Sub-total、Tax、
+#    Total，`203.40 + 18.04 = 221.44` 完美自洽——整页对账、行内算术、不可能值全部
+#    通过。能把它和真发票分开的只有这一条：那张纸上是**别人付钱给我们**。
+# 2. **商品是什么性质。** 餐厅买进来的是原料与物料（鱼丸、豆泡、杯子、吸管），
+#    卖出去的是做好的菜。R08 上印的是 Miso Ramen、Bone Soup Rice Noodles。
+#
+# ⚠️ **判据不能是「纸上有没有本店名」。** 本店名在两种纸上**都出现**：R03 的
+# `BILL TO` 写着它（我们是买方），R08 的右上角也写着它（我们是卖方）——同一个名字，
+# 相反的含义。按名字比对会把 R03 / R04 / R05 / R07 四张真采购单全部误杀。所以这个
+# 提示词里**没有本店名、没有本店地址**，也不需要那项配置。
+PURCHASE_DOC_PROMPT = """这是一张从餐厅收集来的纸。**不要转录任何文字或数字。**
+
+只回答两个判断题：
+
+1. 钱往哪边走：这张纸记的是**这家餐厅付钱买东西**，还是**别人付钱给这家餐厅**？
+2. 纸上列的东西是什么性质：是餐厅用的**原料与物料**（肉、菜、鱼丸、豆泡、冷冻食品、
+   杯子、吸管、餐盒、清洁用品），还是**做好的菜**（例如拉面、盖饭、炒面这类成品餐食）？
+
+以 JSON 输出，结构如下：
+{
+  "money_direction": "we_pay",
+  "goods_kind": "ingredients_or_supplies",
+  "evidence": "纸面上让你这样判断的那几个字"
+}
+
+规则：
+1. money_direction 只能填 "we_pay"（餐厅付钱）、"we_receive"（别人付钱给餐厅）
+   或 "unclear"（纸面上看不出来）。
+2. goods_kind 只能填 "ingredients_or_supplies"、"prepared_food"、"none"（纸上没有
+   列任何商品）或 "unclear"。
+3. evidence 照抄纸面上作为依据的那几个字（例如一个栏目名、一个商品名）；
+   没有可引用的片段就填 null，**不要编造位置或文字**。
+4. 拿不准就填 "unclear"，不要猜。
+5. 不要输出商品清单、数量、单价或总额。
+6. 只输出 JSON，不要解释。"""
+
+PURCHASE_DOC_PROMPT_SHA12 = "bfdb11980b6f"
+"""`PURCHASE_DOC_PROMPT` 的 sha256 前 12 位。被测配置的身份证。
+
+⚠️ 这个提示词**没有经过步骤 07 那轮评测**，模型答错是可能的。它的产出只是
+**一句提示**（U01b），答错最多让员工多看一眼，不会让任何一个值悄悄进库。"""
 
 # 批次 2 新增的两个提示词（08.3a / 08.3d 的锚定）。
 #
@@ -574,6 +628,18 @@ def classify_value(value: Any) -> RawValue:
 def _field_of(name: str, value: Any, *, page: int) -> tuple[RecognizedField, str | None]:
     raw = classify_value(value)
     evidence = FieldEvidence(page=page)
+    if name == FIELD_UNIT and raw.status == "recognized" and raw.raw_text:
+        # 采购单位只留单位本身：`112.6 lbs.` → `lbs.`（2026-12-07 用户定的硬规则）。
+        # ⚠️ **必须在这里做，不能等到裁决之后**——两个模型一个读 `lbs.`、一个读
+        # `112.6 lbs.` 时，crosscheck 比的是 `raw_text`，先剥干净两边才会判成一致。
+        # ⚠️ 这条规则**没有写进 `CONTENT_PROMPT`**：同一招在同一个字段上试过一次
+        # 实测失败（税码那次主模型照样报 14 处），而改那个提示词要换掉整套被测配置
+        # 的身份证。理由写在 `normalization.normalize_unit_text` 的 docstring 上。
+        unit = normalize_unit_text(raw.raw_text)
+        note = "；".join(filter(None, (raw.note, *unit.notes, unit.problem))) or None
+        if unit.ok and unit.text:
+            return RecognizedField.recognized(name, unit.text, evidence=evidence), note
+        return RecognizedField.unreadable(name, evidence=evidence), note
     if raw.status == "recognized" and raw.raw_text:
         # ⚠️ 坐标**不编造**：提示词没有要求坐标，模型也没给。证据里只有页码。
         # 格子位置由 documents.grid 自己按印刷格线算，并在 raw_fields 里标
@@ -643,6 +709,67 @@ def parse_structure(call: ModelCall) -> StructureAnswer:
         written_rows=tuple(sorted(set(written))),
         printed_row_slots=slot_count,
         handwritten=handwritten if isinstance(handwritten, bool) else None,
+        parsed=True,
+    )
+
+
+MONEY_WE_PAY = "we_pay"
+MONEY_WE_RECEIVE = "we_receive"
+MONEY_UNCLEAR = "unclear"
+MONEY_DIRECTIONS = (MONEY_WE_PAY, MONEY_WE_RECEIVE, MONEY_UNCLEAR)
+
+GOODS_INGREDIENTS = "ingredients_or_supplies"
+GOODS_PREPARED_FOOD = "prepared_food"
+GOODS_NONE = "none"
+GOODS_UNCLEAR = "unclear"
+GOODS_KINDS = (GOODS_INGREDIENTS, GOODS_PREPARED_FOOD, GOODS_NONE, GOODS_UNCLEAR)
+
+
+@dataclass(frozen=True)
+class PurchaseDocAnswer:
+    """U01b 判断题的回答：钱往哪边走、纸上列的是什么性质的东西。
+
+    ⚠️ 它**不是裁判**，只够产出**一句提示**。`docs/multifiles_update.md` U01b 写得
+    很清楚：只提示，不折叠、不跳过、不自动归档。判断权始终在人手里。
+
+    越界的取值一律收敛成 `unclear`：一个没见过的字符串被当成「别人付钱给我们」，
+    就会在一张真发票上挂一句吓人的提示。
+    """
+
+    money_direction: str = MONEY_UNCLEAR
+    goods_kind: str = GOODS_UNCLEAR
+    evidence: str | None = None
+    parsed: bool = False
+    note: str | None = None
+
+    @property
+    def doubtful(self) -> bool:
+        """是不是「可能不是进货单」。
+
+        两条各自成立，不要求同时成立：R08 两条都命中，但一张只印着服务费、
+        纸面上没有任何商品的收款单只会命中第一条。
+        """
+        return (
+            self.money_direction == MONEY_WE_RECEIVE
+            or self.goods_kind == GOODS_PREPARED_FOOD
+        )
+
+
+def parse_purchase_doc(call: ModelCall) -> PurchaseDocAnswer:
+    """解析 U01b 的回答。解析不出来就 `parsed=False`，不编一个判断。"""
+    data = parse_model_output(call.content)
+    if data is None:
+        return PurchaseDocAnswer(
+            parsed=False,
+            note=f"模型 {call.model} 的判断题回答解析不出 JSON，本页不给提示。",
+        )
+    direction = data.get("money_direction")
+    goods = data.get("goods_kind")
+    evidence = data.get("evidence")
+    return PurchaseDocAnswer(
+        money_direction=direction if direction in MONEY_DIRECTIONS else MONEY_UNCLEAR,
+        goods_kind=goods if goods in GOODS_KINDS else GOODS_UNCLEAR,
+        evidence=evidence.strip() if isinstance(evidence, str) and evidence.strip() else None,
         parsed=True,
     )
 
@@ -831,6 +958,13 @@ def to_recognition_result(
 __all__ = [
     "CONTENT_PROMPT",
     "CONTENT_PROMPT_SHA12",
+    "GOODS_INGREDIENTS",
+    "GOODS_NONE",
+    "GOODS_PREPARED_FOOD",
+    "GOODS_UNCLEAR",
+    "MONEY_UNCLEAR",
+    "MONEY_WE_PAY",
+    "MONEY_WE_RECEIVE",
     "CellReading",
     "DashScopeClient",
     "HEADER_PROMPT",
@@ -841,6 +975,10 @@ __all__ = [
     "PROVIDER",
     "RETRYABLE_STATUS",
     "RawValue",
+    "PURCHASE_DOC_PROMPT",
+    "PURCHASE_DOC_PROMPT_SHA12",
+    "PurchaseDocAnswer",
+    "parse_purchase_doc",
     "ROW_NUMBER_PROMPT",
     "STRUCTURE_PROMPT",
     "StructureAnswer",

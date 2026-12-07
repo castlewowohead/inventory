@@ -281,7 +281,7 @@ try {
     'new batch entry is ready')
   assert((await api('/api/intake-batches/current', { allowError: true })).status === 404,
     '打开多张单据整理不应无操作就创建空批次')
-  await cdp.click('返回单据列表')
+  await cdp.click('返回单据库')
   await waitUntil(async () => (await cdp.eval('location.search')).includes('view=invoices'),
     'new batch entry returns to library')
   await cdp.click('食材', `document.querySelector('.sidebar')`)
@@ -316,12 +316,17 @@ try {
     return page.total === 3 ? page.items : null
   }, 'three pages split')
   findings.multi_page_document = { view: 'batch', batch_id: batch.id, items: items.length }
-  await cdp.go(`http://127.0.0.1:${WEB}/`)
-  await waitUntil(() => cdp.eval(`(() => { const link = [...document.querySelectorAll('.sidebar-link')]
-    .find((node) => node.textContent.includes('接着整理')); return !!link && !link.hasAttribute('disabled') })()`), 'sidebar after batch')
-  await cdp.click('接着整理', `document.querySelector('.sidebar')`)
+  // ⚠️ U10：没做完的那一批是单据库「待处理」里的**文件夹卡片**，侧栏不再有
+  // 「接着整理」这一项。落点仍是 `view=batch&batch=<id>`，与这里原本断言的一样。
+  await cdp.go(`http://127.0.0.1:${WEB}/?view=invoices`)
+  await waitUntil(() => cdp.eval(
+    `document.querySelectorAll('.icon-folder').length > 0`), 'folder card after batch')
+  await cdp.eval(`(() => { const card=document.querySelector('.icon-folder');
+    const button=[...card.querySelectorAll('.icon-actions button,.icon-actions uni-button')]
+      .find((b)=>b.innerText.trim()==='打开任务');
+    if(!button) throw new Error('no 打开任务'); button.click(); return true })()`)
   await waitUntil(async () => (await cdp.eval('location.search')).includes(`view=batch&batch=${batch.id}`),
-    'sidebar resumes the open batch')
+    'the folder card resumes the open batch')
 
   // --- ② 固定格式的日期输入 ------------------------------------------------
   await cdp.go(`http://127.0.0.1:${WEB}/?view=organize&batch=${batch.id}`)

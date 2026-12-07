@@ -186,7 +186,7 @@ function automaticReason(line: InvoiceLine): string {
             <text class="chevron" aria-hidden="true">{{ selectedLineId === entry.row.line.id ? '▲' : '▼' }}</text>
           </view>
           <view
-            v-if="entry.row.showCalculation || !entry.row.foodItem.empty || automaticReason(entry.row.line) || entry.row.line.food_item?.needs_review || (!entry.row.line.food_item && entry.row.line.food_item_match?.reason === 'needs_base_unit') || (!entry.row.line.food_item && handwritten)"
+            v-if="entry.row.showCalculation || !entry.row.foodItem.empty || automaticReason(entry.row.line) || entry.row.line.food_item?.needs_review || (!entry.row.line.food_item && entry.row.line.food_item_match?.reason === 'needs_base_unit') || (!entry.row.line.food_item && handwritten) || entry.row.line.amount_check?.status === 'mismatch'"
             class="line-figures">
             <template v-if="entry.row.showCalculation">
               <text>{{ entry.row.quantity.text }}</text>
@@ -197,10 +197,14 @@ function automaticReason(line: InvoiceLine): string {
               <text class="amount">{{ entry.row.amount.text }}</text>
             </template>
             <text v-if="!entry.row.foodItem.empty" class="food">{{ entry.row.showCalculation ? '· ' : '' }}{{ entry.row.line.line_kind === 'adjustment' ? '调整项' : `食材 ${entry.row.foodItem.text}` }}</text>
+            <!-- ⚠️ 算术对不上要在**合着的那一行上**就看得见（2026-12-07）：
+                 入账是整张单据最后那一下，没人会为了找问题把每一行都展开一遍。 -->
+            <text v-if="entry.row.line.status === 'pending' && entry.row.line.amount_check?.status === 'mismatch'"
+              class="review-badge">数字对不上</text>
             <text v-if="automaticReason(entry.row.line)" class="source-badge">{{ automaticReason(entry.row.line) }}</text>
             <text v-if="entry.row.line.food_item?.needs_review" class="review-badge">待确认</text>
             <text v-if="!entry.row.line.food_item && entry.row.line.food_item_match?.reason === 'needs_base_unit'" class="source-badge">请核对采购单位</text>
-            <text v-if="!entry.row.line.food_item && handwritten" class="source-badge">手写件不自动预填</text>
+            <text v-if="!entry.row.line.food_item && handwritten" class="source-badge">手写件食材待确认</text>
           </view>
         </button>
         <view v-if="selectedLineId === entry.row.line.id" class="line-body">

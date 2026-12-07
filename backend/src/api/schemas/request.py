@@ -43,6 +43,31 @@ def json_object(request: Request) -> dict[str, Any]:
     return payload
 
 
+def optional_body_flag(request: Request, key: str) -> bool:
+    """读一个**请求体可以整个不给**的布尔开关，没给就是 False。
+
+    与 `json_object` 的差别是请求体本身可不可选：那一个用在「请求体就是参数」的
+    接口上，这一个用在「POST 本身就是动作，偶尔多带一句确认」的接口上
+    （`/food-item-intake/book` 的 `accept_amount_mismatch` 是第一个）。
+
+    ⚠️ **只认真正的布尔，不认 `"true"` 这种字符串。** 这类开关的含义都是
+    「人点过那一下」，而一个写错类型的字符串被当成真，会让那个前提悄悄失效——
+    与未知字段直接拒绝同一条理由。
+    """
+    payload = request.get_json(silent=True)
+    if payload is None:
+        return False
+    if not isinstance(payload, dict):
+        raise ValidationError("请求体必须是 JSON 对象。")
+    reject_unknown_fields(payload, (key,))
+    value = payload.get(key, False)
+    if not isinstance(value, bool):
+        raise ValidationError(
+            f"{key} 必须是 true 或 false。", details={"field": key}
+        )
+    return value
+
+
 def reject_unknown_fields(payload: Mapping[str, Any], allowed: Iterable[str]) -> None:
     """拒绝不认识的字段，避免写错字段名时静默丢数据。"""
     allowed_set = set(allowed)

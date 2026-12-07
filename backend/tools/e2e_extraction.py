@@ -10,8 +10,8 @@
 本脚本验的是「真实图片与多页 PDF 可进入审核」（08.7）与几条**不需要 GT 也能
 客观判定**的硬规则：
 
-1. **手写件一律不预填**：68 张手写件上，草稿行的数值与文本字段必须全部为空。
-   ⚠️ 这一条是 08.3h 的核心，也是整个批次最该被回归守住的东西。
+1. **手写件按字段交叉裁决**：两个内容模型读数一致才预填；已预填的行字段
+   必须有一致证据。两模型共同误读仍需人工看原件。
 2. **行容量是上限**：进草稿的行数不得超过格线检测出的行格数。
 3. **空白格子里不得出现任何值**（08.8）。
 4. **不可读数字保持待确认**：识别不出来的数值字段留空，不变成 0。
@@ -143,6 +143,7 @@ def run_one(path: Path, config: Config, workspace: Path, lock: threading.Lock) -
                 "error_code": job.error_code if job else None,
                 "error_message": (job.error_message or "")[:200] if job else None,
                 "prefilled": _prefilled_fields(detail),
+                "unagreed_prefilled": _unagreed_prefilled_fields(detail),
                 "row_capacity": _row_capacity(job),
                 "elapsed_seconds": round(time.monotonic() - started, 1),
                 **_anchor_facts(detail),
@@ -194,13 +195,33 @@ def _anchor_facts(detail) -> dict:
 
 
 def _prefilled_fields(detail) -> int:
-    """草稿行里**有值**的字段数。手写件必须是 0。"""
+    """草稿行里有值的字段数。"""
     total = 0
     for line in detail.lines:
         for name in PREFILL_FIELDS:
             if getattr(line, name, None) not in (None, ""):
                 total += 1
     return total
+
+
+def _unagreed_prefilled_fields(detail) -> list[str]:
+    """找出有草稿值但没有双模型一致证据的行字段。"""
+    evidence_names = {
+        "description": "item_description",
+        "quantity": "quantity",
+        "purchase_unit": "unit",
+        "unit_price": "unit_price",
+        "line_amount": "line_amount",
+    }
+    violations = []
+    for index, line in enumerate(detail.lines, 1):
+        fields = (line.raw_fields or {}).get("fields") or {}
+        for name, evidence_name in evidence_names.items():
+            if getattr(line, name, None) in (None, ""):
+                continue
+            if (fields.get(evidence_name) or {}).get("agreement") != "多模型一致":
+                violations.append(f"第 {index} 行 {name}")
+    return violations
 
 
 def _row_capacity(job) -> int | None:
@@ -281,7 +302,7 @@ def main(argv: list[str] | None = None) -> int:
     printed = [
         item for item in records if item.get("expected_class") == DOC_CLASS_PRINTED_SCAN
     ]
-    leaked = [item for item in handwritten if item.get("prefilled")]
+    unagreed_prefill = [item for item in handwritten if item.get("unagreed_prefilled")]
     over_capacity = [
         item
         for item in records
@@ -297,11 +318,11 @@ def main(argv: list[str] | None = None) -> int:
     print(f"  样本 {len(records)} 份，状态：{dict(statuses)}")
     print(f"  分流结果：{dict(classes)}")
     print(
-        f"  [手写件不预填] {'通过' if not leaked else '**未通过**'}："
-        f"{len(handwritten)} 张手写件中 {len(leaked)} 张出现了预填值"
+        f"  [手写件预填有一致证据] {'通过' if not unagreed_prefill else '**未通过**'}："
+        f"{len(handwritten)} 张手写件中 {len(unagreed_prefill)} 张存在无一致证据的预填"
     )
-    for item in leaked[:5]:
-        print(f"      · {item['sample']} 预填了 {item['prefilled']} 个字段")
+    for item in unagreed_prefill[:5]:
+        print(f"      · {item['sample']} {item['unagreed_prefilled'][:5]}")
     print(
         f"  [行容量是上限] {'通过' if not over_capacity else '**未通过**'}："
         f"{len(over_capacity)} 页的草稿行数超过了行容量"
@@ -385,7 +406,7 @@ def main(argv: list[str] | None = None) -> int:
                     "samples": len(records),
                     "statuses": dict(statuses),
                     "doc_classes": {str(k): v for k, v in classes.items()},
-                    "handwritten_prefill_leaks": len(leaked),
+                    "handwritten_unagreed_prefill": len(unagreed_prefill),
                     "over_capacity": len(over_capacity),
                     "misrouted_printed": len(misrouted),
                     "total_lines": total_lines,
@@ -407,7 +428,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"\n报告已写入 {args.out}")
 
     shutil.rmtree(workspace, ignore_errors=True)
-    return 1 if (leaked or over_capacity or misrouted or failed) else 0
+    return 1 if (unagreed_prefill or over_capacity or misrouted or failed) else 0
 
 
 if __name__ == "__main__":

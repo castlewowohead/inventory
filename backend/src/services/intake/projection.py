@@ -75,6 +75,11 @@ def _file_context(items: Sequence[IntakeItem]) -> tuple[dict[int, str], dict[int
 
 
 def project_items(items: Sequence[IntakeItem]) -> list[ProjectedItem]:
+    # U01a: a page archived as "not a purchase document" is left out of the
+    # projection entirely, including the evidence other pages borrow from it.
+    # A delivery-platform order sheet carries the restaurant's own name; letting
+    # it seed `file_sources` would spread that name onto its neighbours.
+    items = [item for item in items if item.not_purchase_at is None]
     file_sources, file_orders = _file_context(items)
     projected: list[ProjectedItem] = []
     for item in items:

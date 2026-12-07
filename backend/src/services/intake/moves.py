@@ -12,7 +12,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 from datetime import date
-from typing import Any, Mapping, Sequence
+from typing import Any, Sequence
 
 from src.db import Database
 from src.errors import ConflictError, NotFoundError, ValidationError
@@ -23,7 +23,10 @@ from src.models import (
 from src.repositories.intake.batches import IntakeBatchRepository, IntakeItemRepository
 from src.repositories.intake.moves import IntakeMoveRepository
 from src.services.catalog.ingredients import normalize_name
-from src.services.intake.batches import IntakeGroupView, IntakeItemPage, IntakeItemView, MAX_ITEMS_PER_PAGE
+from src.services.intake.batches import (
+    IntakeGroupView, IntakeItemPage, IntakeItemView, MAX_ITEMS_PER_PAGE,
+    validated_item_versions,
+)
 from src.services.intake.projection import ProjectedItem, project_items
 from src.services.shared.validation import require_limit, require_offset, require_text
 
@@ -180,21 +183,13 @@ class IntakeMoveService:
 
     @staticmethod
     def _validated_moves(raw: Any) -> list[dict[str, Any]]:
-        if not isinstance(raw, list) or not 1 <= len(raw) <= 200:
-            raise ValidationError("items 必须是 1 到 200 个内容。", details={"field": "items"})
-        result = []
-        ids = set()
-        for value in raw:
-            if not isinstance(value, Mapping) or set(value) != {"id", "version"}:
-                raise ValidationError("每个内容必须只含 id 和 version。", details={"field": "items"})
-            item_id, version = value["id"], value["version"]
-            if any(isinstance(v, bool) or not isinstance(v, int) or v < 1 for v in (item_id, version)):
-                raise ValidationError("id 和 version 必须是正整数。", details={"field": "items"})
-            if item_id in ids:
-                raise ValidationError("同一个内容不能在一次操作中重复出现。", details={"item_id": item_id})
-            ids.add(item_id)
-            result.append({"id": item_id, "version": version})
-        return result
+        """`items` 的校验与 U07 的「删除选中的 N 项」**共用一份实现**。
+
+        两条批量写的请求体是同一个形状（`multifiles_update.md` U07 原话是「照既有的
+        批量写抄」），而界面是按同一条规则生成请求的——各留一份校验，200 条上限、
+        重复 id 这些规则就会在下一次改动里悄悄分叉。
+        """
+        return validated_item_versions(raw)
 
     def move(self, batch_id: int, *, request_key: str, action: str, items: Any,
              purchase_date: Any = None, source_name: Any = None) -> MoveResult:

@@ -16,14 +16,14 @@
 
 ⚠️ TangFa p07 的单价纸面写作 `5 85`（即 5.85），`qwen-vl-ocr` 与 `qwen3.5-ocr`
 **都报成 `185`**——两个模型一致，而且一致地错，差 20 倍量级。所以「多模型一致」
-只是**预填的必要条件**，预填出来的值仍然带着「未经人工确认」的标记，而且手写件
-一律不预填（`services/invoicing/extraction.py` 的 08.3h）。
+只是**预填的必要条件**。手写件也按字段预填双模型一致的读数，预填出来的值仍需
+对照原件人工核对；双方共同误读无法靠交叉裁决发现。
 
 ### 分歧率本身就是信息
 
 步骤 07 实测手写件上中文商品名跨模型分歧率 **96.0%**、数字 **66.9%**。
 分歧率是错误率的**下界**。所以在手写件上，「一致」这个条件本身就很少成立——
-这也是「数字字段的交叉验证预填口子默认关闭」的实测依据。
+分歧格子留空，并保留两个模型的原文供审核时查看。
 
 ### 行数不一致时宁可多留一行
 
@@ -135,9 +135,19 @@ def judge(name: str, fields: Sequence[RecognizedField | None]) -> FieldVerdict:
     if not present:
         return FieldVerdict(RecognizedField.missing(name), agreed=False, note="没有任何模型报出这个字段")
 
-    values = tuple(item.raw_text for item in present)
+    values = tuple(item.raw_text if item is not None else None for item in fields)
     page = next((item.page for item in present if item.page), None)
     evidence = FieldEvidence(page=page) if page else None
+
+    # A value from one witness is not a cross-model agreement. This covers both
+    # a failed model call and a row/field that only one model reported.
+    if len(fields) < 2 or len(present) < len(fields):
+        return FieldVerdict(
+            RecognizedField.unreadable(name, evidence=evidence),
+            agreed=False,
+            values=values,
+            note="不足两个模型都读出这一格，需人工核对",
+        )
 
     statuses = {item.status for item in present}
     if statuses == {FieldStatus.MISSING}:

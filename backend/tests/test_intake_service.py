@@ -885,7 +885,9 @@ def test_batch_status_is_derived_from_two_timestamps(
 
     assert intake_service.close_batch(batch.id).status == BATCH_STATUS_CLOSED
     assert intake_service.reopen_batch(batch.id).status == BATCH_STATUS_OPEN
-    assert intake_service.discard_batch(batch.id).status == BATCH_STATUS_DISCARDED
+    assert (
+        intake_service.delete_batch(batch.id).batch.status == BATCH_STATUS_DISCARDED
+    )
 
     with migrated_database.unit_of_work() as session:
         columns = {
@@ -911,7 +913,7 @@ def test_latest_open_batch_restores_the_one_in_progress(
     register(intake_service, second.id, "resume-second")
     assert intake_service.latest_open_batch().id == second.id
 
-    intake_service.discard_batch(second.id)
+    intake_service.delete_batch(second.id)
     assert intake_service.latest_open_batch().id == first.id
     intake_service.discard_file(first_file.ref.id)
     assert intake_service.latest_open_batch() is None
@@ -923,14 +925,18 @@ def test_a_discarded_batch_refuses_further_changes(
     batch = intake_service.create_batch()
     registered = register(intake_service, batch.id, "frozen")
     (item,) = intake_service.record_items(registered.ref.id, pages=[1])
-    intake_service.discard_batch(batch.id)
+    intake_service.delete_batch(batch.id)
 
-    with pytest.raises(ConflictError):
+    # U07：这一页没开始填表，所以「删除整批」把它真的删掉了——分类不再是 409
+    # 而是 404。那一批本身仍然冻着，下面两条守的是这件事。
+    with pytest.raises(NotFoundError):
         intake_service.classify_item(item.id, purchase_date=date(2026, 11, 8))
     with pytest.raises(ConflictError):
         register(intake_service, batch.id, "frozen-too")
     with pytest.raises(ConflictError):
         intake_service.reopen_batch(batch.id)
+    with pytest.raises(ConflictError):
+        intake_service.delete_batch(batch.id)
 
 
 def test_closing_a_batch_does_not_require_everything_to_be_grouped(

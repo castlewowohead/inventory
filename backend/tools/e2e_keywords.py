@@ -18,7 +18,11 @@
    ⚠️ 这一条是本脚本最该守住的东西——拿 `each` 兜底和步骤 09
    「算不出来时标准化价格是 `null` 而不是 `0`」是同一类错误。
 3. **手写件**（TangFa / ChangShun / FengYuan）：全程不提关键词、不新建食材。
-   闸门与 08.3h 的 `PREFILL_SUPPRESSED_HANDWRITTEN` 是同一条。
+   闸门是 `_resolve_food_items()` 里那一条 `doc_class == handwritten_scan` 的跳过。
+   ⚠️ 它**不是**「手写件不预填」——那条已经撤了（2026-12-05：字段预填只看两个
+   内容模型是否一致，手写件照样预填一致的读数）。这里挡住的只是**按关键词自动
+   猜食材**：描述本身跨模型分歧率 96.0%，拿它剥出来的词去挂食材会静默挂错。
+   「这句描述是哪个食材」现在归入库前那一页（U03），按确认过的历史派生。
 
 用法：
 
@@ -416,9 +420,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.all_handwritten:
         handwritten = handwritten_all
     else:
-        # 10.16 点名的两家各抽 2 页：手写件「一律不预填」那条规矩在步骤 08 的全量
-        # 实跑里已经验过（72 份 0 处预填泄漏），这里要验的是**关键词这条新路也
-        # 不碰它们**。
+        # 10.16 点名的两家各抽 2 页：这里验关键词路径不会把手写件的识别
+        # 品名自动关联食材。手写件的字段预填另按双模型一致规则处理。
         handwritten = []
         for prefix in ("05_TangFa", "01_ChangShun"):
             handwritten.extend(

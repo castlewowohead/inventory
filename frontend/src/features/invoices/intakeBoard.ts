@@ -275,7 +275,7 @@ export function recognitionNote(item: IntakeItem): string {
   const reading = item.recognition
   if (reading.error) return `读取失败：${reading.error.message}`
   if (reading.status === null) return '还没读这张纸'
-  if (reading.status === 'pending') return '等待识别：点上方「开始/继续识别」'
+  if (reading.status === 'pending') return '等待识别；中断后可从上传页点「开始/继续填表」续读'
   if (reading.status === 'failed') return '这张纸读取失败'
   const notes: string[] = []
   if (!item.candidates.some((candidate) => candidate.field === 'source_name')) {

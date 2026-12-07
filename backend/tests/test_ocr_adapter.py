@@ -394,6 +394,8 @@ def test_row_counts_differing_keeps_the_larger_count() -> None:
 
     assert len(outcome.result.lines) == 2
     assert any("行数不一致" in note for note in outcome.result.warnings)
+    assert outcome.result.lines[1].get("item_description").status is FieldStatus.UNREADABLE
+    assert outcome.line_agreements[1]["item_description"].values == ("B", None)
 
 
 def test_cross_check_runs_every_model_and_combines() -> None:
@@ -432,6 +434,8 @@ def test_one_model_failing_does_not_fail_the_whole_extraction() -> None:
 
     assert any("调用失败" in note for note in outcome.result.warnings)
     assert any("不预填" in note for note in outcome.result.warnings)
+    assert outcome.result.document_field("invoice_total").status is FieldStatus.UNREADABLE
+    assert outcome.result.document_field("invoice_total").raw_text is None
 
 
 def test_all_models_failing_raises_so_the_job_can_be_retried() -> None:
@@ -469,3 +473,68 @@ def test_fake_stays_the_default_so_no_credentials_are_needed_to_start() -> None:
     recognizer = build_recognizer(Config.from_env({}))
 
     assert recognizer.is_fake
+
+
+# --- 采购单位只留单位本身（2026-12-07）--------------------------------------
+#
+# 用户定的硬规则：**单位格里出现数字一定是错的**。它不需要模型配合就能判定，
+# 所以落在解析层，而**不是** `CONTENT_PROMPT`——同一招在同一个字段上试过一次
+# 实测失败（08 号小票的税码 `T/FN/N` 被主模型报进 `unit`，加了「税码不是单位」
+# 那句之后真调仍是 14 处，变体已撤回），而改那个提示词要换掉整套被测配置的身份证。
+
+
+def _line(**fields) -> str:
+    return json.dumps({"lines": [{"index": 1, **fields}]}, ensure_ascii=False)
+
+
+def test_a_quantity_glued_into_the_unit_cell_is_stripped_off() -> None:
+    result = to_recognition_result(_call(_line(unit="112.6 lbs.")))
+    unit = result.line(1).get("unit")
+
+    assert unit.status is FieldStatus.RECOGNIZED
+    assert unit.raw_text == "lbs."
+    assert any("剥掉数字" in note for note in result.warnings)
+
+
+def test_a_unit_cell_that_is_only_a_number_needs_a_human() -> None:
+    """`4X30` 剥完只剩一个 `X`。那是数字的残渣，不是单位——不许当单位填进去。"""
+    for value in ("2", "4X30", "120"):
+        result = to_recognition_result(_call(_line(unit=value)))
+        assert result.line(1).get("unit").status is FieldStatus.UNREADABLE
+
+
+def test_the_same_unit_written_two_ways_is_no_longer_a_disagreement() -> None:
+    """单据 #52 第 1 行的真实读数：`lbs.` vs `112.6 lbs.`。
+
+    剥干净之后两边都是 `lbs.`，交叉裁决判成一致，那一格不再留给人填。
+    ⚠️ 这是**必须在裁决之前剥**的理由：crosscheck 比的是 `raw_text`。
+    """
+    first = to_recognition_result(_call(_line(unit="lbs.")))
+    second = to_recognition_result(_call(_line(unit="112.6 lbs."), model="qwen3-vl-plus"))
+    outcome = combine((first, second), models=("qwen3.5-ocr", "qwen3-vl-plus"))
+
+    unit = outcome.result.line(1).get("unit")
+    assert unit.status is FieldStatus.RECOGNIZED
+    assert unit.raw_text == "lbs."
+    assert outcome.line_agreements[0]["unit"].agreed
+    assert outcome.line_agreements[0]["unit"].note == AGREEMENT_NOTE
+
+
+def test_two_models_disagreeing_on_the_unit_itself_still_needs_a_human() -> None:
+    """剥数字只去掉一种假分歧，**不放宽**真分歧：`lbs.` 与 `case` 照旧要人填。"""
+    first = to_recognition_result(_call(_line(unit="112.6 lbs.")))
+    second = to_recognition_result(_call(_line(unit="2 case"), model="qwen3-vl-plus"))
+    outcome = combine((first, second), models=("qwen3.5-ocr", "qwen3-vl-plus"))
+
+    assert outcome.result.line(1).get("unit").status is FieldStatus.UNREADABLE
+    assert not outcome.line_agreements[0]["unit"].agreed
+    assert outcome.line_agreements[0]["unit"].values == ("lbs.", "case")
+
+
+def test_the_unit_rule_was_not_written_into_the_benchmarked_prompt() -> None:
+    """⚠️ 这条规则**一个字都没进提示词**——被测配置的身份证不能因为它而变。
+
+    SHA 本身由上面那条用例守着；这里守的是「别有人哪天顺手把它加回提示词里」。
+    """
+    assert "单位" not in CONTENT_PROMPT
+    assert hashlib.sha256(CONTENT_PROMPT.encode("utf-8")).hexdigest()[:12] == CONTENT_PROMPT_SHA12

@@ -109,6 +109,30 @@ export function isCameraCaptureAvailable(): boolean {
   return touch || coarse
 }
 
+/**
+ * Whether the upload entry should be **two buttons side by side** — a camera and
+ * a file chooser — instead of one.
+ *
+ * U08（2026-12-06 导师第 3 条）：手机上点「上传单据」拿到的是系统文件选择器，还要在
+ * 它里面再点一次「拍照」。两个并排的按钮去掉那一次多余的点：点哪个都是**一次**点击，
+ * 而且都通向同一个批次、同一张整理页。⚠️ 这**不是**恢复 `multifiles.md` 第 38 节按
+ * 真机反馈撤掉的那个弹层——弹层要求人在看到相机之前先替系统分类。
+ *
+ * ⚠️ 判据是**设备能力**（`isCameraCaptureAvailable()`），不是屏幕宽度：带触摸屏的
+ * 笔记本会多看见一个「拍照」，这是第 37 节已经记过的已知代价，不按 UA 另做例外。
+ *
+ * 首页与单据库顶部共用这一个判据，理由不是去重：那两处**必须一样**，否则同一台设备
+ * 在两个页面上看到两种入口形状。
+ */
+export function hasSeparateCameraEntry(): boolean {
+  // #ifndef H5
+  // App 的上传入口本来就直达相机，而它**没有**可用的文件选择器（`pickIntakeFiles` 在
+  // 那里直接 reject），所以摆第二个按钮只会多一个按不动的死按钮。App 维持现状。
+  return false
+  // #endif
+  return isCameraCaptureAvailable()
+}
+
 const PHOTO_EXTENSIONS: Record<string, string> = {
   'image/jpeg': 'jpg', 'image/jpg': 'jpg', 'image/png': 'png', 'image/heic': 'heic', 'image/heif': 'heic'
 }

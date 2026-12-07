@@ -3,6 +3,7 @@ export type DecimalText = string | null
 
 export interface IntakeBatchFile {
   id: number
+  batch_id: number
   original_name: string
   status: 'pending' | 'ready' | 'failed' | 'discarded'
   item_count: number | null
@@ -31,6 +32,27 @@ export interface IntakeBatch {
   unfinished_item_count: number
   created_at: string
   updated_at: string
+}
+
+/**
+ * Batches that are not organized yet: the 「接着整理」 list (U06) and the one-line
+ * banner the document library shows above its own cards (U05).
+ *
+ * ⚠️ **The two counts answer different questions**, so the rows do not add up to
+ * the banner — that is correct, not a bug:
+ *
+ * - `item_total` — pages that are **not an invoice yet** (any live draft excluded).
+ *   This is the number on the banner.
+ * - each batch's `unfinished_item_count` — what is left **in that batch**, drafts
+ *   being filled included. This is the number on a list row.
+ */
+export interface IntakeUnfinishedPage {
+  batches: IntakeBatch[]
+  batch_total: number
+  item_total: number
+  file_total: number
+  limit: number
+  offset: number
 }
 
 /** One classification suggestion. Never a decision: M06 only writes `decided_*`. */
@@ -96,6 +118,11 @@ export interface IntakeItem {
   /** Where that draft stands: still being filled, booked, or discarded. */
   review_status: 'draft' | 'completed' | 'voided' | null
   pile_excluded: boolean
+  /**
+   * U01a：人点过「这不是进货单」的时刻。归档过的卡片不在任何一组里，整理页把它们
+   * 单独列在「已归档」区；原件与已确认的日期/商家都留着，撤销归档就原样回来。
+   */
+  not_purchase_at: string | null
   /** Parsed spreadsheet cells; decimal fields remain strings from the server. */
   row_values: Record<string, string | null> | null
   candidates: IntakeCandidate[]
@@ -283,6 +310,18 @@ export interface InvoiceLine {
   confirmed_at: string | null
   purchase_id: number | null
   missing_fields: string[]
+  /**
+   * 这一行自己的 `数量 × 单价 ≈ 金额` 对不对得上。**服务端每次读单据算一次**。
+   *
+   * ⚠️ 乘法在服务端做：`lineDraft.ts` 的契约是「数值全程是字符串、不在前端做乘除」。
+   * ⚠️ `unknown` 是「三个数里有一个还空着，算不了」，**不是「没问题」**。
+   */
+  amount_check: {
+    status: 'unknown' | 'balanced' | 'mismatch'
+    expected: DecimalText
+    difference: DecimalText
+    tolerance: string
+  }
   match_candidates: MatchCandidate[]
   food_item_match: {
     reason: string
@@ -321,9 +360,116 @@ export interface Reconciliation {
   notes: string[]
 }
 
+/** 一格有证据可自动填入草稿的行内读数。 */
+export interface ReleasedCell {
+  line_id: number
+  line_no: number
+  field: 'quantity' | 'unit_price' | 'line_amount' | 'description' | 'purchase_unit'
+  value: string
+  /** 纸面原文，界面可以写「纸面写的是 19x」。 */
+  raw_text: string
+  /**
+   * `page_total` = 整页对账过了；`row_arithmetic` = 这一行自己也算得平；
+   * `model_agreement` = 两个模型读出同一个值（行内五格）。
+   *
+   * ⚠️ 前两种是本地算术，只在 `page_check.status === 'balanced'` 时出现；
+   * 第三种与整页对账无关，`no_total`（手写单常态）上也会出现。
+   */
+  basis: 'page_total' | 'row_arithmetic' | 'model_agreement'
+}
+
+/**
+ * 差额定位到的那一格。
+ *
+ * ⚠️ **只在单格可解释时才有值**：存在唯一一格、改掉它就对平。多格同时错时它是
+ * null，界面只标整页——在多错的单子上指出一格，会给出一个看起来很确定的错误答案。
+ */
+export interface LocatedCell {
+  line_id: number
+  line_no: number
+  field: string
+  current: DecimalText
+  suggested: DecimalText
+  reason: 'row_arithmetic' | 'only_blank' | 'extra_line'
+  /** 服务端的原话，界面照着显示。 */
+  message: string
+}
+
+/**
+ * U02：提取结束那一刻的整页对账及行内可放行格。
+ *
+ * 与 `Reconciliation` 不是一回事：那一个比的是**入账之后的采购记录**，是收口报告。
+ * 算术放行要求 `balanced`；模型一致的读数在 `no_total` / `mismatch` 也可放行。
+ */
+export interface PageCheck {
+  status: 'balanced' | 'mismatch' | 'no_total' | 'no_lines'
+  paper_total: DecimalText
+  paper_total_source: 'header' | 'paper_text' | null
+  line_total: DecimalText
+  difference: DecimalText
+  tolerance: string
+  counted_lines: number
+  unreadable_lines: number
+  released: ReleasedCell[]
+  located: LocatedCell | null
+  notes: string[]
+}
+
+/**
+ * U01b：「本页可能不是进货单，请核实」。不可疑时整个对象是 null。
+ *
+ * ⚠️ **只提示**：界面不得据此折叠、跳过或自动归档。要归档，人去点「这不是进货单」。
+ */
+export interface PurchaseDocHint {
+  message: string
+  reasons: ('money_direction' | 'goods_kind' | 'no_lines_no_amount')[]
+  details: string[]
+  money_direction: string | null
+  goods_kind: string | null
+  evidence: string | null
+}
+
+/**
+ * U03：入库前那一页上的一条——一句**初次入库**的商品描述。
+ *
+ * ⚠️ `food_item` 不为 null **不表示已经定了**：它可能是系统按关键词自动建的那一条，
+ * `food_item_match.reason` 说得出它的来历。这一页存在的理由就是让人看它一眼。
+ */
+export interface FoodItemIntakeEntry {
+  description: string
+  description_normalized: string
+  /** 这一批里有几行写着这句话。点一下，它们一起挂上。 */
+  line_count: number
+  invoice_ids: number[]
+  line_ids: number[]
+  food_item: FoodItemRef | null
+  food_item_match: { reason: string; [key: string]: unknown } | null
+  purchase_unit: string | null
+  source_name: string | null
+  candidates: MatchCandidate[]
+}
+
+/**
+ * U03：入库前那一页。
+ *
+ * ⚠️ **不阻断**：`ready_line_count` 那些行照常入库，`entries` 里的挂「待建食材」，
+ * 不进价格历史。`selected_entries` 是这次入库前人工选过、仍可撤销的描述。
+ */
+export interface FoodItemIntake {
+  entries: FoodItemIntakeEntry[]
+  selected_entries: FoodItemIntakeEntry[]
+  invoice_ids: number[]
+  ready_line_count: number
+  needs_food_item_line_count: number
+  incomplete_line_count: number
+  booked_line_count: number
+  notes: string[]
+}
+
 export interface Invoice {
   id: number
-  status: 'draft' | 'in_review' | 'ready_to_complete' | 'completed' | 'voided'
+  /** ⚠️ `not_purchase`（U01a）与 `voided` 不是一回事：作废连原件一起删，归档不删。 */
+  status: 'draft' | 'in_review' | 'ready_to_complete' | 'completed' | 'voided' | 'not_purchase'
   source_name: string | null
   /** 分组键（规范化来源名，没填来源时是 `unsourced`）。显示一律用 source_name。 */
   source_key: string
@@ -341,11 +487,15 @@ export interface Invoice {
   uploaded_at: string
   completed_at: string | null
   voided_at: string | null
+  /** U01a：人点过「这不是进货单」的时刻。原件与已填的内容都还在，可以撤销。 */
+  not_purchase_at: string | null
   updated_at: string
   files: InvoiceFile[]
   intake_sources: IntakeSource[]
   lines: InvoiceLine[]
   reconciliation: Reconciliation
+  page_check: PageCheck
+  purchase_doc_hint: PurchaseDocHint | null
   possible_duplicate_invoice_ids: number[]
   entry_source: string
   import_metadata: Record<string, unknown> | null

@@ -852,3 +852,52 @@ def test_a_confirmed_description_outranks_the_keyword_guess(
     second = post_invoice(migrated_client, content=OTHER_PHOTO, name="b.png")
 
     assert second["lines"][0]["food_item"]["id"] == chosen
+
+
+# --- U01a / U02 的 HTTP 层 ----------------------------------------------------
+
+
+def test_not_a_purchase_document_archives_and_restores_an_invoice(
+    migrated_client: FlaskClient,
+) -> None:
+    """「这不是进货单」：一次 POST 归档，一次 DELETE 撤销。响应里带回整张单据。"""
+    invoice = post_invoice(migrated_client)
+    invoice_id = invoice["id"]
+
+    response = migrated_client.post(f"/api/invoices/{invoice_id}/not-purchase")
+    assert response.status_code == 200, response.get_json()
+    body = response.get_json()
+    assert body["status"] == "not_purchase"
+    assert body["invoice"]["status"] == "not_purchase"
+    assert body["invoice"]["not_purchase_at"] is not None
+    # 归档不是作废：原件与行一个都没少。
+    assert body["invoice"]["voided_at"] is None
+    assert len(body["invoice"]["files"]) == len(invoice["files"])
+    assert len(body["invoice"]["lines"]) == len(invoice["lines"])
+
+    assert migrated_client.post(f"/api/invoices/{invoice_id}/not-purchase").status_code == 409
+
+    response = migrated_client.delete(f"/api/invoices/{invoice_id}/not-purchase")
+    assert response.status_code == 200, response.get_json()
+    assert response.get_json()["invoice"]["not_purchase_at"] is None
+
+
+def test_the_invoice_payload_carries_the_page_check(migrated_client: FlaskClient) -> None:
+    """U02 的整页对账跟着单据一起回来，界面不必再算一遍。"""
+    invoice = post_invoice(migrated_client)
+    assert invoice["page_check"]["status"] in (
+        "balanced", "mismatch", "no_total", "no_lines"
+    )
+    assert "released" in invoice["page_check"]
+    assert "located" in invoice["page_check"]
+    # Fake 识别器没有判断题这个方法，所以没有提示、也没有多花一次调用。
+    assert invoice["purchase_doc_hint"] is None
+
+
+def test_accepting_page_numbers_is_refused_when_the_page_does_not_balance(
+    migrated_client: FlaskClient,
+) -> None:
+    invoice = post_invoice(migrated_client)
+    response = migrated_client.post(f"/api/invoices/{invoice['id']}/page-numbers/accept")
+    assert response.status_code == 409, response.get_json()
+    assert "page_check_status" in response.get_json()["error"]["details"]

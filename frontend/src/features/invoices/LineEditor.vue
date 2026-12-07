@@ -18,20 +18,25 @@
  * - **`missing_fields` and `review_issues` are the server's words.** An issue
  *   blocks confirmation until the field it names is PATCHed — the backend drops
  *   it only then — so the form says which field clears which issue.
+ * - **这一页只摆模型读得出来的格子**（2026-12-07）。商品名称 / 数量 / 单价 /
+ *   金额 / 采购单位，加上这一行对单据头的覆盖值——全都是纸面上印着、识别能预填、
+ *   人一眼能核对的东西。**「这句描述是哪个食材」不在其中**：它要人去想分类、
+ *   去翻食材库，是另一类动作，而且同一句描述在几张单上只该做一次。它整张单据
+ *   在最后那一下统一问（`FoodItemIntakePage`），所以 `food_item_id` 既不出现在
+ *   表单里，也不出现在这里的 `missing_fields` 红字里。
  *
  * Completing the invoice is F09. An already
  * confirmed line is read-only here, because the backend refuses to PATCH it:
  * its numbers are in the purchase history, and editing the draft in place would
  * leave the two telling different stories.
  */
-import { computed, nextTick, onUnmounted, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import {
-  addInvoiceLine, ApiError, confirmInvoiceLine, deleteInvoiceLine, errorMessage,
-  getFoodItems, getInvoice, unconfirmInvoiceLine, updateInvoiceLine, userMessage,
+  addInvoiceLine, ApiError, deleteInvoiceLine, errorMessage,
+  getInvoice, unconfirmInvoiceLine, updateInvoiceLine, userMessage,
   type Invoice, type InvoiceLine
 } from '../../shared/api'
 import { registerLeaveGuard } from '../../shared/platform/leaveGuard'
-import FoodItemMatcher from './FoodItemMatcher.vue'
 import { suggestedValue } from './evidence'
 import {
   changedFields, draftOf, FIELD_LABEL, ISSUE_FIELDS, issuesByField, missingLabel,
@@ -39,7 +44,12 @@ import {
   type DraftField, type LineDraft
 } from './lineDraft'
 
-const props = defineProps<{ invoice: Invoice; line: InvoiceLine; beforeConfirm?: () => Promise<boolean> }>()
+const props = defineProps<{
+  invoice: Invoice
+  line: InvoiceLine
+  /** 人已经点过「原件上就是这个数」。父组件记着，这里只用来换一句话。 */
+  mismatchAccepted?: boolean
+}>()
 
 const emit = defineEmits<{
   /** The server's new version of this line; the parent replaces its copy. */
@@ -47,14 +57,24 @@ const emit = defineEmits<{
   stored: [invoice: Invoice, advance: boolean]
   /** Re-read the whole invoice (line added or deleted changes the counts). */
   reload: []
+  /**
+   * 「确认此行」：这一行存好了，**没有入账**，请把人送到下一条还要填的行。
+   * 入账是整张单据最后那一下的事（2026-12-07）。
+   */
+  lineDone: [lineId: number]
+  /**
+   * 人点了「原件上就是这个数」：这一行的 数量 × 单价 和金额对不上，但纸面如此。
+   * ⚠️ 只记在页面上，**不落库**——它与原来逐行「仍按纸面金额入账」是同一个东西，
+   * 只是那一下挪到了整页入账。刷新页面会再问一次，这是故意的：没有人点过的
+   * 那一下，服务端的 `create_purchase` 就该继续拦着。
+   */
+  acceptMismatch: [lineId: number]
 }>()
 
 const CURRENCIES = ['', 'USD', 'CNY']
 const MONEY_FIELDS = ['quantity', 'unit_price', 'line_amount'] as const
 
 const draft = ref<LineDraft>(draftOf(props.line))
-const newCategoryId = ref<number | null>(null)
-const newFoodNames = ref<{ name: string; name_zh: string | null }>({ name: draft.value.description, name_zh: null })
 const fieldErrors = ref<Partial<Record<DraftField, string>>>({})
 const saving = ref(false)
 const saveError = ref('')
@@ -68,9 +88,20 @@ const actionNote = ref('')
 const skipReason = ref('')
 const skipError = ref('')
 const showSkip = ref(false)
-const mismatch = ref<Record<string, unknown> | null>(null)
 /** The draft as it stood when a 409 came back, kept for the comparison panel. */
 const conflict = ref<{ mine: LineDraft } | null>(null)
+
+/**
+ * 这一行的 `数量 × 单价 ≈ 金额` 对不对得上——**服务端算的**（`RowAmountCheck`）。
+ *
+ * ⚠️ 2026-12-07 之前这块面板只在**点了入账被服务端拒绝之后**才出现，于是
+ * 「这一行算错了」要等到最后才说；入账收口到整张单据之后更糟——一张单填完了
+ * 才告诉你第 3 行有问题。现在它是**填的时候就在那儿**的一句话，算术每次读
+ * 单据本来就算过（`_released_cells` 用的是同一个乘法）。
+ * ⚠️ `unknown` 是「还有格子空着，算不了」，**不说它对**。
+ */
+const amountCheck = computed(() => props.line.amount_check)
+const amountMismatch = computed(() => amountCheck.value?.status === 'mismatch')
 
 const readOnly = computed(() => props.line.status === 'confirmed' || props.invoice.status === 'voided' || props.invoice.status === 'completed')
 const changed = computed(() => changedFields(draft.value, props.line))
@@ -80,10 +111,20 @@ const issues = computed(() => issuesByField(props.line.review_issues ?? []))
  *  nothing the backend recorded is dropped on the floor. */
 const generalIssues = computed(() => (props.line.review_issues ?? []).filter(
   (issue) => !(typeof issue.field === 'string' && ISSUE_FIELDS.has(issue.field))))
+// ⚠️ `food_item_id` **永远不在这一页上说**（2026-12-07）：这一页只摆模型读得出来
+// 的格子，「这句描述是哪个食材」整张单据在最后那一下统一问一次（`FoodItemIntakePage`）。
+// 把它留在 `missing_fields` 里会在这里写出一条人在这一页上无从处理的红字。
 const missing = computed(() => (props.line.missing_fields ?? []).filter(
-  (name) => name !== 'food_item_id' || (!props.line.food_item && newCategoryId.value === null)))
+  (name) => name !== 'food_item_id'))
 /** Hand-added lines have no `raw_fields`; only those may be deleted. */
 const handAdded = computed(() => Object.keys(props.line.raw_fields ?? {}).length === 0)
+const hasConsensusPrefill = computed(() => {
+  const fields = props.line.raw_fields?.fields
+  return Boolean(fields && typeof fields === 'object' && Object.values(fields).some(
+    (entry) => entry && typeof entry === 'object'
+      && (entry as Record<string, unknown>).agreement === '多模型一致'
+  ))
+})
 const serverDraft = computed(() => draftOf(props.line))
 const dismissed = ref<Set<DraftField>>(new Set())
 const activeCandidate = ref<DraftField | null>(null)
@@ -93,6 +134,50 @@ const cropField = {
   description: 'item_description', quantity: 'quantity', unit_price: 'unit_price',
   line_amount: 'line_amount', purchase_unit: 'unit'
 } as const
+
+/** 服务端允许自动填的格子；依据可能是整页算术或双模型一致。 */
+const releasedFields = computed(() => new Set(
+  (props.invoice.page_check?.released ?? [])
+    .filter((cell) => cell.line_id === props.line.id)
+    .map((cell) => cell.field as string)
+))
+
+/** U02：差额定位到的那一格落在这一行时的说明。没有唯一解时服务端给 null。 */
+const locatedCell = computed(() => {
+  const located = props.invoice.page_check?.located ?? null
+  return located && located.line_id === props.line.id ? located : null
+})
+
+/**
+ * 打开这一行时**落到第一个还要人自己填的格子**上。
+ *
+ * AI 两个模型读法一致的格子在提取那一刻就已经进草稿了（`extraction.py` 的
+ * `PREFILL_CROSSCHECK`），整页对平的数字格由 `acceptPageNumbers` 一次填好。
+ * 所以这里还空着的格子，基本就是**模型之间没读成同一个值**的那几格——
+ * 人要做的事只剩它们，光标应该已经在那里，而不是让人自己找。
+ *
+ * ⚠️ 只在**没有未保存修改**时落点：人正在打字时抢焦点会把光标从他手里拿走。
+ */
+const AUTO_FOCUS_FIELDS = ['description', 'quantity', 'unit_price', 'line_amount', 'purchase_unit'] as const
+
+/**
+ * 把光标放到这一行第一个还空着的格子上，返回有没有这样一格。
+ *
+ * ⚠️ 整页那一下的「去填第 N 行」要能调它：那一行**可能已经是展开的**，此时
+ * 只改选中行等于什么都没发生——页面不动、光标也不动，点下去像坏了。
+ */
+async function focusFirstGap(): Promise<boolean> {
+  if (readOnly.value) return false
+  const target = AUTO_FOCUS_FIELDS.find((name) => !draft.value[name].trim())
+  if (!target) return false
+  focusField.value = null
+  await nextTick()
+  focusField.value = target
+  if (suggestion(target)) activeCandidate.value = target
+  return true
+}
+
+onMounted(() => { if (!dirty.value) void focusFirstGap() })
 
 function suggestion(name: DraftField): string | null {
   if (!(name in cropField) || draft.value[name].trim() || dismissed.value.has(name) || readOnly.value) return null
@@ -127,43 +212,53 @@ function inheritedNote(name: 'purchase_date' | 'source_name' | 'currency'): stri
 }
 
 // Leaving the page with unsaved cell edits asks first (plan section 6).
+// ⚠️ **换一行会自动保存，离开整页不会**，所以这道提示留着。它守的是关掉标签页、
+// 刷新、切到别的视图——`beforeunload` 等不了一个 PATCH 回来，`pendingLeaveReason()`
+// 也是同步的。这条边界要说在提示语里，否则人会以为「反正会自动存」。
 const stopGuard = registerLeaveGuard(
   () => (dirty.value && !readOnly.value
-    ? `第 ${props.line.line_no} 行改了 ${changed.value.map((key) => FIELD_LABEL[key]).join('、')}，还没有保存。离开会丢掉这些修改。`
+    ? `第 ${props.line.line_no} 行改了 ${changed.value.map((key) => FIELD_LABEL[key]).join('、')}，还没有保存。`
+      + `换到别的行会自动保存，但现在离开这一页会丢掉这些修改。`
     : null),
   () => { draft.value = draftOf(props.line) }
 )
 onUnmounted(stopGuard)
 
 /**
- * Asked by the parent before it moves to another line.
+ * 人离开这一行时**自动把改动存下来**（2026-12-07，用户要求）。
  *
- * Resolves true when it is safe to leave this line. "放弃修改" is the only way
- * past it, so an edit is never dropped without the user saying so.
+ * 原先这里弹一个「这一行还没保存」的对话框，两个出路是「放弃修改」或「留在本行」
+ * 去点那个保存按钮。**那个按钮已经撤掉了**，所以这个对话框也没有存在的理由：
+ * 它问的是一个人不该被问的问题——他改了一格、要去看下一行，「要不要保存」
+ * 这件事没有第二个答案。
+ *
+ * 返回 `null` = **走不了**，人留在这一行上：
+ *
+ * - 格式不对（`validateDraft`）→ 错误就写在他刚改的那一格旁边；
+ * - 版本冲突 / 服务端拒绝 → `patch()` 已经把两边的值摆出来了。
+ *
+ * ⚠️ **存不下去时不许放人走。** 自动保存最容易出的事故是「以为存上了，其实
+ * 400 了」，而人已经翻到了下一行——那比弹一个对话框糟得多。
+ * ⚠️ **正在保存时也不放人走**：两次 PATCH 抢同一个 `version`，第二次必然 409。
+ *
+ * 成功时返回服务端那一版，调用方要拿它的 `version` 去做下一件事
+ * （`skipLine` / `restoreLine` 紧接着就要用）。
  */
-function confirmLeaveLine(): Promise<boolean> {
-  if (!dirty.value || readOnly.value) return Promise.resolve(true)
-  const names = changed.value.map((key) => FIELD_LABEL[key]).join('、')
-  return new Promise((resolve) => {
-    uni.showModal({
-      title: '这一行还没保存',
-      content: `第 ${props.line.line_no} 行改了 ${names}，还没有保存。先点「保存这一行」，或者放弃这些修改。`,
-      confirmText: '放弃修改',
-      cancelText: '留在本行',
-      confirmColor: '#9a3b2f',
-      success: (result) => {
-        if (result.confirm) draft.value = draftOf(props.line)
-        resolve(Boolean(result.confirm))
-      },
-      fail: () => resolve(false)
-    })
-  })
+async function saveBeforeLeaving(): Promise<InvoiceLine | null> {
+  if (readOnly.value || !dirty.value) return props.line
+  if (saving.value) return null
+  return await patch('离开这一行时已自动保存。')
 }
 
-defineExpose({ confirmLeaveLine, hasUnsavedEdits: () => dirty.value && !readOnly.value })
+/** 父组件在切行 / 收起 / 做整页动作之前调它。`false` = 请让人留在这一行。 */
+async function confirmLeaveLine(): Promise<boolean> {
+  return (await saveBeforeLeaving()) !== null
+}
 
-/** One PATCH. `extra` lets the food matcher save `food_item_id` alongside the cells. */
-async function patch(extra: Record<string, unknown> = {}, note = '已保存这一行。'): Promise<InvoiceLine | null> {
+defineExpose({ confirmLeaveLine, hasUnsavedEdits: () => dirty.value && !readOnly.value, focusFirstGap })
+
+/** One PATCH of the cells this page holds. 食材不在其中（见 `missing`）。 */
+async function patch(note = '已保存这一行。'): Promise<InvoiceLine | null> {
   if (saving.value || readOnly.value) return null
   savedNote.value = ''
   saveError.value = ''
@@ -173,27 +268,12 @@ async function patch(extra: Record<string, unknown> = {}, note = '已保存这�
     saveError.value = '有字段还不符合格式，请先按字段旁的提示修改。'
     return null
   }
-  const body = { ...(patchBody(draft.value, props.line) ?? { version: props.line.version }), ...extra }
+  const body = patchBody(draft.value, props.line) ?? { version: props.line.version }
   const submitted = { ...draft.value }
   saving.value = true
   try {
-    let stored = await updateInvoiceLine(props.invoice.id, props.line.id, body)
-    if ('food_item_id' in body) {
-      // PATCH can return the old food_item relationship even though the new ID
-      // is committed. A fresh invoice GET has the selected item and version.
-      try {
-        const current = await getInvoice(props.invoice.id)
-        const currentLine = current.lines.find((line) => line.id === stored.id)
-        if (!currentLine) throw new Error('重新读取的单据没有这一行。')
-        stored = currentLine
-        emit('stored', current, false)
-      } catch (readError) {
-        saveError.value = `食材选择已保存，但重新读取失败：${errorMessage(readError)}。请点「重新读取详情」后再确认。`
-        return null
-      }
-    } else {
-      emit('applied', stored)
-    }
+    const stored = await updateInvoiceLine(props.invoice.id, props.line.id, body)
+    emit('applied', stored)
     conflict.value = null
     // Apply the server's formatting only to cells unchanged while the request
     // was in flight. A later manual edit stays in the draft for the next save.
@@ -204,7 +284,6 @@ async function patch(extra: Record<string, unknown> = {}, note = '已保存这�
     }
     draft.value = current
     savedNote.value = note
-    mismatch.value = null
     return stored
   } catch (error) {
     saveError.value = errorMessage(error)
@@ -220,94 +299,38 @@ async function patch(extra: Record<string, unknown> = {}, note = '已保存这�
 }
 
 function showActionFailure(code: string, message: string, details?: Record<string, unknown>) {
-  actionError.value = code === 'amount_mismatch' ? '' : userMessage(message)
-  mismatch.value = code === 'amount_mismatch' ? details ?? {} : null
   const missing = details?.missing_fields
+  actionError.value = userMessage(message)
   if (Array.isArray(missing)) {
     fieldErrors.value = Object.fromEntries(missing.filter((name): name is DraftField =>
-      typeof name === 'string' && name in FIELD_LABEL).map((name) => [name, '确认前请填写并保存此字段。']))
+      typeof name === 'string' && name in FIELD_LABEL && name !== 'food_item_id')
+      .map((name) => [name, '确认前请填写并保存此字段。']))
   }
   if (code === 'conflict') emit('reload')
 }
 
-/** Save edited cells first, then confirm with the version returned by PATCH. */
-async function confirmLine(acceptMismatch = false) {
+/**
+ * 「确认此行」——**存下这一行，然后去下一条。一分钱都不入账**（2026-12-07）。
+ *
+ * 这个按钮原来叫「确认此行并入账」，点一下就写一条 `purchases`。用户的要求是
+ * **整张单据填完才统一入账**，所以这里只剩两件事：把没保存的格子存下来，
+ * 再请父组件把人送到下一条还要填的行。
+ *
+ * ⚠️ **它不再调 `confirmInvoiceLine`**，所以这一页上没有任何一条路会写采购记录。
+ * 采购记录的唯一入口仍然是「对某一行点确认」（步骤 05 的规则一个字没改），
+ * 只是那一下由整页那个按钮代发——`/food-item-intake/book` 走的还是 `confirm_lines`。
+ * ⚠️ 因此也不再需要 `beforeConfirm`（存单据头）：这一下不产生任何会继承单据头的
+ * 事实，单据头在整页那一下之前存。
+ */
+async function confirmLine() {
   if (actionBusy.value || saving.value || props.line.status !== 'pending' || readOnly.value) return
   actionBusy.value = true
   actionError.value = ''
   actionNote.value = ''
   try {
-    if (props.beforeConfirm && !await props.beforeConfirm()) {
-      actionError.value = '请先检查并保存单据信息。'
-      return
-    }
-    const stored = dirty.value ? await patch() : props.line
+    const stored = dirty.value ? await patch('已存下这一行。') : props.line
     if (!stored) return
-    let existingFoodId: number | null = null
-    const name = stored.description?.trim() ?? ''
-    if (!stored.food_item && stored.line_kind === 'purchase' && !name) {
-      actionError.value = '请先填写这行的商品名称。'
-      return
-    }
-    if (!stored.food_item && stored.line_kind === 'purchase' && !stored.purchase_unit?.trim()) {
-      actionError.value = '请先填写这行的采购单位，首次入账时会作为食材的默认单位。'
-      return
-    }
-    const foodName = newFoodNames.value.name.trim()
-    const foodNameZh = newFoodNames.value.name_zh?.trim() || null
-    if (!stored.food_item && stored.line_kind === 'purchase' && !foodName) {
-      actionError.value = '请填写新食材名称。'
-      return
-    }
-    if (!stored.food_item && stored.line_kind === 'purchase' && foodName.length <= 100) {
-      try {
-        const page = await getFoodItems(`?q=${encodeURIComponent(foodName)}&limit=20`)
-        const normalized = (value: string) => value.normalize('NFKC').trim().replace(/\s+/g, ' ').toLowerCase()
-        const exact = page.items.find((item) => normalized(item.name) === normalized(foodName)
-          || (item.name_zh && normalized(item.name_zh) === normalized(foodName)))
-        existingFoodId = exact?.id ?? null
-      } catch (error) {
-        actionError.value = `查找已有食材失败：${errorMessage(error)}。请重试确认。`
-        return
-      }
-    }
-    if (!stored.food_item && existingFoodId === null && stored.line_kind === 'purchase' && newCategoryId.value === null) {
-      actionError.value = '食材库没有这个商品。首次入账前请选择分类。'
-      return
-    }
-    const choice = {
-      line_id: stored.id, version: stored.version,
-      ...(stored.food_item || existingFoodId ? { food_item_id: stored.food_item?.id ?? existingFoodId }
-        : stored.line_kind === 'adjustment' ? { food_item_id: null }
-          : { new_food_item: {
-            name: foodName,
-            name_zh: foodNameZh,
-            category_id: newCategoryId.value as number,
-            use_purchase_unit_as_base: true as const
-          } }),
-      ...(acceptMismatch ? { accept_amount_mismatch: true } : {})
-    }
-    const outcome = await confirmInvoiceLine(props.invoice.id, choice)
-    const result = outcome.results.find((item) => item.line_id === stored.id)
-    if (!result?.ok) {
-      emit('stored', outcome.invoice, false)
-      showActionFailure(result?.error?.code ?? 'unexpected_result',
-        result?.error?.message ?? '暂时无法确认这一行，请重新读取单据后再试。',
-        result?.error?.details)
-      return
-    }
-    // Confirming an auto-created food item clears needs_review on the server.
-    // Read the invoice again so the marker comes from the persisted food item,
-    // not from a local guess or a stale nested reference in the POST response.
-    let confirmedInvoice = outcome.invoice
-    try {
-      confirmedInvoice = await getInvoice(props.invoice.id)
-    } catch (readError) {
-      actionError.value = `这一行已入账，但页面暂时没更新：${errorMessage(readError)}。请点“重新读取详情”核对。`
-    }
-    emit('stored', confirmedInvoice, true)
-    mismatch.value = null
-    actionNote.value = `第 ${stored.line_no} 行已入账。`
+    emit('lineDone', stored.id)
   } catch (error) {
     actionError.value = errorMessage(error)
     if (error instanceof ApiError && error.status === 409) {
@@ -325,13 +348,15 @@ async function skipLine() {
     skipError.value = '请先写明跳过原因。'
     return
   }
-  if (!await confirmLeaveLine()) return
+  // ⚠️ 要拿**自动保存之后**那一版的 `version`：先存再改状态，用旧版本号必然 409。
+  const saved = await saveBeforeLeaving()
+  if (!saved) return
   actionBusy.value = true
   actionError.value = ''
   let changedOnServer = false
   try {
     await updateInvoiceLine(props.invoice.id, props.line.id, {
-      version: props.line.version, status: 'skipped', skip_reason: skipReason.value.trim()
+      version: saved.version, status: 'skipped', skip_reason: skipReason.value.trim()
     })
     changedOnServer = true
     emit('stored', await getInvoice(props.invoice.id), true)
@@ -347,13 +372,14 @@ async function skipLine() {
 
 async function restoreLine() {
   if (actionBusy.value || props.line.status !== 'skipped') return
-  if (!await confirmLeaveLine()) return
+  const saved = await saveBeforeLeaving()
+  if (!saved) return
   actionBusy.value = true
   actionError.value = ''
   let changedOnServer = false
   try {
     await updateInvoiceLine(props.invoice.id, props.line.id, {
-      version: props.line.version, status: 'pending'
+      version: saved.version, status: 'pending'
     })
     changedOnServer = true
     emit('stored', await getInvoice(props.invoice.id), false)
@@ -383,7 +409,7 @@ async function unconfirmLine() {
     await unconfirmInvoiceLine(props.invoice.id, props.line.id, props.line.version)
     changedOnServer = true
     emit('stored', await getInvoice(props.invoice.id), false)
-    actionNote.value = '这一行已退回待核对，修改后请重新确认入库。'
+    actionNote.value = '这一行已退回待核对。改完之后，它会在整张单据入账时一起入账。'
   } catch (error) {
     actionError.value = changedOnServer
       ? `撤销请求已成功，但详情回读失败：${errorMessage(error)}。请点「重新读取详情」核对当前状态。`
@@ -419,7 +445,7 @@ function resolveWithServer() {
 function resolveWithMine() {
   draft.value = { ...(conflict.value?.mine ?? draft.value) }
   conflict.value = null
-  void patch({}, '已重新保存你的输入。')
+  void patch('已重新保存你的输入。')
 }
 
 function discard() {
@@ -486,8 +512,6 @@ async function removeRecognizedLine() {
 // the server's version of the *same* line, the form must keep what is typed.
 watch(() => props.line.id, () => {
   draft.value = draftOf(props.line)
-  newCategoryId.value = null
-  newFoodNames.value = { name: draft.value.description, name_zh: null }
   dismissed.value = new Set()
   activeCandidate.value = candidateFields.find((key) => suggestion(key)) ?? null
   focusField.value = null
@@ -499,7 +523,6 @@ watch(() => props.line.id, () => {
   actionNote.value = ''
   skipReason.value = ''
   showSkip.value = false
-  mismatch.value = null
   showOverrides.value = Boolean(props.line.purchase_date || props.line.source_name || props.line.currency)
 }, { immediate: true })
 </script>
@@ -517,7 +540,7 @@ watch(() => props.line.id, () => {
     <view v-if="readOnly" class="note" role="status">
       <text v-if="invoice.status === 'completed'">这张单据已完成。如需更改，请点右上角“修改”。</text>
       <text v-else-if="line.status === 'confirmed'">
-        这一行已经入账。如需更改，请点下方“修改此行”，改完后重新确认入库。
+        这一行已经入账。如需更改，请点下方“修改此行”；改完之后，它会在整张单据入账时一起入账。
       </text>
       <text v-else>这张单据已作废，不能再改。</text>
     </view>
@@ -543,6 +566,9 @@ watch(() => props.line.id, () => {
       </view>
     </view>
 
+    <view v-if="hasConsensusPrefill && !readOnly" class="note" role="status">
+      已识别文件数据并自动填写
+    </view>
     <view v-if="missing.length" class="note" role="status">
       还缺 <text class="emphasis">{{ missing.map(missingLabel).join('、') }}</text>，填上才能入账；也可以写明原因跳过这一行。
     </view>
@@ -568,11 +594,15 @@ watch(() => props.line.id, () => {
 
       <view class="field-grid">
         <view v-for="name in MONEY_FIELDS" :key="name" class="field">
-          <view class="field-label-row"><text class="field-label">{{ FIELD_LABEL[name] }}</text><text v-if="suggestion(name)" class="ai-badge">AI 识别 · 待核对</text></view>
+          <view class="field-label-row">
+            <text class="field-label">{{ FIELD_LABEL[name] }}</text>
+            <text v-if="releasedFields.has(name)" class="ai-badge released">整页对账已验过</text>
+            <text v-else-if="suggestion(name)" class="ai-badge">AI 识别 · 待核对</text>
+          </view>
           <input v-model="draft[name]" class="ui-input" :disabled="readOnly || actionBusy" inputmode="decimal"
             :focus="focusField === name" @focus="activeCandidate = name"
             :aria-label="FIELD_LABEL[name]" :placeholder="suggestion(name) || ''" />
-          <view v-if="suggestion(name) && activeCandidate === name" class="ai-review">
+          <view v-if="suggestion(name) && activeCandidate === name && !releasedFields.has(name)" class="ai-review">
             <text>请对照原件核对</text>
             <view class="ai-actions"><button class="accept" @click="acceptSuggestion(name)">此数据正确</button><button class="edit" @click="editSuggestion(name)">修改</button></view>
           </view>
@@ -592,6 +622,15 @@ watch(() => props.line.id, () => {
           </view>
           <text v-for="(issue, index) in issues.get('purchase_unit') ?? []" :key="index" class="issue-text">{{ userMessage(issue.message || '请核对采购单位。') }}</text>
           <text v-if="fieldErrors.purchase_unit" class="error-text" role="alert">{{ fieldErrors.purchase_unit }}</text>
+        </view>
+      </view>
+
+      <!-- U02：差额定位。⚠️ 服务端只在**单格可解释**时才给这一条；多格同时错时
+           它是 null，这里什么也不显示，整页的提示留在上方。 -->
+      <view v-if="locatedCell" class="issue-block located-cell" role="status">
+        <text class="issue-text">{{ locatedCell.message }}</text>
+        <view v-if="locatedCell.suggested && !readOnly" class="ai-actions">
+          <button class="accept" @click="draft.line_amount = locatedCell.suggested as string">用 {{ locatedCell.suggested }}</button>
         </view>
       </view>
 
@@ -623,36 +662,44 @@ watch(() => props.line.id, () => {
         </view>
       </view>
 
-      <FoodItemMatcher
-        v-if="!readOnly"
-        :invoice-id="invoice.id"
-        :line="line"
-        :invoice-source="invoice.source_name"
-        :description="draft.description"
-        :busy="saving"
-        :doc-class="typeof invoice.recognition.raw_document_fields?.doc_class === 'string' ? invoice.recognition.raw_document_fields.doc_class : null"
-        @choose="patch({ food_item_id: $event }, '已选定食材并保存。')"
-        @clear="patch({ food_item_id: null }, '已取消这一行的食材。')"
-        @category-change="newCategoryId = $event"
-        @name-change="newFoodNames = $event"
-      />
-      <view v-else-if="line.food_item" class="chosen-readonly">
+      <!--
+        2026-12-07：**这一页上没有食材表单了。**
+
+        这里原先挂着 `FoodItemMatcher`——搜索、选分类、建新食材。U03 要搬走的就是
+        它：员工在逐行核对数字的中途被要求做一件完全不同的事。U03 第一版只是在
+        「确认此行」被拦下时把人弹到入库前那一页，表单本身还留在这里，于是这一页
+        **同时**有两处问食材，而且弹出的时机是「碰到第一个新商品」——一张单要弹
+        好几次。
+
+        现在这一页只剩**模型读得出来、能自动填的格子**；「这句描述是哪个食材」
+        整张单据在最后那一下问一次，同一句描述只问一次（`FoodItemIntakePage`）。
+        ⚠️ 已经挂上的食材仍然显示出来——那是**信息**，不是要人填的东西。
+      -->
+      <view v-if="line.food_item" class="chosen-readonly">
         <text class="field-label">{{ FIELD_LABEL.food_item_id }}</text>
         <text>{{ line.food_item.name }}（{{ line.food_item.base_unit }}）</text>
       </view>
     </view>
 
-    <text v-if="savedNote" class="saved-note" role="status" aria-live="polite">{{ savedNote }}</text>
+    <!--
+      ⚠️ **这里没有「保存这一行」**（2026-12-07）。改动在人离开这一行时自动存下
+      （`saveBeforeLeaving()`）。留着那个按钮等于把一件没有第二个答案的事做成一道题，
+      而且它和自动保存会同时存在两条写路径。
+      这一行只是**说一句现在是什么状态**：正在存 / 存好了 / 存不下去（错误另起一行，
+      而且会落到出问题的那一格旁边）。
+    -->
+    <text v-if="saving" class="saved-note" role="status" aria-live="polite">正在保存…</text>
+    <text v-else-if="dirty" class="saved-note" role="status" aria-live="polite">
+      改了 {{ changed.length }} 项，离开这一行时会自动保存。
+    </text>
+    <text v-else-if="savedNote" class="saved-note" role="status" aria-live="polite">{{ savedNote }}</text>
     <text v-if="saveError" class="error-text" role="alert">{{ saveError }}</text>
 
     <view v-if="!readOnly" class="editor-actions">
-      <view class="primary-actions">
-        <button class="ui-button" :disabled="saving || !dirty" @click="patch()">
-          {{ saving ? '保存中…' : dirty ? `保存这一行（${changed.length} 项修改）` : '没有未保存的修改' }}
-        </button>
-        <button class="ui-button secondary" :disabled="saving || !dirty" @click="discard">放弃修改</button>
-      </view>
       <view class="secondary-actions">
+        <!-- 「放弃修改」留着：它是**撤回**，不是保存的反面，而且是人改错一格之后
+             唯一一条回到服务端那一版的路。没有改动时不摆出来，不留一个灰着的按钮。 -->
+        <button v-if="dirty" class="ui-button secondary" :disabled="saving" @click="discard">放弃修改</button>
         <button class="ui-button secondary" :disabled="addingLine" @click="addBlankLine">
           {{ addingLine ? '正在加…' : '加一行' }}
         </button>
@@ -664,24 +711,40 @@ watch(() => props.line.id, () => {
     <view v-if="invoice.status !== 'voided' && invoice.status !== 'completed'" class="status-actions">
       <text v-if="actionNote" class="saved-note" role="status" aria-live="polite">{{ actionNote }}</text>
       <text v-if="actionError" class="error-text" role="alert">{{ actionError }}</text>
-      <view v-if="mismatch" class="mismatch" role="alert">
-        <text class="emphasis">金额与数量 × 单价不符</text>
-        <text>纸面上的金额：{{ mismatch.line_amount ?? '未提供' }}</text>
-        <text>数量 × 单价：{{ mismatch.expected ?? '未提供' }}</text>
-        <text>差额：{{ mismatch.difference ?? '未提供' }}（允许误差 {{ mismatch.tolerance ?? '未提供' }}）</text>
-        <text>请对照原件核对。如果原件上写的确实是这个数，可以按它入账。</text>
-        <view class="primary-actions">
-          <button class="ui-button" :disabled="actionBusy" @click="confirmLine(true)">仍按纸面金额入账</button>
-          <button class="ui-button secondary" :disabled="actionBusy" @click="mismatch = null">返回核对数字</button>
+      <!--
+        ⚠️ **填的时候就说，不等到入账**（2026-12-07）。这块面板原来只在「点了入账
+        被服务端拒绝」之后才出现；入账收口到整张单据之后，那意味着一张单填完了
+        才告诉你第 3 行算错了。现在它靠服务端每次读单据算的 `amount_check`，
+        人在这一行上就看得见。
+        两条出路都在这里：**改数字**（面板自己消失，没有状态要清），
+        或者**「原件上就是这个数」**——那一下只记在页面上，整页入账时才带给服务端。
+      -->
+      <view v-if="amountMismatch && line.status === 'pending' && !readOnly" class="mismatch" role="alert">
+        <text class="emphasis">这一行的数字对不上</text>
+        <text>数量 × 单价 = {{ amountCheck.expected ?? '未提供' }}，而金额填的是 {{ line.line_amount ?? '未填' }}</text>
+        <text>差 {{ amountCheck.difference ?? '未提供' }}（允许误差 {{ amountCheck.tolerance }}）</text>
+        <text v-if="mismatchAccepted">已按纸面金额确认，这一行会在整张单据入账时一起入账。</text>
+        <text v-else>请对照左边的原件核对这三格。改掉填错的那一个，这句话就没了；如果原件上写的确实是这个数，点下面那一下。</text>
+        <view v-if="!mismatchAccepted" class="primary-actions">
+          <button class="ui-button secondary" :disabled="actionBusy" @click="emit('acceptMismatch', line.id)">
+            原件上就是这个数
+          </button>
         </view>
       </view>
       <template v-if="line.status === 'pending'">
         <view class="status-buttons">
-          <button class="ui-button" :disabled="actionBusy || saving" @click="confirmLine(false)">
-            {{ actionBusy ? '处理中…' : '确认此行并入账' }}
+          <!--
+            ⚠️ **这一下不入账**（2026-12-07 用户定）。它原来叫「确认此行并入账」，
+            点一下就写一条 `purchases`。现在它只做两件事：存下这一行、去下一条。
+            采购记录统一在整张单据那一下写——所以这一页上没有任何一条路会
+            悄悄产生一条采购记录。
+          -->
+          <button class="ui-button" :disabled="actionBusy || saving" @click="confirmLine()">
+            {{ actionBusy ? '处理中…' : '确认此行' }}
           </button>
           <button class="ui-button secondary" :disabled="actionBusy" :aria-expanded="showSkip" @click="showSkip = !showSkip">跳过此行</button>
         </view>
+        <text class="muted small">「确认此行」只存下这一行并跳到下一条，不入账；整张单据填完后，在页面底部「完成单据」那一下一起入账。</text>
         <view v-if="showSkip" class="skip-form">
           <text class="field-label">跳过原因（必填）</text>
           <textarea v-model="skipReason" class="ui-input skip-input" aria-label="跳过原因" placeholder="例如：原件这一行不是采购，或无法辨认" />
@@ -691,7 +754,7 @@ watch(() => props.line.id, () => {
       </template>
       <button v-else-if="line.status === 'skipped'" class="ui-button secondary" :disabled="actionBusy" @click="restoreLine">恢复这一行</button>
       <view v-else-if="line.status === 'confirmed'" class="confirmed-actions">
-        <text class="muted small">如需更改，先退回这一行；改完后重新确认入库。</text>
+        <text class="muted small">如需更改，先退回这一行；改完之后，它会在整张单据入账时一起入账。</text>
         <button class="ui-button secondary" :disabled="actionBusy" @click="unconfirmLine">修改此行</button>
       </view>
     </view>
@@ -718,6 +781,9 @@ watch(() => props.line.id, () => {
 .field-label { font-size: 13px; font-weight: 650; }
 .field-label-row { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
 .ai-badge { color: var(--muted); font-size: 11px; white-space: nowrap; }
+/* U02：放行过的格子不再是「待核对」——整页对账已经验过它了。 */
+.ai-badge.released { color: var(--green); }
+.located-cell { border-left: 3px solid #d79a3c; padding-left: 10px; }
 .ui-input::placeholder { color: #78867d; opacity: 1; }
 .ai-review { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 30px; color: var(--muted); font-size: 12px; }
 .ai-actions { display: flex; flex-wrap: wrap; gap: 4px; }

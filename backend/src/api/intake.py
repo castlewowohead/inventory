@@ -10,7 +10,9 @@
 | POST   | /api/intake-batches                                | 新建一个整理批次                         |
 | GET    | /api/intake-batches/current                        | **恢复**：最近一个有文件的开放批次       |
 | GET    | /api/intake-batches/<id>                           | 批次与逐文件处理状态（轮询这个）         |
+| DELETE | /api/intake-batches/<id>                           | **删除整批**：删其余、留下已填表的（U07）|
 | GET    | /api/intake-batches/<id>/items                     | 分页读可归类内容（页/行卡片）            |
+| DELETE | /api/intake-batches/<id>/items                     | **删除选中的 N 项**（U07，批量写形状）   |
 | POST   | /api/intake-batches/<id>/files                     | **逐文件**上传（multipart，字段 `file`） |
 | POST   | /api/intake-batches/<id>/process                   | 驱动切页队列：恢复未切的、可选重试失败的 |
 | DELETE | /api/intake-batches/<id>/files/<file_id>            | 把一个文件从批次里撤掉（可反悔）         |
@@ -34,7 +36,7 @@
 `intake_items` 上（页 / 行），但入口分开——表格要列映射与预览，图片要的是页数。
 批次本身（建、恢复、状态、内容列表）只有这一处。
 
-六处与别处不同的约定：
+与别处不同的约定（数字只是序号，不是「一共几条」）：
 
 1. **一次一个文件**，字段名是 `file`（不可重复）。与 `POST /api/invoices` 的
    `files`（同一张单据的多页）刻意不同：这里十几份文件属于**不同**的单据，
@@ -61,7 +63,14 @@
    相似全部是本地计算与数据库查询，建议服务**结构上**没有识别器依赖。它写的全是
    候选；纸面读出的来源与同文件/外观建议冲突时**单页证据优先**，被压住的那条进
    `conflicts` 让人看得见。
-10. **整堆命名走 M06 那一条 `/moves` 命令**（`action: "source"`，只写来源、保留
+11. **删除分三层，按「要扔多少」分**（U07）：整批是 `DELETE /<id>`、一整份文件是
+   `DELETE /<id>/files/<file_id>`、挑几页是 `DELETE /<id>/items`、一页是
+   `DELETE /<id>/items/<item_id>`。⚠️ 三层对「已经开始填表的页」态度**刻意不同**：
+   整份文件是 409（传错了的文件，可以要求人先撤回填表）、挑几页也是 409（按钮在
+   界面上就暗着），而**整批是「删其余、留下它并点名它的单据号」**——整批不要了的
+   时候，把人卡在一张填了一半的纸上只会逼他去别处绕。四层都**不进 `moves` 的撤销
+   日志**：删除不可撤销，留一条什么都恢复不了的「撤销上一步」是个陷阱。
+12. **整堆命名走 M06 那一条 `/moves` 命令**（`action: "source"`，只写来源、保留
    日期），不另开一条写路径：相似堆里的几张卡片常常各属不同日期，而拖拽、多选
    批量与点选目标组必须执行同一条后端命令（第 4 节）。
 """
@@ -75,6 +84,8 @@ from flask import Blueprint, Response, current_app, jsonify, request, send_file
 from src.api.schemas.intake import (
     intake_alias_payload,
     intake_batch_payload,
+    intake_deleted_batch_payload,
+    intake_deleted_items_payload,
     intake_file_payload,
     intake_ingested_payload,
     intake_item_page_payload,
@@ -83,18 +94,22 @@ from src.api.schemas.intake import (
     intake_recognized_payload,
     intake_source_memory_payload,
     intake_suggestion_run_payload,
+    intake_unfinished_payload,
     intake_upload_payload,
 )
 from src.api.schemas.request import (
     json_object,
+    optional_body_flag,
     query_bool,
     query_int,
     reject_unknown_fields,
 )
-from src.errors import NotFoundError, ValidationError
+from src.api.schemas.invoicing import confirm_result_payload, food_item_intake_payload
+from src.errors import ConflictError, NotFoundError, ValidationError
 from src.factory import (
     build_intake_services,
     build_intake_suggestion_service,
+    build_services,
     get_database,
 )
 from src.services.intake.batches import IntakeService
@@ -190,11 +205,49 @@ def current_batch() -> tuple[Response, int]:
     return jsonify(intake_batch_payload(view)), 200
 
 
+@intake_bp.get("/unfinished")
+def unfinished_batches() -> tuple[Response, int]:
+    """还没整理完的批次，最新在前（U06 的清单、U05 的横幅）。
+
+    **按批次汇总，不逐项铺开**：单据库是「一行一张发票」的账目表，待处理的纸
+    是另一张表（`docs/multifiles.md` 第 12 节）。所以这里返回批次，横幅只用
+    `item_total` / `file_total` / `batch_total` 三个数。
+    """
+    intake, _, _ = services()
+    page = intake.list_unfinished(
+        limit=query_int(request.args, "limit", 20),
+        offset=query_int(request.args, "offset", 0),
+    )
+    return jsonify(intake_unfinished_payload(page)), 200
+
+
+@intake_bp.post("/<int:batch_id>/reopen")
+def reopen_batch(batch_id: int) -> tuple[Response, int]:
+    """Allow a closed batch with leftover work to be resumed from the library."""
+    intake, _, _ = services()
+    return jsonify(intake_batch_payload(intake.reopen_batch(batch_id))), 200
+
+
 @intake_bp.get("/<int:batch_id>")
 def get_batch(batch_id: int) -> tuple[Response, int]:
     """批次详情，含逐文件的处理状态。**轮询这个接口**看切页进展。"""
     intake, _, _ = services()
     return jsonify(intake_batch_payload(intake.get_batch(batch_id))), 200
+
+
+@intake_bp.delete("/<int:batch_id>")
+def delete_batch(batch_id: int) -> tuple[Response, int]:
+    """「这一批我全都不要了」（U07）：**删其余，留下已填表的那几项**。
+
+    ⚠️ 响应里的 `kept_items` 不是错误，是这次删除的另一半结果：每一项都带着它那张
+    草稿的 `invoice_id`，调用方据此说出「已删 17 项；1 项已经开始填表，它的草稿是
+    单据 #46，要删去那张单据上删」。**绝不悄悄撤销任何已入账的采购记录。**
+
+    ⚠️ 一项不剩时那一批才变成 `discarded`；还剩已填表的项就留着，它继续出现在
+    「接着整理」的清单上。**已收口的批次也能删**；已经删过的那一批是 409。
+    """
+    intake, _, _ = services()
+    return jsonify(intake_deleted_batch_payload(intake.delete_batch(batch_id))), 200
 
 
 @intake_bp.post("/<int:batch_id>/close")
@@ -212,6 +265,25 @@ def close_batch(batch_id: int) -> tuple[Response, int]:
     return jsonify(intake_batch_payload(intake.close_batch(batch_id))), 200
 
 
+def _not_purchase_filter(raw: str | None) -> bool | None:
+    """`not_purchase` 查询参数：缺省 False（不含归档的），`true` 只要归档的，
+    `all` 两边都要。**不认的取值直接报错**，不悄悄当成缺省——否则拼错一个字母
+    会静静地把「已归档」区变成「全部内容」。"""
+    if raw is None or raw == "":
+        return False
+    lowered = raw.strip().lower()
+    if lowered == "all":
+        return None
+    if lowered in ("true", "1", "yes"):
+        return True
+    if lowered in ("false", "0", "no"):
+        return False
+    raise ValidationError(
+        "not_purchase 只能是 true / false / all。",
+        details={"field": "not_purchase"},
+    )
+
+
 @intake_bp.get("/<int:batch_id>/items")
 def list_items(batch_id: int) -> tuple[Response, int]:
     intake, _, _ = services()
@@ -221,10 +293,34 @@ def list_items(batch_id: int) -> tuple[Response, int]:
         purchase_date=request.args.get("purchase_date"),
         source_name=request.args.get("source_name"),
         missing=request.args.get("missing"),
+        # U01a：默认不含归档成「不是进货单」的内容；`not_purchase=true` 只要那一批
+        # （整理页的「已归档」区），`not_purchase=all` 两边都要。
+        not_purchase=_not_purchase_filter(request.args.get("not_purchase")),
         limit=query_int(request.args, "limit", DEFAULT_ITEM_LIMIT),
         offset=query_int(request.args, "offset", 0),
     )
     return jsonify(intake_item_page_payload(page)), 200
+
+
+@intake_bp.delete("/<int:batch_id>/items")
+def delete_items(batch_id: int) -> tuple[Response, int]:
+    """「删除选中的 N 项」：整理页多选条上那一下（U07）。
+
+    请求体与 `POST /<id>/moves` **同一个形状**：`{request_key, items:[{id, version}]}`。
+    先全量校验再写，任何一条不过关就整批回滚——一次点击要么全删，要么一项不动。
+
+    ⚠️ `request_key` **不去重**：删除不进 `moves` 的撤销日志（删除不可撤销），
+    而那张表正是存幂等键的地方。重发同一个键会得到 404，界面据此刷新。
+    """
+    payload = json_object(request)
+    reject_unknown_fields(payload, ("request_key", "items"))
+    intake, _, _ = services()
+    result = intake.delete_items(
+        batch_id,
+        request_key=payload.get("request_key"),
+        items=payload.get("items"),
+    )
+    return jsonify(intake_deleted_items_payload(result)), 200
 
 
 @intake_bp.delete("/<int:batch_id>/items/<int:item_id>")
@@ -237,6 +333,39 @@ def delete_item(batch_id: int, item_id: int) -> tuple[Response, int]:
     intake, _, _ = services()
     intake.delete_item(batch_id, item_id, version=version)
     return jsonify({"deleted": True, "item_id": item_id}), 200
+
+
+@intake_bp.post("/<int:batch_id>/items/<int:item_id>/not-purchase")
+def mark_item_not_purchase(batch_id: int, item_id: int) -> tuple[Response, int]:
+    """「这不是进货单」：把整理页上这一页/这一行归档（U01a）。
+
+    归档不是删除：原件、候选与人确认过的日期/商家都留着，这一页只是不再出现在
+    分组、识别队列与送审里。撤销走同一条路径的 `DELETE`。
+
+    要归档**整份文件**，前端把那个文件的几页逐个发过来——后端的原语就是一页一次，
+    合起来是前端的事。这样「整份」与「其中几页」不需要两套接口。
+    """
+    payload = json_object(request)
+    reject_unknown_fields(payload, ("version",))
+    version = payload.get("version")
+    if type(version) is not int or version < 1:
+        raise ValidationError("version 必须是正整数。")
+    intake, _, _ = services()
+    view = intake.set_item_not_purchase(batch_id, item_id, version=version, not_purchase=True)
+    return jsonify(intake_item_payload(view)), 200
+
+
+@intake_bp.delete("/<int:batch_id>/items/<int:item_id>/not-purchase")
+def clear_item_not_purchase(batch_id: int, item_id: int) -> tuple[Response, int]:
+    """撤销归档，这一页原样回到整理页上。"""
+    payload = json_object(request)
+    reject_unknown_fields(payload, ("version",))
+    version = payload.get("version")
+    if type(version) is not int or version < 1:
+        raise ValidationError("version 必须是正整数。")
+    intake, _, _ = services()
+    view = intake.set_item_not_purchase(batch_id, item_id, version=version, not_purchase=False)
+    return jsonify(intake_item_payload(view)), 200
 
 
 def _moves() -> IntakeMoveService:
@@ -569,6 +698,82 @@ def reparse_item_date(batch_id: int, item_id: int) -> tuple[Response, int]:
 
 
 # --- 商家记忆与相似堆（M07） ------------------------------------------------
+
+
+@intake_bp.get("/<int:batch_id>/food-item-intake")
+def batch_food_item_intake(batch_id: int) -> tuple[Response, int]:
+    """入库前那一页，整批版（U03）。
+
+    ⚠️ **整个批次一页**，不按单据、不按供应商分页（2026-12-05 已定）：同一句
+    描述在三张单上出现五次，这一页只问一次。
+    """
+    ids = IntakeReviewService(get_database(current_app)).invoice_ids(batch_id)
+    view = build_services(current_app)[0].food_item_intake(ids) if ids else None
+    if view is None:
+        return jsonify(_empty_food_item_intake()), 200
+    return jsonify(food_item_intake_payload(view)), 200
+
+
+@intake_bp.post("/<int:batch_id>/food-item-intake/assign")
+def batch_assign_food_item(batch_id: int) -> tuple[Response, int]:
+    """把一句描述挂到一个食材上——**这一批里所有写着这句话的待入库行一起挂**。"""
+    payload = json_object(request)
+    reject_unknown_fields(payload, ("description_normalized", "food_item_id"))
+    ids = IntakeReviewService(get_database(current_app)).invoice_ids(batch_id)
+    if not ids:
+        raise ConflictError("这一批还没有送审的单据。", details={"batch_id": batch_id})
+    view = build_services(current_app)[0].assign_food_item(
+        ids,
+        description_normalized=payload.get("description_normalized"),
+        food_item_id=payload.get("food_item_id"),
+    )
+    return jsonify(food_item_intake_payload(view)), 200
+
+
+@intake_bp.post("/<int:batch_id>/food-item-intake/unassign")
+def batch_unassign_food_item(batch_id: int) -> tuple[Response, int]:
+    """撤销这一批里一句描述的食材选择。"""
+    payload = json_object(request)
+    reject_unknown_fields(payload, ("description_normalized",))
+    ids = IntakeReviewService(get_database(current_app)).invoice_ids(batch_id)
+    if not ids:
+        raise ConflictError("这一批还没有送审的单据。", details={"batch_id": batch_id})
+    view = build_services(current_app)[0].unassign_food_item(
+        ids, description_normalized=payload.get("description_normalized")
+    )
+    return jsonify(food_item_intake_payload(view)), 200
+
+
+@intake_bp.post("/<int:batch_id>/food-item-intake/book")
+def batch_book_ready_lines(batch_id: int) -> tuple[Response, int]:
+    """把这一批里「数据定稿、食材已知」的行入库。**不阻断**。"""
+    ids = IntakeReviewService(get_database(current_app)).invoice_ids(batch_id)
+    if not ids:
+        raise ConflictError("这一批还没有送审的单据。", details={"batch_id": batch_id})
+    outcome = build_services(current_app)[0].book_ready_lines(
+        ids, accept_amount_mismatch=optional_body_flag(request, "accept_amount_mismatch")
+    )
+    return (
+        jsonify(
+            {
+                "booked": outcome["booked"],
+                "failed": outcome["failed"],
+                "results": [confirm_result_payload(row) for row in outcome["results"]],
+                "intake": food_item_intake_payload(outcome["intake"]),
+            }
+        ),
+        200,
+    )
+
+
+def _empty_food_item_intake() -> dict:
+    """还没有一张草稿时的空页。不报 404——「这一批还没开始填表」不是错误。"""
+    return {
+        "entries": [], "selected_entries": [], "invoice_ids": [], "ready_line_count": 0,
+        "needs_food_item_line_count": 0, "incomplete_line_count": 0,
+        "booked_line_count": 0,
+        "notes": ["这一批还没有送审的单据，没有要入库的行。"],
+    }
 
 
 def _suggestions() -> IntakeSuggestionService:

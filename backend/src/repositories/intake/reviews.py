@@ -31,6 +31,21 @@ class IntakeReviewRepository:
             .order_by(IntakeReviewLink.item_id)
         ))
 
+    def invoice_ids_in_batch(self, batch_id: int) -> list[int]:
+        """这个批次送审出去的那些草稿的 id，按 id 升序（U03 的食材页要整批一页）。
+
+        ⚠️ 走的是 `intake_review_links`，而不是「这个批次的内容上记着哪张单据」——
+        链接表才是 M08 定下的那条指针，内容上的 `review_link` 关系只是它的读法。
+        """
+        rows = self.session.scalars(
+            select(IntakeReviewLink.invoice_id)
+            .join(IntakeItem, IntakeItem.id == IntakeReviewLink.item_id)
+            .join(IntakeBatchFile, IntakeBatchFile.id == IntakeItem.batch_file_id)
+            .where(IntakeBatchFile.batch_id == batch_id)
+            .distinct()
+        ).all()
+        return sorted(int(value) for value in rows)
+
     def add(self, link: IntakeReviewLink) -> None:
         self.session.add(link)
 

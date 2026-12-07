@@ -1,3 +1,8 @@
+/**
+ * U10 dropped `batches`: the list of unfinished uploads is no longer a view of
+ * its own. It lives inside 「单据库 · 待处理」 as folder cards, and opening one
+ * goes straight to that batch's `batch` (upload) view.
+ */
 export type WorkspaceView = 'home' | 'upload' | 'batch' | 'organize' | 'ledger' | 'invoices' | 'review' | 'ingredients'
 
 export interface WorkspaceLocation {

@@ -65,6 +65,7 @@ from src.contracts import (
     RecognizedPage,
 )
 from src.documents.pdf import TextFragment
+from src.normalization import normalize_unit_text
 
 logger = logging.getLogger(__name__)
 
@@ -536,7 +537,15 @@ def _field(name: str, text: str | None, *, page: int, box: BoundingBox | None = 
     OCR 看得见一团墨却认不出，文字层不存在这种状态。所以空值一律 `MISSING`，
     而不是 `UNREADABLE`。把它错标成 `UNREADABLE` 会让审核界面要求人去"补"一个
     纸上本来就没有的东西。
+
+    ⚠️ **采购单位走同一条剥数字的规则**（`normalization.normalize_unit_text`），
+    与 OCR 通路一份口径——否则同一张单据走文字层和走拍照会得到不同的单位，
+    而这种不一致不会报错。剥完什么都不剩时按 `MISSING` 处理：文字层没有
+    `UNREADABLE`，而那一格里的数字本来就归数量列管。
     """
+    if name == FIELD_UNIT and text and text.strip():
+        unit = normalize_unit_text(text)
+        text = unit.text if unit.ok else None
     if text and text.strip():
         return RecognizedField.recognized(
             name, text.strip(), evidence=FieldEvidence(page=page, box=box)

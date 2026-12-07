@@ -185,6 +185,44 @@ function edit(key: HeaderKey) {
 function confirmSource() {
   sourceCheckedName.value = form.value.source_name.trim()
 }
+
+/**
+ * 打开单据时一次认掉所有预填的头部格子（2026-12-06 用户决定）。
+ *
+ * 逐格的「此数据正确」在导师第 1 条那 30 下里占了一半，而 `crosscheck` 分歧的
+ * 字段**根本不会预填**（`integrations/crosscheck.py`：一致才预填，分歧必须人填），
+ * 所以这里认掉的恰好是「几个模型都读成同一个值」的那些，留空的仍然要人填。
+ *
+ * ⚠️ **这与行内三格的放行依据不同，代价也不同。** `_released_cells()` 放行数字靠
+ * 的是本地算术（各行金额和 = 纸面总额、数量×单价 = 金额）；头部这几格**没有任何
+ * 算术能复核**，依据只有「模型彼此同意」——而步骤 07 实测过模型会编造，编造出来
+ * 的值看起来和真值一样。其中 `source_name` 与 `invoice_date` 是写进价格历史的键
+ * （哪一家、哪一天），认错了会污染后面的涨价判断，且这一页上不再有任何一处提醒人
+ * 去看它。**用户 2026-12-06 明确要了这个形状**，代价记在这里。
+ *
+ * 一次 `save(keys)` 写完，不是 N 次 PUT：这是「打开页面」这一下，不是人点了 N 次。
+ */
+async function acceptAllSuggestions(): Promise<boolean> {
+  if (!props.canManage) return false
+  const filled: HeaderKey[] = []
+  for (const { key } of fields) {
+    const value = suggestion(key)
+    if (!value) continue
+    // 纸上印的是「$1,040.00」，总额框只收 `1040.00`（多文件计划 M12）——与 accept() 同一条。
+    form.value[key] = key === 'invoice_total' ? plainAmount(value) : value
+    filled.push(key)
+  }
+  // 来源那一对（`sourceReview`）本来就不写库，收起来即可。
+  const source = form.value.source_name.trim()
+  if (!filled.length) {
+    if (source) sourceCheckedName.value = source
+    return false
+  }
+  editingSuggestions.value = new Set([...editingSuggestions.value, ...filled])
+  const ok = await save(filled)
+  if (ok && source) sourceCheckedName.value = form.value.source_name.trim()
+  return ok
+}
 function changeCurrency(value: string | number) {
   form.value.currency = ['USD', 'CNY'][Number(value)] ?? 'USD'
   void save(['currency'])
@@ -206,7 +244,7 @@ const stopGuard = registerLeaveGuard(
   () => dirty.value ? '单据信息有未保存的修改。离开会丢掉这些修改。' : null,
   () => reset(props.invoice)
 )
-defineExpose({ hasUnsavedChanges: () => dirty.value || saving.value, savePending })
+defineExpose({ hasUnsavedChanges: () => dirty.value || saving.value, savePending, acceptAllSuggestions })
 onUnmounted(stopGuard)
 </script>
 

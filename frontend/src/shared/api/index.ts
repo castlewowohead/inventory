@@ -1,7 +1,7 @@
 import { apiRequest, apiRequestBinary, type BinaryResponse } from './request'
 import type {
-  Category, CategoryKind, ExtractionJob, Health, ItemList, Page, FoodItem, FoodItemSuggestions, MergePlan, Invoice, InvoiceLine, MatchCandidate, Purchase, PriceUnits, PriceHistory, MonthlyPrices, WeeklyPrices, SourcePrices, PriceAlerts, AlertSettings, IntakeBatch, IntakeBatchFile, IntakeGroupPage, IntakeItem,
-  IntakeMoveResult
+  Category, CategoryKind, ExtractionJob, Health, ItemList, Page, FoodItem, FoodItemIntake, FoodItemSuggestions, MergePlan, Invoice, InvoiceLine, MatchCandidate, Purchase, PriceUnits, PriceHistory, MonthlyPrices, WeeklyPrices, SourcePrices, PriceAlerts, AlertSettings, IntakeBatch, IntakeBatchFile, IntakeGroupPage, IntakeItem,
+  IntakeMoveResult, IntakeUnfinishedPage
 } from './types'
 
 export { ApiError, errorMessage, userMessage } from './errors'
@@ -92,13 +92,53 @@ export const getIntakeItemOriginal = (batchId: number, itemId: number) =>
 export const deleteIntakeItem = (batchId: number, itemId: number, version: number) =>
   apiRequest<{ deleted: true; item_id: number }>(
     `/api/intake-batches/${batchId}/items/${itemId}`, { method: 'DELETE', data: { version } })
+/**
+ * U07 「删除选中的 N 项」: the organizer's multi-select bar.
+ *
+ * Same request shape as `moveIntakeItems` — all of it is checked before the first
+ * write, so a click either deletes every page or leaves all of them alone. 409 when
+ * one of them is already in a draft (the button is dimmed for that case) or when a
+ * version is stale.
+ *
+ * ⚠️ `requestKey` does **not** deduplicate: deleting is never journalled (an
+ * 「撤销上一步」 that restores nothing is a trap), and the journal is where
+ * `/moves` keeps its keys. A resend answers 404, and the page re-reads.
+ */
+export const deleteIntakeItems = (
+  batchId: number, requestKey: string, items: { id: number; version: number }[]
+) =>
+  apiRequest<{ deleted: true; item_ids: number[]; removed_file_count: number }>(
+    `/api/intake-batches/${batchId}/items`,
+    { method: 'DELETE', data: { request_key: requestKey, items } })
 
 export const createIntakeBatch = () =>
   apiRequest<IntakeBatch>('/api/intake-batches', { method: 'POST' })
 export const getCurrentIntakeBatch = () =>
   apiRequest<IntakeBatch>('/api/intake-batches/current')
+/** Batches still being organized, newest first — U06's list and U05's banner. */
+export const getUnfinishedIntake = (limit = 20, offset = 0) =>
+  apiRequest<IntakeUnfinishedPage>(`/api/intake-batches/unfinished?limit=${limit}&offset=${offset}`)
 export const getIntakeBatch = (id: number) =>
   apiRequest<IntakeBatch>(`/api/intake-batches/${id}`)
+export const reopenIntakeBatch = (id: number) =>
+  apiRequest<IntakeBatch>(`/api/intake-batches/${id}/reopen`, { method: 'POST' })
+/**
+ * U07 「删除整批」: deletes what can be deleted and **keeps the pages already
+ * being filled in**, naming the draft each one sits on.
+ *
+ * ⚠️ `kept_items` is not an error, it is the other half of the result: the caller
+ * has to say 「1 项已经开始填表，它的草稿是单据 #46，要删去那张单据上删」. No booked
+ * purchase is ever reversed here. The batch only becomes `discarded` when nothing
+ * was kept — otherwise it stays on the list with 「还剩 N 项」. A closed batch can be
+ * deleted; one that is already deleted answers 409.
+ */
+export const deleteIntakeBatch = (id: number) =>
+  apiRequest<{
+    batch: IntakeBatch
+    removed_item_count: number
+    removed_file_count: number
+    kept_items: { item_id: number; invoice_id: number | null; review_status: string | null }[]
+  }>(`/api/intake-batches/${id}`, { method: 'DELETE' })
 /**
  * Ends this round of multi-file filling (plan section 22): the batch is closed,
  * so `/current` stops returning it and the home screen’s 「接着整理」 goes away.
@@ -138,14 +178,35 @@ export interface IntakeItemFilters {
   purchaseDate?: string
   sourceName?: string
   missing?: 'any' | 'both' | 'date' | 'source' | 'date_any' | 'source_any' | 'recognition_failed'
+  /**
+   * U01a. Left out: the contents still waiting to be organized (archived pages
+   * excluded). `'true'`: only the archived ones — that is the 「已归档」 list.
+   * `'all'`: both.
+   */
+  notPurchase?: 'true' | 'all'
 }
 export const getIntakeItems = (batchId: number, limit = 50, offset = 0, filters: IntakeItemFilters = {}) => {
   const params = new URLSearchParams({ limit: String(limit), offset: String(offset) })
   if (filters.purchaseDate) params.set('purchase_date', filters.purchaseDate)
   if (filters.sourceName) params.set('source_name', filters.sourceName)
   if (filters.missing) params.set('missing', filters.missing)
+  if (filters.notPurchase) params.set('not_purchase', filters.notPurchase)
   return apiRequest<Page<IntakeItem>>(`/api/intake-batches/${batchId}/items?${params}`)
 }
+
+/**
+ * U01a 「这不是进货单」, the organizer side: archives one page/row, or takes the
+ * archive back. **Not a delete** — the original, the read candidates and the
+ * confirmed date/supplier all stay; the page simply stops appearing in the
+ * groups, the recognition queue and 送审. 409 when that page is already in a
+ * draft: the button for it is on the fill page instead.
+ */
+export const setIntakeItemNotPurchase = (
+  batchId: number, itemId: number, version: number, notPurchase: boolean
+) =>
+  apiRequest<IntakeItem>(`/api/intake-batches/${batchId}/items/${itemId}/not-purchase`, {
+    method: notPurchase ? 'POST' : 'DELETE', data: { version }
+  })
 
 /** The derived (date, supplier) groups, unclassified bucket included. */
 export const getIntakeGroups = (batchId: number, limit = 50, offset = 0) =>
@@ -405,6 +466,92 @@ export const completeInvoice = (invoiceId: number) =>
 
 export const reopenInvoice = (invoiceId: number) =>
   apiRequest<Invoice>(`/api/invoices/${invoiceId}/reopen`, { method: 'POST' })
+
+// --- U01a「这不是进货单」与 U02 整页放行 ------------------------------------
+
+/**
+ * Archives this draft as "not a purchase document", or takes that back.
+ *
+ * **Not a void**: no draft row, no purchase record and no per-line skip reason;
+ * the original, the lines and the pages it came from in the organizer all stay,
+ * and it can be undone. 409 when a line is already booked — the message names
+ * the rows to un-book first. **Zero model calls**: this does not depend on the
+ * 「本页可能不是进货单」 hint.
+ */
+export const setInvoiceNotPurchase = (invoiceId: number, notPurchase: boolean) =>
+  apiRequest<{ status: string; message: string; invoice: Invoice }>(
+    `/api/invoices/${invoiceId}/not-purchase`,
+    { method: notPurchase ? 'POST' : 'DELETE' }
+  )
+
+/**
+ * U02: writes every number cell the page check verified into the draft at once.
+ *
+ * Only possible while `page_check.status === 'balanced'`; the server answers 409
+ * otherwise, so the gate is not a judgement this screen makes.
+ */
+export const acceptPageNumbers = (invoiceId: number) =>
+  apiRequest<{ status: 'released'; message: string; invoice: Invoice }>(
+    `/api/invoices/${invoiceId}/page-numbers/accept`, { method: 'POST' }
+  )
+
+// --- U03：入库前的食材页 ----------------------------------------------------
+//
+// 两条路同一套载荷：整批（`batchId`）与单张（`invoiceId`）。整批那条是常态——
+// 「按规范化描述去重，整个批次一页」；单张那条给单张上传的单据用。
+
+export interface BookOutcome {
+  booked: number
+  failed: number
+  results: { line_id: number; ok: boolean; purchase_id: number | null;
+    error?: { code: string; message: string } }[]
+  intake: FoodItemIntake
+}
+
+const intakeBase = (target: { batchId?: number; invoiceId?: number }): `/${string}` =>
+  target.batchId !== undefined
+    ? `/api/intake-batches/${target.batchId}/food-item-intake`
+    : `/api/invoices/${target.invoiceId}/food-item-intake`
+
+export const getFoodItemIntake = (target: { batchId?: number; invoiceId?: number }) =>
+  apiRequest<FoodItemIntake>(intakeBase(target))
+
+/** Maps one description to one food item — every line in scope that carries it. */
+export const assignFoodItemIntake = (
+  target: { batchId?: number; invoiceId?: number },
+  descriptionNormalized: string, foodItemId: number
+) =>
+  apiRequest<FoodItemIntake>(`${intakeBase(target)}/assign` as `/${string}`, {
+    method: 'POST',
+    data: { description_normalized: descriptionNormalized, food_item_id: foodItemId }
+  })
+
+/** Removes a choice made on the intake page without deleting the food item. */
+export const unassignFoodItemIntake = (
+  target: { batchId?: number; invoiceId?: number }, descriptionNormalized: string
+) =>
+  apiRequest<FoodItemIntake>(`${intakeBase(target)}/unassign` as `/${string}`, {
+    method: 'POST', data: { description_normalized: descriptionNormalized }
+  })
+
+/**
+ * Books every line whose data is settled and whose food item is known.
+ *
+ * ⚠️ Does **not** block: lines still waiting for a food item stay as they are and
+ * keep out of the price history.
+ */
+export const bookFoodItemIntake = (
+  target: { batchId?: number; invoiceId?: number },
+  /**
+   * 「原件上写的确实是这个数」。⚠️ 只在**人点过那一下之后**才传 true：
+   * 服务端的 `create_purchase` 不带它就是 400，这是行内算术唯一的闸门。
+   */
+  acceptAmountMismatch = false
+) =>
+  apiRequest<BookOutcome>(`${intakeBase(target)}/book` as `/${string}`, {
+    method: 'POST',
+    ...(acceptAmountMismatch ? { data: { accept_amount_mismatch: true } } : {})
+  })
 
 // --- F11：表格预览、创建与采购明细下载 --------------------------------------
 export interface ImportIssue {

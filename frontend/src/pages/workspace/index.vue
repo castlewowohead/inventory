@@ -8,10 +8,11 @@ import IntakeOrganizer from '../../features/invoices/IntakeOrganizer.vue'
 import IntakeLedger from '../../features/invoices/IntakeLedger.vue'
 import IngredientList from '../../features/ingredients/IngredientList.vue'
 import PriceWorkspace from '../../features/prices/PriceWorkspace.vue'
-import { ApiError, errorMessage, getCategories, getCurrentIntakeBatch, getHealth, getIntakeBatch } from '../../shared/api'
+import { ApiError, errorMessage, getCategories, getCurrentIntakeBatch, getHealth, getIntakeBatch, reopenIntakeBatch } from '../../shared/api'
 import { confirmLeave, pendingLeaveReason, watchPageUnload } from '../../shared/platform/leaveGuard'
 import {
-  isCameraCaptureAvailable, isCancelledPick, pickIntakeFiles, pickPhotos, type PickedFile
+  hasSeparateCameraEntry, isCameraCaptureAvailable, isCancelledPick, pickIntakeFiles,
+  pickPhotos, type PickedFile
 } from '../../shared/platform/filePicker'
 import { countLocalPages } from '../../shared/platform/documentPreview'
 import {
@@ -48,13 +49,19 @@ const reviewQueue = ref<number[]>([])
  */
 const reviewOrigin = ref<'invoices' | 'organize' | 'ledger'>('invoices')
 /**
- * 上传页按一次「开始填表」就加一，整理页据此自动开始识别（2026-12-02 反馈：
+ * 上传页按一次「开始/继续填表」就加一，整理页据此自动开始识别（2026-12-02 反馈：
  * 那个按钮要做的事就是「开始识别」，不该让人进了整理页再点一次）。
- * 侧栏「接着整理」和直接打开 `?view=organize` **不**加——那两条路进来的批次多半
- * 已经识别过，每次打开都再发一轮 OCR 调用是白花钱。
+ * 从单据库「前往撤销」和直接打开 `?view=organize` **不**加——那两条路是回看或撤销，
+ * 不应因为打开页面就触发可能收费的 OCR 调用。
  */
 const organizeAutoRecognize = ref(0)
 const uploadPickError = ref('')
+const batchOpenError = ref('')
+/**
+ * U08：能拍照的设备上，上传入口是**两个并排的按钮**而不是一个。读一次就定下来，
+ * 和批次页的「再拍一张」用的是同一个判据（`hasSeparateCameraEntry()`）。
+ */
+const cameraEntry = ref(false)
 let stopHistory = () => {}
 let stopUnload = () => {}
 
@@ -88,6 +95,7 @@ async function verifyInitialBoard() {
 /** Every view switch asks the components first; unsaved input is theirs to keep. */
 async function navigate(view: 'invoices' | 'ingredients') {
   if (!await confirmLeave()) return
+  batchOpenError.value = ''
   if (location.value.view === 'upload') uploadFiles.value = []
   if (location.value.view === 'batch') batchFiles.value = []
   go({ view, invoiceId: null, ingredientTab: 'catalog' })
@@ -101,6 +109,10 @@ async function navigate(view: 'invoices' | 'ingredients') {
  * offers the camera, so every selection enters the batch and can be followed by
  * more photos. Desktop keeps the single-invoice shortcut for one document.
  * App has no file chooser adapter yet, so its entry opens the camera directly.
+ *
+ * ⚠️ U08：能拍照的设备上这个按钮叫「选择文件」，相机由 `shootPhoto()` 的那个
+ * 按钮直达——**一个入口照收仍然成立**，两个按钮都进批次、都用同一条上传队列，
+ * 只是不再要求人先在系统选择器里替它分一次类。
  *
  * ⚠️ An unreadable or unknown page count routes to the **batch**, never to the
  * single path: the board can handle one item, while the single path would
@@ -135,7 +147,11 @@ function chooseExistingFiles() {
 }
 
 /**
- * App 现拍一张。它没有可用的混合文件选择器，所以保留相机直达入口。
+ * 现拍一张。App 没有可用的混合文件选择器，所以它的唯一入口就是这个；U08 起
+ * **能拍照的 H5 设备**（首页与单据库顶部那个「拍照」）也直接走它。
+ *
+ * ⚠️ 必须由点击直接调用：`uni.chooseImage` 在 H5 下也是建一个隐藏 input 再 click，
+ * 前面不能有 `await`。
  *
  * 拍完**一律进批次页**，不走「一份单据直接进填写页」那条捷径：下一张还在手上，
  * 把人丢进填表页就等于让他为每一张纸走一遍首页。只拍了一张也不多一步——批次页
@@ -159,13 +175,6 @@ async function isSingleDocument(files: PickedFile[]): Promise<boolean> {
   // A spreadsheet is rows, not a document: it needs column mapping and grouping.
   if (/\.(csv|xlsx)$/i.test(file.name)) return false
   return await countLocalPages(file.source, file.name, file.contentType) === 1
-}
-
-async function resumeBatch() {
-  if (!await confirmLeave()) return
-  if (location.value.view === 'upload') uploadFiles.value = []
-  batchFiles.value = []
-  go({ view: 'batch', invoiceId: null, batchId: currentBatchId.value })
 }
 
 async function openBatchFromLegacy() {
@@ -193,6 +202,33 @@ async function openOrganize(id: number) {
   organizeAutoRecognize.value += 1
   go({ view: 'organize', invoiceId: null, batchId: id })
 }
+
+/**
+ * U10：单据库里点开一张**文件夹卡片**，落点是那个任务的**上传页**（它的文件都在
+ * 那儿），再从「开始填表」进整理页。
+ *
+ * ⚠️ 落点是上传页不是整理页，因为这张卡回答的是「这次传了什么、还有什么没处理完」；
+ * 删一份文件的入口本来就在上传页每一行上，而文件夹卡片上只有「删整个任务」。
+ * 已收口的任务先 `reopen` 再进去——收口是「不再收新文件」，不是「不许动」。
+ */
+async function openUnfinishedBatch(id: number, view: 'batch' | 'organize' = 'batch') {
+  if (!await confirmLeave()) return
+  batchOpenError.value = ''
+  try {
+    const batch = await getIntakeBatch(id)
+    if (batch.status === 'closed') await reopenIntakeBatch(id)
+    else if (batch.status !== 'open') throw new Error('这批单据已作废，无法继续整理。')
+    batchFiles.value = []
+    go({ view, invoiceId: null, batchId: id })
+  } catch (error) { batchOpenError.value = errorMessage(error) }
+}
+
+/**
+ * 「前往撤销」：删不了的那一批里有人正在填表，这一下把人送到整理页——
+ * 「撤回填表」就在那张卡片上。⚠️ **不触发自动识别**：这条路要做的是撤销，
+ * 不是接着读纸。
+ */
+const undoInBatch = (id: number) => openUnfinishedBatch(id, 'organize')
 
 async function switchIntakeView(view: 'organize' | 'ledger') {
   const batchId = await openBatchId(location.value.batchId ?? currentBatchId.value)
@@ -284,8 +320,9 @@ async function completedInvoice(batchId: number | null) {
 /**
  * 整理页底下那个「确认完成所有填写」：此次多文件填表结束（第 22 节）。
  *
- * 批次已经在服务端收口，这里重新读一次 `/current`：它于是 404，侧栏从
- * 「接着整理」切回「多张单据整理」。落在单据库的「已完成」：刚填完的那几张都在那里。
+ * 落在单据库的「已完成」：刚填完的那几张都在那里。重新读一次 `/current` 是给
+ * 「返回上传页」那条路留一个落点，**不再是为了给侧栏改名**——U06 之后侧栏第二项
+ * 固定叫「接着整理」，终点是清单。
  */
 async function finishedOrganizing() {
   reviewQueue.value = []
@@ -338,6 +375,7 @@ onMounted(() => {
   boardRoutePending.value = location.value.view === 'organize' || location.value.view === 'ledger'
   stopHistory = onWorkspaceHistoryChange(() => { void syncHistory() })
   stopUnload = watchPageUnload()
+  cameraEntry.value = hasSeparateCameraEntry()
   void checkConnection()
   void readCurrentBatch()
   void verifyInitialBoard()
@@ -350,8 +388,10 @@ onUnmounted(() => { stopHistory(); stopUnload() })
     <view id="workspace-sidebar" class="sidebar" role="navigation" aria-label="工作台导航">
       <text class="sidebar-brand">Inventory</text>
       <text class="sidebar-caption">采购单据工作台</text>
-      <button class="sidebar-link" :class="{ active: location.view === 'invoices' || location.view === 'review' || location.view === 'upload' }" :aria-current="location.view === 'invoices' ? 'page' : undefined" @click="navigate('invoices')">单据库</button>
-      <button class="sidebar-link" :class="{ active: location.view === 'batch' || location.view === 'organize' || location.view === 'ledger' }" :aria-current="location.view === 'batch' || location.view === 'organize' || location.view === 'ledger' ? 'page' : undefined" @click="resumeBatch">{{ currentBatchId ? '接着整理' : '多张单据整理' }}</button>
+      <!-- U10：**侧栏没有「接着整理」了**。没做完的上传任务是单据库「待处理」里的
+           文件夹卡片，上传页与整理页都从那张卡进去——「没做完的东西」只有一个地方
+           找，而不是横幅在这儿、清单在那儿。 -->
+      <button class="sidebar-link" :class="{ active: location.view === 'invoices' || location.view === 'review' || location.view === 'upload' || location.view === 'batch' || location.view === 'organize' || location.view === 'ledger' }" :aria-current="location.view === 'invoices' ? 'page' : undefined" @click="navigate('invoices')">单据库</button>
       <button class="sidebar-link" :class="{ active: location.view === 'ingredients' }" :aria-current="location.view === 'ingredients' ? 'page' : undefined" @click="navigate('ingredients')">食材</button>
     </view>
     <view class="main-area">
@@ -363,14 +403,23 @@ onUnmounted(() => { stopHistory(); stopUnload() })
         </view>
         <text v-if="serviceError" class="service-error" role="alert">{{ serviceError }}</text>
         <text v-if="uploadPickError && location.view !== 'home'" class="upload-pick-error" role="alert">{{ uploadPickError }}</text>
+        <!-- U10：打不开那个任务（作废了、服务不通）要说在单据库这一页上，卡片就在下面。 -->
+        <text v-if="batchOpenError" class="upload-pick-error" role="alert">{{ batchOpenError }}</text>
 
         <view v-if="location.view === 'home'" class="home">
           <text class="home-brand">Inventory</text>
           <text class="home-subtitle">采购单据工作台</text>
           <view class="home-actions">
-            <button class="home-action primary" @click="openDocumentUpload"><text class="home-action-title">上传单据</text><text class="home-action-description">选择图片、PDF、CSV 或 XLSX；手机拍照后可继续上传</text></button>
-            <button v-if="currentBatchId" class="home-action" @click="resumeBatch"><text class="home-action-title">接着整理</text><text class="home-action-description">打开上次的文件批次</text></button>
-            <button class="home-action" @click="navigate('invoices')"><text class="home-action-title">单据库</text><text class="home-action-description">查看待处理与已完成单据</text></button>
+            <!-- U08：能拍照的设备上两个**并排**的按钮——相机直达相机、文件直达文件，
+                 谁都不先问一句。点哪个都是一次点击，都进同一个批次（第 11 节 ①）。
+                 桌面仍只有一个「上传单据」，不多摆一个按不动的相机。 -->
+            <view v-if="cameraEntry" class="home-pair">
+              <button class="home-action primary camera" @click="shootPhoto"><text class="home-action-title">拍照</text><text class="home-action-description">直接开相机，拍完接着拍下一张</text></button>
+              <button class="home-action" @click="openDocumentUpload"><text class="home-action-title">选择文件</text><text class="home-action-description">图片、PDF、CSV 或 XLSX</text></button>
+            </view>
+            <button v-else class="home-action primary" @click="openDocumentUpload"><text class="home-action-title">上传单据</text><text class="home-action-description">选择图片、PDF、CSV 或 XLSX；手机拍照后可继续上传</text></button>
+            <!-- U10：没做完的上传任务在单据库「待处理」里，不再单设一个入口。 -->
+            <button class="home-action" @click="navigate('invoices')"><text class="home-action-title">单据库</text><text class="home-action-description">待处理、已完成，还没整理完的上传任务也在这里</text></button>
             <button class="home-action" @click="navigate('ingredients')"><text class="home-action-title">食材</text><text class="home-action-description">维护食材与查看价格</text></button>
           </view>
           <text v-if="uploadPickError" class="upload-pick-error" role="alert">{{ uploadPickError }}</text>
@@ -381,7 +430,7 @@ onUnmounted(() => { stopHistory(); stopUnload() })
           <IntakeOrganizer v-if="seenOrganize" v-show="location.view === 'organize'" :active="location.view === 'organize'" :batch-id="location.batchId" :auto-recognize="organizeAutoRecognize" @opened="batchOpened" @upload="backToBatchUpload" @ledger="switchIntakeView('ledger')" @review="openReviewSelection" @finished="finishedOrganizing" />
           <IntakeLedger v-if="seenLedger" v-show="location.view === 'ledger'" :active="location.view === 'ledger'" :batch-id="location.batchId" @opened="batchOpened" @upload="backToBatchUpload" @cards="switchIntakeView('organize')" @review="openReview($event, 'ledger')" />
         </view>
-        <InvoiceList v-show="location.view === 'invoices'" ref="invoiceList" @open="openReview" @upload="openDocumentUpload" />
+        <InvoiceList v-show="location.view === 'invoices'" ref="invoiceList" @open="openReview" @open-batch="openUnfinishedBatch" @open-organize="undoInBatch" @upload="openDocumentUpload" @shoot="shootPhoto" />
         <view v-if="location.view === 'review' && reviewQueue.length > 1" class="review-queue">
           <text>本次选中 {{ reviewQueue.length }} 张单据，分别填表</text>
           <button v-for="(id, index) in reviewQueue" :key="id" class="ui-button secondary"
@@ -413,6 +462,7 @@ onUnmounted(() => { stopHistory(); stopUnload() })
 .main-area { min-width: 0; flex: 1; }
 .content-wrap { max-width: 1440px; margin: 0 auto; padding: 24px 32px 48px; }
 .review-shell .content-wrap { max-width: none; padding: 12px 20px 24px; }
+
 .review-queue { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
 .review-queue .active { border-color: var(--green); color: var(--green); font-weight: 700; }
 .home { min-height: min(78vh, 720px); display: flex; flex-direction: column; align-items: center; justify-content: center; padding: 32px 0 80px; text-align: center; }
@@ -421,6 +471,10 @@ onUnmounted(() => { stopHistory(); stopUnload() })
 .home-actions { width: min(100%, 480px); display: flex; flex-direction: column; gap: 18px; margin-top: 50px; }
 .home-action { min-height: 110px; display: flex; flex-direction: column; align-items: flex-start; justify-content: center; gap: 8px; margin: 0; padding: 22px 28px; border: 1px solid var(--line); border-radius: 12px; background: #fff; color: var(--ink); text-align: left; cursor: pointer; }
 .home-action.primary { border-color: var(--green); background: var(--green); color: #fff; }
+/* 两个按钮一行并排；相机那个占宽一些，它是「大的」那一个。 */
+.home-pair { display: flex; gap: 14px; }
+.home-pair .home-action { flex: 1 1 0; min-width: 0; }
+.home-pair .home-action.camera { flex: 1.45 1 0; }
 .home-action-title { font-size: 22px; font-weight: 700; }
 .home-action-description { font-size: 13px; opacity: .8; }
 .upload-pick-error { margin-top: 20px; color: var(--error); font-size: 14px; }

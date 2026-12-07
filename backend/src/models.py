@@ -680,6 +680,15 @@ class Invoice(Base, TimestampMixin):
 
     completed_at: Mapped[Optional[datetime]] = mapped_column(UtcDateTime)
     voided_at: Mapped[Optional[datetime]] = mapped_column(UtcDateTime)
+    # U01a：人点过「这不是进货单」的时刻。废油回收单、外卖平台出餐单这类纸确实
+    # 收到了，只是不该变成采购，于是它们**归档而不是删除**：原件、已填的草稿行、
+    # 整理页上的那几页全部留着，撤销归档就回到原来的样子。
+    #
+    # ⚠️ 与 `voided_at` 是两件事，不能合并：作废会连原件和整理页上的内容一起删
+    # （第 17 节 ④）。⚠️ 也不能用「所有行标成 skipped」表达——R06 那张废油回收单
+    # 本来就是 0 行，没有行可标。落列的理由与 M07 的别名表同源：这是人的判断，
+    # 纸面上算不出来。
+    not_purchase_at: Mapped[Optional[datetime]] = mapped_column(UtcDateTime)
 
     files: Mapped[list["InvoiceFile"]] = relationship(
         back_populates="invoice",
@@ -879,10 +888,10 @@ DOC_CLASS_PRINTED_SCAN = "printed_scan"
 """印刷体扫描件：墨迹检测 + 1 轮单模型，约 5 秒。"""
 
 DOC_CLASS_HANDWRITTEN_SCAN = "handwritten_scan"
-"""手写件：2 轮（先结构后内容）+ 多模型并行，约 15 秒。**所有字段默认不预填。**"""
+"""手写件：2 轮（先结构后内容）+ 多模型并行；一致字段可预填。"""
 
 DOC_CLASS_UNKNOWN = "unknown"
-"""判不出来。按最保守的那条走（当手写件处理：不预填），而不是按最省钱的那条走。"""
+"""判不出来时走手写件结构路径；字段预填仍需两模型一致。"""
 
 DOC_CLASSES = (
     DOC_CLASS_DIGITAL_PDF,
@@ -1594,6 +1603,13 @@ class IntakeItem(Base, TimestampMixin):
     # M08 交给正式审核时写入；整理命令从此不得只移动卡片。
     handed_off_at: Mapped[Optional[datetime]] = mapped_column(UtcDateTime)
     pile_excluded: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default="0")
+    # U01a：人点过「这不是进货单」的时刻。归档过的内容不再要求分类、不进分组投影、
+    # 不能送审，但**仍然留在批次里可回看、可撤销**——与第 14 节②「撤下来不等于
+    # 删掉」同一条，与第 16 节的「移除就当没传过」刚好相反：那是传错了文件，
+    # 这是收到了一张真实但不是进货的纸。
+    #
+    # ⚠️ 与 `pile_excluded` 不是一回事：那一列说「别把它算进相似堆」。
+    not_purchase_at: Mapped[Optional[datetime]] = mapped_column(UtcDateTime)
 
     # --- M07：版式指纹（相似堆的分组键） -----------------------------------
     #

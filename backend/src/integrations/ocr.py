@@ -63,13 +63,16 @@ from src.integrations.crosscheck import CrossCheckOutcome, combine
 from src.integrations.dashscope import (
     CONTENT_PROMPT,
     HEADER_PROMPT,
+    PURCHASE_DOC_PROMPT,
     ROW_NUMBER_PROMPT,
     STRUCTURE_PROMPT,
     DashScopeClient,
     ModelCall,
     OcrServiceError,
+    PurchaseDocAnswer,
     StructureAnswer,
     parse_headers,
+    parse_purchase_doc,
     parse_row_numbers,
     parse_structure,
     to_recognition_result,
@@ -369,6 +372,18 @@ class DashScopeRecognizer:
         )
         return parse_structure(call)
 
+    def recognize_purchase_doc(self, request: RecognitionRequest) -> PurchaseDocAnswer:
+        """U01b 的判断题：这张纸是不是一张进货单。一次调用，不转录任何内容。"""
+        media_type = _require_supported_media_type(request)
+        call = self._client.recognize(
+            image=request.content,
+            media_type=media_type,
+            model=self._model,
+            prompt=PURCHASE_DOC_PROMPT,
+            timeout_seconds=ANCHOR_TIMEOUT_SECONDS,
+        )
+        return parse_purchase_doc(call)
+
     def read_row_numbers(self, request: RecognitionRequest) -> list[tuple[str, object]]:
         """读行号列拼图（08.3d 锚定）。单模型配置下**只有一个证人**。"""
         return [_read_cells(self._client, request, self._model, ROW_NUMBER_PROMPT, parse_row_numbers)]
@@ -484,6 +499,22 @@ class CrossCheckRecognizer:
             prompt=STRUCTURE_PROMPT,
         )
         return parse_structure(call)
+
+    def recognize_purchase_doc(self, request: RecognitionRequest) -> PurchaseDocAnswer:
+        """U01b 的判断题，用**主模型一个**问，与第 1 层同一条理由。
+
+        它的产出只是界面上的**一句提示**：答错最多让员工多看一眼，不会让任何一个值
+        悄悄进库。为这样一条提示再多花一次调用不值得。
+        """
+        media_type = _require_supported_media_type(request)
+        call = self._client.recognize(
+            image=request.content,
+            media_type=media_type,
+            model=self._models[0],
+            prompt=PURCHASE_DOC_PROMPT,
+            timeout_seconds=ANCHOR_TIMEOUT_SECONDS,
+        )
+        return parse_purchase_doc(call)
 
     def read_row_numbers(self, request: RecognitionRequest) -> list[tuple[str, object]]:
         """读行号列拼图，**全部模型并行**（08.3d 锚定）。

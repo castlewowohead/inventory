@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import io
 import json
+from decimal import Decimal
 
 import pytest
 from PIL import Image, ImageDraw
@@ -35,8 +36,9 @@ from src.api.schemas.invoicing import invoice_payload
 from src.documents.grid import detect_grid
 from src.errors import ConflictError, NotFoundError
 from src.integrations.crosscheck import combine
-from src.integrations.dashscope import OcrServiceError, StructureAnswer
+from src.integrations.dashscope import OcrServiceError, PurchaseDocAnswer, StructureAnswer
 from src.integrations.file_storage import LocalFileStorage
+from src.integrations.ocr import CrossCheckRecognizer
 from src.models import (
     DOC_CLASS_HANDWRITTEN_SCAN,
     DOC_CLASS_PRINTED_SCAN,
@@ -45,7 +47,6 @@ from src.models import (
 )
 from src.services.invoicing.extraction import (
     PREFILL_CROSSCHECK,
-    PREFILL_SUPPRESSED_HANDWRITTEN,
     ExtractionService,
 )
 from src.services.invoicing.invoices import InvoiceService, UploadedFile
@@ -132,14 +133,16 @@ class _StubRecognizer:
     is_fake = False
 
     def __init__(self, lines, *, models=("qwen3.5-ocr", "qwen3-vl-plus"), structure=None, fail=None,
-                 document_fields=None):
+                 document_fields=None, purchase_doc=None):
         self._lines = lines
         self.models = tuple(models)
         self._structure = structure
         self._fail = fail
         self._document_fields = document_fields or {}
+        self._purchase_doc = purchase_doc
         self.structure_calls = 0
         self.content_calls = 0
+        self.purchase_doc_calls = 0
 
     def recognize(self, request) -> RecognitionResult:
         self.content_calls += 1
@@ -161,6 +164,10 @@ class _StubRecognizer:
     def recognize_structure(self, request) -> StructureAnswer:
         self.structure_calls += 1
         return self._structure or StructureAnswer(parsed=False, note="桩件不答结构")
+
+    def recognize_purchase_doc(self, request) -> PurchaseDocAnswer:
+        self.purchase_doc_calls += 1
+        return self._purchase_doc or PurchaseDocAnswer(parsed=False, note="桩件不答判断题")
 
 
 @pytest.fixture
@@ -314,14 +321,10 @@ def test_an_ambiguous_date_prefills_as_month_first(
     assert view.raw_document_fields["fields"]["invoice_date"]["raw_text"] == "6/3/2026"
 
 
-def test_handwritten_pages_are_never_prefilled(
+def test_handwritten_pages_prefill_matching_model_readings(
     migrated_database: Database, storage: LocalFileStorage, config: Config
 ) -> None:
-    """⚠️ 08.3h 的核心：手写件**所有字段**一律不预填。
-
-    步骤 07 确认连中文母语使用者都认不出这些连笔速记，模型读出的任何值都没有
-    可信来源——读对是运气，不是能力。模型的职责只剩定位格子、裁剪原图、排顺序。
-    """
+    """新规则：手写类别不再清空已由两模型裁决一致的草稿字段。"""
     recognizer = _StubRecognizer(
         [_line(1, item_description="牛柏叶", quantity="8", unit="x20",
                unit_price="5.85", line_amount="936.00")]
@@ -333,17 +336,87 @@ def test_handwritten_pages_are_never_prefilled(
     job = extraction.jobs_for(view.id)[0]
     assert job.doc_class == DOC_CLASS_HANDWRITTEN_SCAN
     line = view.lines[0]
-    assert line.description is None
-    assert line.quantity is None
+    assert line.description == "牛柏叶"
+    assert line.quantity == Decimal("8")
+    assert line.unit_price == Decimal("5.85")
+    assert line.line_amount == Decimal("936.00")
+    assert line.purchase_unit == "x20"
+    assert line.food_item is None  # 字段预填不等于自动猜食材或入账
+    assert line.purchase_id is None
+
+
+def test_handwritten_page_with_only_one_content_model_keeps_draft_empty(
+    migrated_database: Database, storage: LocalFileStorage, config: Config
+) -> None:
+    recognizer = _StubRecognizer(
+        [_line(1, item_description="Rice", quantity="2", unit="each",
+               unit_price="3.50", line_amount="7.00")],
+        models=("qwen3.5-ocr",),
+        document_fields={FIELD_INVOICE_DATE: RecognizedField.recognized(
+            FIELD_INVOICE_DATE, "12/5/26")},
+    )
+    invoices, _ = _services(migrated_database, storage, recognizer, config)
+    view = _upload(invoices, _handwritten_page(), "hand.jpg")
+    assert view.invoice_date is None
+    assert view.lines[0].description is None
+    assert view.lines[0].quantity is None
+    assert view.lines[0].raw_fields["fields"]["quantity"]["raw_text"] == "2"
+
+
+def test_handwritten_crosscheck_prefills_agreement_and_leaves_conflict_blank(
+    migrated_database: Database, storage: LocalFileStorage, config: Config
+) -> None:
+    models = ("qwen3.5-ocr", "qwen3-vl-plus")
+
+    def reading(model: str, price: str) -> RecognitionResult:
+        return RecognitionResult(
+            provider="dashscope", is_fake=False, model=model,
+            recognized_at=datetime.now(timezone.utc),
+            pages=(RecognizedPage(number=1),),
+            document_fields={
+                FIELD_INVOICE_DATE: RecognizedField.recognized(FIELD_INVOICE_DATE, "12/5/26"),
+            },
+            lines=(_line(1, item_description="Rice", quantity="2", unit="each",
+                         unit_price=price, line_amount="7.00"),),
+            raw_response="{}", warnings=(),
+        )
+
+    outcome = combine((reading(models[0], "3.50"), reading(models[1], "35.00")),
+                      models=models)
+
+    class RecordedCrossCheck(CrossCheckRecognizer):
+        def __init__(self):
+            self._models = models
+
+        def cross_check(self, request):
+            return outcome
+
+        def recognize_structure(self, request):
+            return StructureAnswer(parsed=False, note="offline")
+
+        def recognize_purchase_doc(self, request):
+            return PurchaseDocAnswer(parsed=False, note="offline")
+
+        def read_row_numbers(self, request):
+            return [(model, None) for model in models]
+
+    invoices, _ = _services(migrated_database, storage, RecordedCrossCheck(), config)
+    view = _upload(invoices, _handwritten_page(), "hand.jpg")
+    line = view.lines[0]
+    assert view.invoice_date.isoformat() == "2026-12-05"
+    assert line.description == "Rice"
+    assert line.quantity == Decimal("2")
+    assert line.purchase_unit == "each"
+    assert line.line_amount == Decimal("7.00")
     assert line.unit_price is None
-    assert line.line_amount is None
-    assert line.purchase_unit is None
+    assert line.raw_fields["fields"]["unit_price"]["model_values"] == ["3.50", "35.00"]
+    assert line.food_item is None and line.purchase_id is None
 
 
 def test_the_models_readings_are_still_preserved_on_handwriting(
     migrated_database: Database, storage: LocalFileStorage, config: Config
 ) -> None:
-    """不预填 ≠ 丢原文。两个模型读到的东西要留着给人对照（契约第 1 条）。"""
+    """预填后原文仍保留，供人对照（契约第 1 条）。"""
     recognizer = _StubRecognizer([_line(1, quantity="8", line_amount="936.00")])
     invoices, extraction = _services(migrated_database, storage, recognizer, config)
 
@@ -915,6 +988,75 @@ def test_handwritten_pages_never_get_a_keyword_guess(
 
     line = _line_of(invoices, view.id)
     assert line.food_item is None
-    # 手写件连数值都不预填，这一点没变。
-    assert line.quantity is None
-    assert line.unit_price is None
+    # 字段可以预填，但仍不按关键词自动猜食材。
+    assert line.quantity == Decimal("180")
+    assert line.unit_price == Decimal("2.50")
+
+
+# --- U01b：判断题「这张纸是不是进货单」 --------------------------------------
+
+
+def test_the_purchase_doc_question_is_asked_once_per_page_and_stored_as_evidence(
+    migrated_database: Database, storage: LocalFileStorage, config: Config
+) -> None:
+    """一页一次判断题，答案落在 `raw_document_fields.purchase_doc`，**不新开一列**。
+
+    ⚠️ **印刷件也要问**：样本里最危险的那一张（R08 外卖平台出餐单）正是印刷的，
+    而且 `203.40 + 18.04 = 221.44` 算术完美自洽。
+    """
+    recognizer = _StubRecognizer(
+        [_line(1, item_description="Miso Ramen", line_amount="203.40")],
+        purchase_doc=PurchaseDocAnswer(
+            money_direction="we_receive", goods_kind="prepared_food",
+            evidence="Miso Ramen", parsed=True),
+    )
+    invoices, _ = _services(migrated_database, storage, recognizer, config)
+    invoice = _upload(invoices, _printed_page(), "order-sheet.jpg")
+
+    assert recognizer.purchase_doc_calls == 1
+    view = invoices.get_invoice(invoice.id)
+    stored = view.raw_document_fields["purchase_doc"]
+    assert stored["money_direction"] == "we_receive"
+    assert stored["goods_kind"] == "prepared_food"
+    assert stored["evidence"] == "Miso Ramen"
+    assert view.purchase_doc_hint is not None
+    assert view.purchase_doc_hint.message == "本页可能不是进货单，请核实"
+    # ⚠️ 只提示：没有折叠、没有跳过、没有自动归档。
+    assert view.not_purchase_at is None
+    assert len(view.lines) == 1
+
+
+def test_a_failed_purchase_doc_question_only_costs_the_hint(
+    migrated_database: Database, storage: LocalFileStorage, config: Config
+) -> None:
+    """判断题答不上来就只是少一句提示，这一页照常提取。"""
+    recognizer = _StubRecognizer([_line(1, item_description="Fish Ball", line_amount="190.00")])
+    invoices, _ = _services(migrated_database, storage, recognizer, config)
+    invoice = _upload(invoices, _printed_page(), "invoice.jpg")
+
+    view = invoices.get_invoice(invoice.id)
+    assert view.raw_document_fields["purchase_doc"] is None
+    assert view.purchase_doc_hint is None
+    assert len(view.lines) == 1
+
+
+def test_the_content_prompt_is_untouched_by_this_round() -> None:
+    """⚠️ `CONTENT_PROMPT` 一个字都不能改。
+
+    改它等于换一个被测系统：步骤 07 那批 96.6% 立刻失效、要重跑。U01b 新增的是一条
+    **独立**的判断题提示词，它有自己的 SHA。
+    """
+    import hashlib
+
+    from src.integrations.dashscope import (
+        CONTENT_PROMPT, CONTENT_PROMPT_SHA12,
+        PURCHASE_DOC_PROMPT, PURCHASE_DOC_PROMPT_SHA12,
+    )
+
+    assert hashlib.sha256(CONTENT_PROMPT.encode("utf-8")).hexdigest()[:12] == CONTENT_PROMPT_SHA12
+    assert CONTENT_PROMPT_SHA12 == "67fb7df1217b"
+    assert hashlib.sha256(PURCHASE_DOC_PROMPT.encode("utf-8")).hexdigest()[:12] == PURCHASE_DOC_PROMPT_SHA12
+    assert PURCHASE_DOC_PROMPT_SHA12 != CONTENT_PROMPT_SHA12
+    # 判断题一个字都不要求转录，所以提示词里既没有本店名也没有本店地址
+    # （本店名在买方与卖方两种纸上都出现，按名字比对会误杀 4 张真采购单）。
+    assert "不要转录" in PURCHASE_DOC_PROMPT

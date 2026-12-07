@@ -22,7 +22,7 @@ from __future__ import annotations
 
 from datetime import date
 
-from sqlalchemy import Select, exists, func, or_, select
+from sqlalchemy import Select, and_, exists, func, or_, select
 from sqlalchemy.orm import Session, joinedload, selectinload
 
 from src.models import (
@@ -36,6 +36,8 @@ from src.models import (
     IntakeFile,
     IntakeItem,
     IntakeItemCandidate,
+    IntakeReviewLink,
+    Invoice,
 )
 
 
@@ -50,6 +52,21 @@ def _batch_options() -> tuple[object, ...]:
         selectinload(IntakeBatch.files)
         .selectinload(IntakeBatchFile.items)
         .selectinload(IntakeItem.candidates),
+    )
+
+
+def batch_list_options() -> tuple[object, ...]:
+    """U06 清单的预加载：每批的文件与它们切出的内容，**不含候选**。
+
+    清单一行只要说出「叫什么、几个文件、还剩几项、哪个文件炸了」，候选是整理页
+    那一屏才用的东西；一页十几批全把候选取回来，是白花的查询（一页内容上能有
+    好几条候选）。⚠️ `IntakeBatchView.of` 还要问每一项「它的草稿走到哪一步」，
+    那一步不在这里预加载——`IntakeItem.review_link` 与它的 `invoice` 本身就是
+    `lazy="selectin"`（见 `models.py`），不会退化成逐项查询。
+    """
+    return (
+        selectinload(IntakeBatch.files).joinedload(IntakeBatchFile.file),
+        selectinload(IntakeBatch.files).selectinload(IntakeBatchFile.items),
     )
 
 
@@ -111,6 +128,77 @@ class IntakeBatchRepository:
             .limit(1)
         )
         return self._session.scalars(statement).unique().one_or_none()
+
+    def list_unfinished(self, *, limit: int, offset: int) -> tuple[list[IntakeBatch], int]:
+        """U06 的清单：**还没整理完的批次**，最新在前。
+
+        判据是三条取并集，不是「还有剩余」一条：
+
+        1. **开放且至少有一个未移除文件**——与 `latest_open()` 同一条谓词。
+           这一条单独存在，是为了把「全填完但还没点『确认完成所有填写』」的批次
+           留在清单上：那种批次 `unfinished_item_count` 已经是 0，而收口按钮只在
+           它的整理页上，按②去筛就永远点不到（`docs/multifiles.md` 第 26 节）。
+        2. **还有没走完的项**——含已收口的批次，导师那条「没做完的单子找不回来」
+           靠它。口径与 `IntakeBatchView.unfinished_item_count` 必须一致：未归档，
+           且没有一张**未作废且已完成**的草稿替它说话。⚠️ 这与
+           `IntakeItemRepository.count_unfinished()` 的口径**不同**，后者连填表中
+           的页也排除（那是横幅上的数，见 `multifiles_update.md` U05）。
+        3. **有等待处理或处理失败的文件**。
+
+        作废的批次一律排除。
+        """
+        live_file = exists(
+            select(IntakeBatchFile.id).where(
+                IntakeBatchFile.batch_id == IntakeBatch.id,
+                IntakeBatchFile.status != INTAKE_FILE_STATUS_DISCARDED,
+            )
+        )
+        completed_review = exists(
+            select(IntakeReviewLink.item_id)
+            .join(Invoice, Invoice.id == IntakeReviewLink.invoice_id)
+            .where(
+                IntakeReviewLink.item_id == IntakeItem.id,
+                Invoice.voided_at.is_(None),
+                Invoice.completed_at.is_not(None),
+            )
+        )
+        leftover_item = exists(
+            select(IntakeItem.id)
+            .join(IntakeBatchFile, IntakeBatchFile.id == IntakeItem.batch_file_id)
+            .where(
+                IntakeBatchFile.batch_id == IntakeBatch.id,
+                IntakeBatchFile.status != INTAKE_FILE_STATUS_DISCARDED,
+                IntakeItem.not_purchase_at.is_(None),
+                ~completed_review,
+            )
+        )
+        waiting_file = exists(
+            select(IntakeBatchFile.id).where(
+                IntakeBatchFile.batch_id == IntakeBatch.id,
+                IntakeBatchFile.status.in_(
+                    (INTAKE_FILE_STATUS_PENDING, INTAKE_FILE_STATUS_FAILED)
+                ),
+            )
+        )
+        conditions = (
+            IntakeBatch.discarded_at.is_(None),
+            or_(
+                and_(IntakeBatch.closed_at.is_(None), live_file),
+                leftover_item,
+                waiting_file,
+            ),
+        )
+        total = int(self._session.scalar(
+            select(func.count()).select_from(IntakeBatch).where(*conditions)
+        ) or 0)
+        rows = self._session.scalars(
+            select(IntakeBatch)
+            .options(*batch_list_options())
+            .where(*conditions)
+            .order_by(IntakeBatch.created_at.desc(), IntakeBatch.id.desc())
+            .limit(limit).offset(offset)
+        ).unique().all()
+        return list(rows), total
 
 
 class IntakeFileRepository:
@@ -181,6 +269,23 @@ class IntakeBatchFileRepository:
 
     def __init__(self, session: Session) -> None:
         self._session = session
+
+    def count_unprocessed(self) -> int:
+        """还等着切页或者切炸了的文件有几份（横幅上那句「N 份文件没处理完」）。
+
+        只要个数：具体是哪一份由 U06 清单上那一批自己说出来（文件名与
+        `error.message` 都在批次详情里），横幅上铺开它们正是 U05 要去掉的形状。
+        """
+        return int(self._session.scalar(
+            select(func.count()).select_from(IntakeBatchFile)
+            .join(IntakeBatch, IntakeBatch.id == IntakeBatchFile.batch_id)
+            .where(
+                IntakeBatch.discarded_at.is_(None),
+                IntakeBatchFile.status.in_(
+                    (INTAKE_FILE_STATUS_PENDING, INTAKE_FILE_STATUS_FAILED)
+                ),
+            )
+        ) or 0)
 
     def get(self, batch_file_id: int) -> IntakeBatchFile | None:
         statement = (
@@ -270,6 +375,34 @@ class IntakeItemRepository:
     def __init__(self, session: Session) -> None:
         self._session = session
 
+    def count_unfinished(self) -> int:
+        """**还没变成单据的页/行**有多少——横幅上那个数（`multifiles_update.md` U05）。
+
+        草稿一旦送审就归单据库管，所以这里排除任何**未作废**的草稿（填表中的也算
+        已经变成单据了）；草稿被作废之后那几页退回整理阶段，于是又数得到。已收口
+        的批次照数：收口绝不能把剩下的活藏起来。
+
+        ⚠️ 这个数与 `IntakeBatchRepository.list_unfinished()` 里的②**口径不同**，
+        也与 `IntakeBatchView.unfinished_item_count` 不同（那两个含填表中的项）。
+        两个数回答的不是同一个问题，所以各行相加对不上横幅——这是对的。
+        """
+        live_review = exists(
+            select(IntakeReviewLink.item_id)
+            .join(Invoice, Invoice.id == IntakeReviewLink.invoice_id)
+            .where(IntakeReviewLink.item_id == IntakeItem.id, Invoice.voided_at.is_(None))
+        )
+        return int(self._session.scalar(
+            select(func.count()).select_from(IntakeItem)
+            .join(IntakeItem.batch_file)
+            .join(IntakeBatch, IntakeBatch.id == IntakeBatchFile.batch_id)
+            .where(
+                IntakeBatch.discarded_at.is_(None),
+                IntakeBatchFile.status != INTAKE_FILE_STATUS_DISCARDED,
+                IntakeItem.not_purchase_at.is_(None),
+                ~live_review,
+            )
+        ) or 0)
+
     def count_in_file(self, batch_file_id: int) -> int:
         """这份文件在批次里还剩几条内容。
 
@@ -334,7 +467,9 @@ class IntakeItemRepository:
         读出来是空的也算 `done`（纸面上本来就没有商家），所以不能用「有没有候选」
         代替这一列。`failed` 只在显式重试时取——识别失败常常是环境问题
         （凭据没配、整页图取不出来），装好之后不该逼人重传原件。
-        已回收（`discarded`）文件的内容一概不取。
+        已回收（`discarded`）文件的内容一概不取；**人点过「这不是进货单」的也不取**
+        （U01a）——归档那一下就是在说「这张纸不会变成采购」，再送它去读日期和商家
+        就是对一张已经处理完的纸重复收费。
         """
         wanted_null_or = [
             IntakeItem.recognition_status.is_(None),
@@ -346,6 +481,7 @@ class IntakeItemRepository:
             )
         conditions = [
             IntakeBatchFile.status != INTAKE_FILE_STATUS_DISCARDED,
+            IntakeItem.not_purchase_at.is_(None),
             or_(*wanted_null_or),
         ]
         if batch_id is not None:
@@ -376,10 +512,16 @@ class IntakeItemRepository:
         source_key: str | None = None,
         source_missing: bool = False,
         missing: str | None = None,
+        not_purchase: bool | None = False,
         limit: int,
         offset: int,
     ) -> tuple[list[IntakeItem], int]:
         """返回（当页内容, 符合条件的总条数）。
+
+        `not_purchase` 三态（U01a）：`False`（默认）排除人点过「这不是进货单」的
+        内容，`True` **只要**那些（整理页的「已归档」区就是这一档），`None` 全要。
+        默认排除而不是默认全要，是因为调用方都在回答「还有什么要处理」——
+        归档过的那张纸已经处理完了。
 
         排序是「文件上传序 → 页号/行号 → id」：整理页左侧那一列必须稳定，否则同一个
         offset 两次请求可能漏掉或重复一张卡片。大表分页就靠它（M04 的五千行 CSV
@@ -416,6 +558,10 @@ class IntakeItemRepository:
             conditions.append(IntakeItem.decided_purchase_date.is_(None))
         elif missing == "source_any":
             conditions.append(IntakeItem.decided_source_name_normalized.is_(None))
+        if not_purchase is False:
+            conditions.append(IntakeItem.not_purchase_at.is_(None))
+        elif not_purchase is True:
+            conditions.append(IntakeItem.not_purchase_at.is_not(None))
 
         total_statement = (
             select(func.count())
@@ -458,7 +604,12 @@ class IntakeItemRepository:
         排序把「还没定日期」的放最后（整理页的待归类区在左边单独一列，不该插在
         11 月 8 日和 11 月 9 日之间），同一天内「商家待定」也放最后。
         """
-        conditions = [IntakeBatchFile.batch_id == batch_id]
+        conditions = [
+            IntakeBatchFile.batch_id == batch_id,
+            # U01a：归档成「不是进货单」的那几页不参与分组——组是「还要整理什么」
+            # 的清单，而它们已经不需要整理了。原件与决定值都留着，撤销归档就回来。
+            IntakeItem.not_purchase_at.is_(None),
+        ]
         if not include_discarded:
             conditions.append(
                 IntakeBatchFile.status != INTAKE_FILE_STATUS_DISCARDED

@@ -19,6 +19,7 @@ from src.normalization import (
     date_text_readings,
     normalize_date_text,
     normalize_number_text,
+    normalize_unit_text,
 )
 
 
@@ -314,3 +315,60 @@ def test_a_two_digit_year_is_still_ambiguous_on_the_day_month_order() -> None:
 def test_an_invalid_date_order_is_a_programming_error() -> None:
     with pytest.raises(ValueError, match="date_order"):
         date_text_readings("2026-11-08", date_order="whatever")
+
+
+# --- 采购单位里不许有数字（2026-12-07，用户定的硬规则）----------------------
+#
+# ⚠️ 这条规则**刻意不写进 `CONTENT_PROMPT`**：同一招在同一个字段上试过一次实测
+# 失败（税码那次主模型照样把 `T/FN/N` 报进 `unit` 14 处），而改那个提示词要换掉
+# 整套被测配置的身份证。理由写在 `normalize_unit_text` 的 docstring 上。
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("lbs.", "lbs."),          # 干净的单位一个字符都不动，连那个点也留着
+        ("112.6 lbs.", "lbs."),    # 单据 #52 第 1 行：模型把数量塞进了单位格
+        ("37 lbs.", "lbs."),
+        ("112.6lbs", "lbs"),       # 没有空格也要剥
+        ("5LB BAG", "LB BAG"),
+        ("1/2 case", "case"),
+        ("箱", "箱"),
+        ("CS", "CS"),
+    ],
+)
+def test_a_purchase_unit_keeps_only_the_unit(raw: str, expected: str) -> None:
+    assert normalize_unit_text(raw).text == expected
+
+
+def test_stripping_digits_leaves_a_note_so_it_stays_visible() -> None:
+    """改动必须发生，但必须看得见——与 `fold_width` 同一条。"""
+    result = normalize_unit_text("112.6 lbs.")
+
+    assert result.ok
+    assert any("剥掉数字" in note for note in result.notes)
+
+
+def test_a_clean_unit_leaves_no_note_at_all() -> None:
+    assert normalize_unit_text("lbs.").notes == ()
+
+
+@pytest.mark.parametrize("raw", ["2", "4X30", "120", "1/2", "", "   "])
+def test_a_unit_cell_that_is_only_numbers_is_refused_rather_than_guessed(raw: str) -> None:
+    """剥完什么都不剩 = 模型把数量读进了单位格，**不是**「纸上没有单位」。
+
+    `4X30` 剥成 `X` 更危险——那是数字的残渣，照样当成单位填进去就是一个
+    看起来很确定的错值。
+    """
+    result = normalize_unit_text(raw)
+
+    assert result.text is None
+    assert result.problem
+
+
+def test_nothing_is_ever_added_only_removed() -> None:
+    """只删不改，所以它不可能编造出一个纸面上没有的单位。"""
+    for raw in ("112.6 lbs.", "5LB BAG", "1/2 case", "lbs."):
+        cleaned = normalize_unit_text(raw).text or ""
+        letters = [ch for ch in cleaned if ch.isalpha()]
+        assert letters == [ch for ch in raw if ch.isalpha()]

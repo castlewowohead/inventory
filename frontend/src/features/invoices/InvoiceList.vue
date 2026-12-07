@@ -12,8 +12,10 @@
  *    进来的」排队。「已完成」是翻历史：那时才需要按采购日期排、按时间范围找。
  */
 import { computed, nextTick, onMounted, onUnmounted, ref } from 'vue'
-import { errorMessage, exportSelectedInvoices, getInvoiceMonths, getInvoices, updateInvoice, voidInvoice, type Invoice, type InvoiceMonth } from '../../shared/api'
+import { deleteIntakeBatch, errorMessage, exportSelectedInvoices, getInvoiceMonths, getInvoices, getUnfinishedIntake, updateInvoice, voidInvoice, type Invoice, type InvoiceMonth, type IntakeBatch, type IntakeBatchFile } from '../../shared/api'
+import { formatLocalClock } from '../../shared/format'
 import { confirmLeave } from '../../shared/platform/leaveGuard'
+import { hasSeparateCameraEntry } from '../../shared/platform/filePicker'
 import { downloadAttachment } from '../../shared/platform/download'
 import DateFieldInput from './DateFieldInput.vue'
 import InvoiceIconPreview from './InvoiceIconPreview.vue'
@@ -21,9 +23,43 @@ import { invoiceIconKind } from './invoiceIcon'
 import SpreadsheetImport from './SpreadsheetImport.vue'
 import { isCalendarDay, rangeLabel, rangeQuery } from './invoiceRange'
 
-const emit = defineEmits<{ open: [id: number]; upload: [] }>()
+const emit = defineEmits<{
+  open: [id: number]; openBatch: [id: number]; openOrganize: [id: number]; upload: []; shoot: []
+}>()
+/**
+ * U08：能拍照的设备上，顶部的上传入口是「拍照」+「选择文件」两个并排的按钮。
+ * 判据与首页、批次页共用 `hasSeparateCameraEntry()`——那几处必须长得一样。
+ */
+const cameraEntry = ref(false)
 const selected = ref<'pending' | 'completed'>('pending')
 const items = ref<Invoice[]>([])
+/**
+ * U10：没做完的上传任务在「待处理」里是**文件夹卡片**，一次上传一张。
+ *
+ * U05 把 73 张纸换成一条横幅、U06 把清单搬去侧栏「接着整理」，两步都成立，但它们
+ * 把「没做完的东西」放在了两个地方：横幅在单据库，清单在另一个栏目。现在只有一个
+ * 地方——待处理里，纸和单据并排，但**粒度不同**：一张纸不单独出现，整整一次上传
+ * 任务才是一张卡。
+ *
+ * ⚠️ **文件夹是最小单位，不能在这一页往下拆。** 删一份文件要去它的上传页，删一页
+ * 要去整理页。这一页只给「整个任务都不要了」那一下——`docs/multifiles.md` 第 12 节
+ * 否掉的是「把 73 张纸铺进账目表」，不是「让它们找得回来」。
+ *
+ * ⚠️ 卡上的数是**这一批还没走完的项**（`unfinished_item_count`，含填表中），与
+ * 「还没开始填表」（`item_total`）不是同一个口径。横幅没了之后只剩前者，两个数
+ * 对不上的问题也就跟着没了。
+ */
+const batches = ref<IntakeBatch[]>([])
+const batchTotal = ref(0)
+const batchLimit = ref(20)
+/** 「加载更多任务」自己的忙与错，不把整个单据库换成一个错误页。 */
+const moreBusy = ref(false)
+const moreError = ref('')
+/** 「删除整个任务」：问一次，删完把结果留在卡片上方。 */
+const deleteAsk = ref<IntakeBatch | null>(null)
+const batchDeleting = ref(false)
+const batchDeleteError = ref('')
+const batchNotice = ref('')
 const months = ref<InvoiceMonth[]>([])
 const activeMonth = ref('')
 const total = ref(0)
@@ -92,7 +128,8 @@ const pageLabel = computed(() => total.value === 0
   ? '0 张'
   : `${offset.value + 1}–${Math.min(offset.value + items.value.length, total.value)} / ${total.value} 张`)
 const statusLabel: Record<Invoice['status'], string> = {
-  draft: '草稿', in_review: '审核中', ready_to_complete: '待完成', completed: '已完成', voided: '已作废'
+  draft: '草稿', in_review: '审核中', ready_to_complete: '待完成', completed: '已完成',
+  voided: '已作废', not_purchase: '不是进货单'
 }
 
 /**
@@ -165,9 +202,16 @@ async function load() {
   const queryKey = buildMonthQuery()
   if (queryKey !== groupQueryKey) { groupQueryKey = queryKey; groupIds.value = {} }
   try {
-    const [page, index] = await Promise.all([getInvoices(buildQuery()), getInvoiceMonths(buildMonthQuery())])
+    const [page, index, intake] = await Promise.all([
+      getInvoices(buildQuery()), getInvoiceMonths(buildMonthQuery()),
+      selected.value === 'pending' ? getUnfinishedIntake() : Promise.resolve(null),
+    ])
     if (sequence !== requestSequence) return
     items.value = page.items
+    batches.value = intake ? intake.batches : []
+    batchTotal.value = intake ? intake.batch_total : 0
+    batchLimit.value = intake ? intake.limit : 20
+    moreError.value = ''
     months.value = index.months
     activeMonth.value = page.items.length ? groupOf(page.items[0]!) : ''
     total.value = page.total
@@ -175,10 +219,142 @@ async function load() {
   } catch (error) {
     if (sequence !== requestSequence) return
     items.value = []
+    batches.value = []
+    batchTotal.value = 0
     months.value = []
     state.value = 'error'
     failure.value = errorMessage(error)
   }
+}
+
+// --- U10 文件夹卡片：一次上传任务一张 ----------------------------------------
+
+const failedFiles = (batch: IntakeBatch): IntakeBatchFile[] =>
+  batch.files.filter((file) => file.status === 'failed')
+
+/**
+ * 卡片的标题：一个文件就写它的名字，多个就写个数。
+ *
+ * ⚠️ 一份文件的名字比「1 个文件」有用得多——人找的是「那张 TangFa 的单」，不是
+ * 「那个有一个文件的任务」。十八个名字挤在一张卡上就谁也读不出来，所以多文件写数，
+ * 具体名单在它自己的上传页上。
+ */
+function batchLabel(batch: IntakeBatch): string {
+  if (!batch.files.length) return '还没有文件'
+  return batch.files.length === 1 ? batch.files[0]!.original_name : `${batch.files.length} 个文件`
+}
+
+/** 三种状态，失败压过另外两种：炸了的文件是这张卡最该先被看见的事。 */
+function batchStatusLabel(batch: IntakeBatch): string {
+  if (failedFiles(batch).length) return '有文件处理失败'
+  return batch.status === 'closed' ? '已收口' : '进行中'
+}
+
+function batchStatusKind(batch: IntakeBatch): string {
+  if (failedFiles(batch).length) return 'failed'
+  return batch.status === 'closed' ? 'closed' : 'open'
+}
+
+/** 「18 项 · 还剩 18 项 · 12-02 10:23 传入」 */
+function batchCountLine(batch: IntakeBatch): string {
+  const parts = [`${batch.item_count} 项`]
+  parts.push(batch.unfinished_item_count ? `还剩 ${batch.unfinished_item_count} 项` : '都已填完')
+  const clock = formatLocalClock(batch.created_at)
+  if (clock) parts.push(`${clock} 传入`)
+  return parts.join(' · ')
+}
+
+/**
+ * 这一批里**已经开始填表或已入库**的项数。
+ *
+ * 取的是每份文件上本来就有的 `handed_off_item_count`（上传页用它把「移除」暗下来），
+ * 所以对话框在点之前就知道这一批能不能删，不用再多发一次请求。
+ *
+ * ⚠️ **不为零就不给删**，只给一条「前往撤销」去整理页（2026-12-06 第四轮反馈）。
+ * 服务端那条路仍然是「删其余、留下已填表的」（U07 的 `delete_batch`），但半删出来的
+ * 东西要人再去单据那边收尾——与其删一半再写一段话解释剩下什么，不如先把人送到能
+ * 撤回填表的那一页。⚠️ 代价：服务端那条半删的分支从这个对话框**到不了了**，它仍由
+ * `smoke_update_u07.mjs` 直接打接口守着。
+ */
+const keptAhead = (batch: IntakeBatch): number =>
+  batch.files.reduce((sum, file) => sum + file.handed_off_item_count, 0)
+
+/** 「前往撤销」：去那一批的整理页，「撤回填表」就在那张卡片上。 */
+function goUndoBatch() {
+  const batch = deleteAsk.value
+  if (!batch) return
+  deleteAsk.value = null
+  batchDeleteError.value = ''
+  emit('openOrganize', batch.id)
+}
+
+/**
+ * 删完之后的那句话：「已删 17 项；1 项已经开始填表，它的草稿是单据 #46，要删去那张
+ * 单据上删」。
+ *
+ * ⚠️ 留下来的项**必须点名单据号**。说不出单据号，这一项就变成一个人再也找不回来
+ * 的东西——而它恰恰是唯一还连着采购记录的那一项。
+ */
+function deletedNotice(
+  id: number, result: Awaited<ReturnType<typeof deleteIntakeBatch>>
+): string {
+  const head = `#${id}：已删 ${result.removed_item_count} 项`
+    + (result.removed_file_count ? `、${result.removed_file_count} 份文件` : '')
+  if (!result.kept_items.length) return `${head}，这个任务已经删掉。`
+  const invoices = [...new Set(result.kept_items
+    .map((item) => item.invoice_id)
+    .filter((invoiceId): invoiceId is number => invoiceId !== null))]
+  const one = result.kept_items.length === 1
+  const named = invoices.length
+    ? `${one ? '它' : '它们'}的草稿是单据 ${invoices.map((invoiceId) => `#${invoiceId}`).join('、')}`
+    : `${one ? '它' : '它们'}还挂在草稿上`
+  return `${head}；${result.kept_items.length} 项已经开始填表，${named}，`
+    + `要删去${one ? '那' : '各自那'}张单据上删。`
+}
+
+function askDeleteBatch(batch: IntakeBatch) {
+  deleteAsk.value = batch
+  batchDeleteError.value = ''
+}
+
+function closeDeleteBatch() {
+  if (batchDeleting.value) return
+  deleteAsk.value = null
+  batchDeleteError.value = ''
+}
+
+async function confirmDeleteBatch() {
+  const batch = deleteAsk.value
+  if (!batch || batchDeleting.value) return
+  batchDeleting.value = true
+  batchDeleteError.value = ''
+  try {
+    const result = await deleteIntakeBatch(batch.id)
+    batchNotice.value = deletedNotice(batch.id, result)
+    deleteAsk.value = null
+    await load()
+  } catch (error) {
+    batchDeleteError.value = errorMessage(error)
+  } finally {
+    batchDeleting.value = false
+  }
+}
+
+/**
+ * 一页 20 个任务，剩下的按需取。⚠️ 不能只显示头 20 个就算完——「没做完的找不回来」
+ * 正是这一整套要修的那件事。
+ */
+async function loadMoreBatches() {
+  if (moreBusy.value) return
+  moreBusy.value = true
+  moreError.value = ''
+  try {
+    const page = await getUnfinishedIntake(batchLimit.value, batches.value.length)
+    const seen = new Set(batches.value.map((batch) => batch.id))
+    batches.value = [...batches.value, ...page.batches.filter((batch) => !seen.has(batch.id))]
+    batchTotal.value = page.batch_total
+  } catch (error) { moreError.value = errorMessage(error) }
+  finally { moreBusy.value = false }
 }
 
 async function jumpToMonth(month: InvoiceMonth) {
@@ -445,6 +621,7 @@ async function toggleImport() {
 }
 
 onMounted(() => {
+  cameraEntry.value = hasSeparateCameraEntry()
   void load()
   // #ifdef H5
   window.addEventListener('scroll', syncActiveMonth, { passive: true })
@@ -462,7 +639,12 @@ defineExpose({ refresh: load, showCompleted })
   <view class="list-layout">
     <view class="page-heading">
       <view><text class="eyebrow">WORKSPACE / 单据库</text><text class="page-title">单据库</text><text class="muted">查看待处理与已完成的采购单据</text></view>
-      <view class="heading-actions"><button class="ui-button secondary" :aria-expanded="importing" @click="toggleImport">{{ importing ? '收起表格' : '导入表格 / 导出清单' }}</button><button class="upload-primary" @click="emit('upload')"><text class="upload-primary-title">＋ 上传单据</text><text class="upload-primary-hint">拍照或选择文件</text></button></view>
+      <!-- U08：能拍照的设备上，「上传单据」拆成两个**并排**的按钮——大的「拍照」一下
+           直达相机，「选择文件」还是今天那条路（系统选择器）。点哪个都是**一次**点击，
+           都进同一个批次、同一张整理页；⚠️ 这不是恢复第 38 节撤掉的那个弹层。
+           桌面只显示一个「上传单据」，不多摆一个按不动的相机。
+           .upload-pair 在 540px 以下也保持一行，「并排」在手机上才算成立。 -->
+      <view class="heading-actions"><button class="ui-button secondary" :aria-expanded="importing" @click="toggleImport">{{ importing ? '收起表格' : '导入表格 / 导出清单' }}</button><view v-if="cameraEntry" class="upload-pair"><button class="upload-primary" @click="emit('shoot')"><text class="upload-primary-title">＋ 拍照</text><text class="upload-primary-hint">直接开相机，拍完接着拍</text></button><button class="ui-button secondary upload-files" @click="emit('upload')">选择文件</button></view><button v-else class="upload-primary" @click="emit('upload')"><text class="upload-primary-title">＋ 上传单据</text><text class="upload-primary-hint">拍照或选择文件</text></button></view>
     </view>
 
     <SpreadsheetImport v-if="importing" @created="uploaded" @open-existing="uploaded" @select-export="beginExport" @close="importing = false" />
@@ -506,16 +688,67 @@ defineExpose({ refresh: load, showCompleted })
       <text class="muted range-note">按单据上的采购日期筛，不是录入时间。留空一端表示那一端不限。</text>
     </view>
 
+    <view v-if="batchNotice" class="ui-card batch-notice" role="status" aria-live="polite">
+      <text>{{ batchNotice }}</text>
+      <button class="ui-button secondary small" @click="batchNotice = ''">知道了</button>
+    </view>
+
+    <!-- U10：没做完的上传任务是**文件夹卡片**，一次上传一张，与下面的单据并排在
+         「待处理」里。粒度不同是故意的：纸不单独出现，整个任务才出现一次。
+         这一页只删整个任务——删一份文件去它的上传页，删一页去整理页。 -->
+    <view v-if="state === 'ready' && selected === 'pending' && batches.length" class="intake-folders">
+      <view class="folders-heading">
+        <text class="folders-title">还没整理完的上传任务 · {{ batchTotal }}</text>
+        <text class="muted folders-hint">一次上传是一个文件夹；点开进它的文件页</text>
+      </view>
+      <view class="icon-grid" aria-label="还没整理完的上传任务">
+        <view v-for="batch in batches" :key="`batch-${batch.id}`" class="ui-card icon-card icon-folder" :data-batch-id="batch.id">
+          <view class="icon-heading">
+            <text class="card-tag" :class="`folder-${batchStatusKind(batch)}`">{{ batchStatusLabel(batch) }}</text>
+            <text class="icon-date">#{{ batch.id }}</text>
+          </view>
+          <button class="icon-open" :aria-label="`打开上传任务 ${batchLabel(batch)}`" @click="emit('openBatch', batch.id)">
+            <view class="document folder-face">
+              <view class="document-top"><text>文件夹</text></view>
+              <view class="document-window folder-window">
+                <text class="folder-count">{{ batch.item_count }}</text>
+                <text class="folder-count-unit">项内容</text>
+                <text class="folder-files">{{ batch.files.length }} 份文件</text>
+              </view>
+            </view>
+          </button>
+          <view class="icon-details">
+            <text class="icon-title" :title="batchLabel(batch)">{{ batchLabel(batch) }}</text>
+            <text class="icon-subtitle" :title="batchCountLine(batch)">{{ batchCountLine(batch) }}</text>
+            <text v-for="file in failedFiles(batch)" :key="`failed-${file.id}`" class="card-error" role="alert">
+              {{ file.original_name }}：{{ file.error ? file.error.message : '处理失败' }}
+            </text>
+            <view class="icon-actions">
+              <button @click="emit('openBatch', batch.id)">打开任务</button>
+              <!-- 「要扔的是一整个任务」那一层只在这里；一份文件在上传页，几页在整理页。 -->
+              <button class="danger" @click="askDeleteBatch(batch)">删除整个任务</button>
+            </view>
+          </view>
+        </view>
+      </view>
+      <view v-if="batches.length < batchTotal" class="folders-more">
+        <button class="ui-button secondary small" :disabled="moreBusy" @click="loadMoreBatches">
+          {{ moreBusy ? '正在加载…' : `加载更多任务（共 ${batchTotal} 个）` }}
+        </button>
+        <text v-if="moreError" class="card-error" role="alert">{{ moreError }}</text>
+      </view>
+    </view>
+
     <view v-if="state === 'loading'" class="state-card" role="status" aria-live="polite">正在加载单据…</view>
     <view v-else-if="state === 'error'" class="state-card" role="alert"><text>单据加载失败：{{ failure }}</text><button class="ui-button secondary" @click="load">重试</button></view>
-    <view v-else-if="items.length === 0" class="state-card" role="status">
+    <view v-else-if="items.length === 0 && (selected === 'completed' || !batches.length)" class="state-card" role="status">
       <text v-if="showFilters && rangeActive">{{ rangeText }}没有已完成单据。</text>
       <text v-else>{{ selected === 'pending' ? '暂无待处理单据' : '暂无已完成单据' }}</text>
       <button v-if="showFilters && rangeActive" class="ui-button secondary" @click="clearRange">看全部</button>
       <button v-else-if="selected === 'pending'" class="ui-button" @click="emit('upload')">上传单据</button>
       <text v-else-if="selected === 'completed'" class="muted">完成审核的单据会显示在这里。</text>
     </view>
-    <view v-else class="month-layout" :class="{ 'has-month-rail': months.length > 0 }" :aria-label="bySource ? '按采购商家排列的单据' : '按月份排列的单据'">
+    <view v-else-if="items.length" class="month-layout" :class="{ 'has-month-rail': months.length > 0 }" :aria-label="bySource ? '按采购商家排列的单据' : '按月份排列的单据'">
       <view class="month-stream">
       <view v-for="(group, index) in pageMonths" :id="`invoice-group-${index}`" :key="group.key" class="month-section" :data-month-key="group.key">
         <!-- 分段标题旁的「全选」：勾的是**整段**，不只是这一页（2026-12-02 反馈）。
@@ -575,11 +808,64 @@ defineExpose({ refresh: load, showCompleted })
       <text>{{ pageLabel }}</text>
       <view class="page-actions"><button class="ui-button secondary" :disabled="offset === 0" @click="changePage(-1)">上一页</button><button class="ui-button secondary" :disabled="offset + items.length >= total" @click="changePage(1)">下一页</button></view>
     </view>
+
+    <!-- 删除不可撤销，所以它问一次；⚠️ 有在填的流程时这里**不给删**，只给一条
+         去撤销的路（见 `keptAhead` 上的说明）。 -->
+    <view v-if="deleteAsk" class="overlay" @click.self="closeDeleteBatch">
+      <view class="ui-card sheet" role="dialog" aria-modal="true" aria-label="删除整个任务">
+        <text class="sheet-title">删除整个上传任务 #{{ deleteAsk.id }}？</text>
+        <text class="muted">{{ batchLabel(deleteAsk) }} · {{ deleteAsk.item_count }} 项</text>
+        <text class="sheet-text">删除任务会清空所有已上传的文件，是否确认删除？</text>
+        <text v-if="keptAhead(deleteAsk)" class="conflict-text">
+          有在进行中的流程，无法删除，是否前往撤销任务
+        </text>
+        <text v-if="batchDeleteError" class="conflict-text" role="alert">{{ batchDeleteError }}</text>
+        <view class="sheet-actions">
+          <button v-if="keptAhead(deleteAsk)" class="ui-button" @click="goUndoBatch">前往撤销</button>
+          <button v-else class="ui-button danger" :disabled="batchDeleting" @click="confirmDeleteBatch">
+            {{ batchDeleting ? '正在删除…' : '确认删除' }}
+          </button>
+          <button class="ui-button secondary" :disabled="batchDeleting" @click="closeDeleteBatch">取消</button>
+        </view>
+      </view>
+    </view>
   </view>
 </template>
 
 <style scoped>
 .list-layout { display: flex; flex-direction: column; gap: 18px; }
+/* U10：文件夹是第四种卡片样式，与 pdf / 表格 / 照片同一套尺寸，只换颜色和缺角。 */
+.intake-folders { display: flex; flex-direction: column; gap: 10px; }
+.folders-heading { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; }
+.folders-title { color: var(--ink); font-size: 15px; font-weight: 700; }
+.folders-hint { font-size: 13px; }
+.folders-more { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; }
+.batch-notice { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; padding: 12px 16px; border-color: var(--green); background: #f3f8f3; color: var(--ink); font-size: 14px; line-height: 1.6; }
+.batch-notice > text { flex: 1 1 240px; min-width: 0; }
+.batch-notice .small { flex: none; min-height: 36px; padding: 6px 12px; font-size: 13px; }
+.icon-card.icon-folder { --type-color: #b6811f; border-radius: 4px 11px 11px 11px; background: #fffbf1; }
+/* 左上角那个凸起的页签：文件夹之所以一眼看出来不是一张纸。 */
+.icon-card.icon-folder::before { content: ''; position: absolute; top: 0; left: 0; width: 92px; height: 9px; background: var(--type-color); border-radius: 0 7px 0 0; }
+/* 与 InvoiceIconPreview 的 `.document` 同尺寸：文件夹与纸在一个网格里要齐。 */
+.folder-face { height: 324px; overflow: hidden; box-sizing: border-box; }
+.folder-face .document-top { height: 30px; display: flex; align-items: center; color: inherit; font-size: 12px; font-weight: 750; letter-spacing: .06em; }
+.folder-window { height: calc(100% - 30px); display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px; overflow: hidden; border: 1px dashed #e0cb97; border-radius: 5px; background: #fffdf7; }
+.ui-button.small { min-height: 38px; padding: 6px 14px; font-size: 13px; }
+.folder-count { color: var(--type-color); font-size: 40px; font-weight: 750; line-height: 1.1; }
+.folder-count-unit { color: var(--type-color); font-size: 13px; font-weight: 650; }
+.folder-files { margin-top: 8px; color: var(--muted); font-size: 12px; }
+.card-tag.folder-open { color: var(--green); background: #e8f3ec; }
+.card-tag.folder-closed { color: var(--muted); background: #eef0ed; }
+.card-tag.folder-failed { color: var(--error); background: #fdeeeb; }
+.overlay { position: fixed; inset: 0; z-index: 20; display: flex; align-items: center; justify-content: center; padding: 16px; background: var(--dialog-scrim); }
+.sheet { width: min(100%, 420px); max-height: 86vh; overflow-y: auto; display: flex; flex-direction: column; gap: 10px; padding: 20px; }
+.sheet-title { color: var(--ink); font-size: 16px; font-weight: 700; overflow-wrap: anywhere; }
+/* 问句是黑字：它是要人回答的那一句，不是背景说明。 */
+.sheet-text { color: var(--ink); font-size: 14px; line-height: 1.6; }
+.sheet-actions { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 4px; }
+.conflict-text { color: var(--error); font-size: 14px; line-height: 1.6; }
+.ui-button.danger { border-color: var(--error); background: var(--error); color: #fff; }
+.ui-button.danger:active { background: #812f25; }
 .page-heading { display: flex; align-items: end; justify-content: space-between; gap: 16px; }
 .heading-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 .upload-primary { display: flex; flex-direction: column; justify-content: center; align-items: flex-start; gap: 3px; min-width: 240px; min-height: 82px; margin: 0; padding: 10px 22px; border: 0; border-radius: 10px; background: var(--green); color: #fff; text-align: left; cursor: pointer; box-shadow: 0 5px 14px #176b4b30; }
@@ -587,6 +873,10 @@ defineExpose({ refresh: load, showCompleted })
 .upload-primary:hover, .upload-primary:focus-visible { filter: brightness(1.08); }
 .upload-primary-title { font-size: 22px; font-weight: 750; }
 .upload-primary-hint { font-size: 12px; opacity: .87; }
+/* U08：相机与文件两个按钮一行并排，相机那个占宽一些——它是「大的」那一个。 */
+.upload-pair { display: flex; align-items: stretch; gap: 8px; }
+.upload-pair .upload-primary { flex: 1.7 1 0; min-width: 0; }
+.upload-pair .upload-files { flex: 1 1 0; min-width: 0; margin: 0; }
 .page-title { display: block; margin: 8px 0 6px; font-size: 30px; font-weight: 700; }
 .tabs { display: flex; gap: 24px; border-bottom: 1px solid var(--line); }
 .tabs button { min-height: 44px; margin: 0; padding: 8px 4px; border: 0; border-bottom: 3px solid transparent; border-radius: 0; background: transparent; color: var(--muted); font-size: 15px; cursor: pointer; }
@@ -673,7 +963,9 @@ defineExpose({ refresh: load, showCompleted })
 .pagination { display: flex; align-items: center; justify-content: space-between; gap: 12px; color: var(--muted); font-size: 14px; }
 .page-actions { display: flex; gap: 8px; }
 .page-actions .ui-button { min-width: 84px; }
-@media (max-width: 899px) { .page-heading { align-items: start; flex-direction: column; }.heading-actions { width: 100%; }.heading-actions .ui-button { flex: 1; padding: 8px; font-size: 12px; }.upload-primary { flex: 1; }.page-title { font-size: 26px; } }
-@media (max-width: 540px) { .heading-actions { flex-direction: column-reverse; }.upload-primary { width: 100%; min-height: 76px; }.heading-actions .ui-button { flex: none; } }
-@media (max-width: 540px) { .month-layout.has-month-rail { grid-template-columns: minmax(0, 1fr) 42px; column-gap: 8px; }.month-rail { top: 72px; }.month-tick { width: 38px; }.tick-label { display: none; }.icon-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }.icon-card { padding: 8px; }.icon-heading { flex-wrap: wrap; }.icon-date { font-size: 15px; }.icon-actions button { padding: 4px; }.icon-open :deep(.document) { height: 190px; } }
+@media (max-width: 899px) { .page-heading { align-items: start; flex-direction: column; }.heading-actions { width: 100%; }.heading-actions .ui-button { flex: 1; padding: 8px; font-size: 12px; }.upload-primary { flex: 1; }.upload-pair { flex: 1; }.page-title { font-size: 26px; } }
+@media (max-width: 540px) { .heading-actions { flex-direction: column-reverse; }.upload-primary { width: 100%; min-height: 76px; }.heading-actions .ui-button { flex: none; }
+  /* 窄屏上那一列是 column-reverse，所以「拍照」在最上面；这一对自己仍是一行。 */
+  .upload-pair { width: 100%; }.upload-pair .upload-primary { width: auto; }.upload-pair .upload-files { flex: 1 1 0; padding: 8px; font-size: 12px; } }
+@media (max-width: 540px) { .month-layout.has-month-rail { grid-template-columns: minmax(0, 1fr) 42px; column-gap: 8px; }.month-rail { top: 72px; }.month-tick { width: 38px; }.tick-label { display: none; }.icon-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }.icon-card { padding: 8px; }.icon-heading { flex-wrap: wrap; }.icon-date { font-size: 15px; }.icon-actions button { padding: 4px; }.icon-open :deep(.document) { height: 190px; }.folder-face { height: 190px; }.folder-count { font-size: 30px; } }
 </style>

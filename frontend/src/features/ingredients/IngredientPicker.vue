@@ -4,7 +4,7 @@ import { errorMessage, getFoodItems, getFoodItemSuggestions } from '../../shared
 import type { CategoryRef, FoodItem, FoodItemSuggestion, FoodItemSuggestions } from '../../shared/api'
 
 const props = withDefaults(defineProps<{ initialQuery?: string; mode?: 'library' | 'suggest' }>(), { initialQuery: '', mode: 'library' })
-const emit = defineEmits<{ select: [id: number]; close: [] }>()
+const emit = defineEmits<{ select: [id: number, item: FoodItem]; close: [] }>()
 const query = ref(props.initialQuery)
 const appliedQuery = ref(props.initialQuery)
 const items = ref<FoodItem[]>([])
@@ -139,7 +139,7 @@ onUnmounted(() => {
               <text v-if="item.match_reason === 'merged_from'" class="merged-note">「{{ item.merged_from }}」这个旧叫法已经合并到「{{ item.food_item.name }}」。</text>
               <text class="muted">历史采购 {{ item.purchase_count ?? '—' }} 次 · 最近采购 {{ item.last_purchase_date ?? '—' }}</text>
             </view>
-            <button class="ui-button secondary" :aria-label="`选择 ${item.food_item.name}`" @click="emit('select', item.food_item.id)">选择</button>
+            <button class="ui-button secondary" :aria-label="`选择 ${item.food_item.name}`" @click="emit('select', item.food_item.id, item.food_item)">选择</button>
           </view>
         </view>
       </view>
@@ -151,7 +151,7 @@ onUnmounted(() => {
     <view v-else class="picker-results">
       <view v-for="item in items" :key="item.id" class="picker-row">
         <view class="picker-info"><text class="picker-name">{{ item.name }}</text><text v-if="item.name_zh" class="muted">{{ item.name_zh }}</text><text class="muted">{{ categoryDisplay(item.category) }} · {{ item.base_unit }}</text></view>
-        <button class="ui-button secondary" :aria-label="`选择 ${item.name}`" @click="emit('select', item.id)">选择</button>
+        <button class="ui-button secondary" :aria-label="`选择 ${item.name}`" @click="emit('select', item.id, item)">选择</button>
       </view>
       <button v-if="nextOffset < total" class="ui-button secondary more" :disabled="loadingMore" @click="loadMore">{{ loadingMore ? '正在加载…' : '加载更多' }}</button>
       <text v-if="errorText" class="error" role="alert">{{ errorText }}；可重试加载更多。</text>

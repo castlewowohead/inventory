@@ -8,7 +8,7 @@ import {
 import { formatBytes, formatLocalClock } from '../../shared/format'
 import { downloadAttachment } from '../../shared/platform/download'
 import {
-  isCancelledPick, pickIntakeFiles, pickPhotos, type PickedFile
+  hasSeparateCameraEntry, isCancelledPick, pickIntakeFiles, pickPhotos, type PickedFile
 } from '../../shared/platform/filePicker'
 import { registerLeaveGuard } from '../../shared/platform/leaveGuard'
 import { uploadOne, type UploadHandle } from '../../shared/platform/upload'
@@ -38,6 +38,13 @@ let poll: ReturnType<typeof setInterval> | null = null
 const tableItem = computed(() => queue.value.find((item) => item.key === tableKey.value) ?? null)
 const pendingCount = computed(() => queue.value.filter((item) => item.state === 'ready' || item.state === 'failed').length)
 const canUpload = computed(() => batch.value?.status === 'open')
+const canStartFilling = computed(() => !!batch.value?.files.length
+  && !running.value && tableKey.value === null && !removing.value)
+
+function startFilling() {
+  if (!canStartFilling.value || !batch.value) return
+  emit('organize', batch.value.id)
+}
 
 function checkFile(file: PickedFile): string | null {
   const ext = extensionOf(file.name)
@@ -58,7 +65,16 @@ function choose() {
   pickIntakeFiles().then((files) => { add(files); if (batch.value && !running.value && tableKey.value === null) void run() })
     .catch((reason) => { if (!isCancelledPick(reason)) error.value = errorMessage(reason) })
 }
-/** App has no file chooser yet; H5's system chooser already offers the camera. */
+/**
+ * 「再拍一张」与「继续选择文件」。
+ *
+ * U08：相机那个按钮**在 H5 上也渲染**（判据 `hasSeparateCameraEntry()`，与首页、
+ * 单据库顶部同一个）。导师那句「拍完一张接着拍下一张」就是它：`shootPhoto()` 本来
+ * 就落回批次页，相机按钮就在那儿，走的是同一条上传队列、同一个批次，没有第二套状态。
+ *
+ * App 仍然只有相机——它没有可用的混合文件选择器（`pickIntakeFiles` 在那里直接
+ * reject），所以「继续选择文件」在那边收起来。
+ */
 const canShoot = ref(false)
 const canChooseFiles = ref(true)
 function shoot() {
@@ -189,7 +205,10 @@ const stopGuard = registerLeaveGuard(
   () => { stopped = true; active?.abort(); queue.value = []; tableKey.value = null }
 )
 onMounted(() => {
+  canShoot.value = hasSeparateCameraEntry()
   // #ifndef H5
+  // App：相机是唯一跑得通的入口（`hasSeparateCameraEntry()` 在那里返回 false，
+  // 因为那边只有一个按钮可摆，不是两个并排）。
   canShoot.value = true
   canChooseFiles.value = false
   // #endif
@@ -200,31 +219,33 @@ onUnmounted(() => { stopped = true; stopGuard(); active?.abort(); if (poll) clea
 </script>
 
 <template>
-  <view class="ui-card batch-panel">
+  <view class="batch-page">
+    <!-- 返回键在这一页的**左上角**，不在卡片里面：它是「离开这一页」，与卡片里
+         那些「对这一批做点什么」不是同一类动作，摆在一起会被当成其中一个。 -->
+    <button class="ui-button ghost back-library" @click="emit('list')">返回单据库</button>
+    <view class="ui-card batch-panel">
     <!-- 同第 19 节：批次号是库里的主键，界面上回答不了任何问题（这里也从来
          没有「挑一个批次」这回事）。它留在 URL、接口和下面这个属性里。 -->
     <text class="title" :data-batch-id="batch ? batch.id : undefined">上传单据</text>
     <text class="muted">图片与 PDF 按页、CSV 与 XLSX 按行保存。上传后仍需整理和审核，才会进入采购历史。</text>
-    <button class="ui-button ghost back-list" @click="emit('list')">返回单据列表</button>
     <text v-if="loading" role="status">正在读取批次…</text>
     <view v-else-if="!batch" class="actions"><text>当前没有正在整理的批次。</text><button class="ui-button" @click="create">新建一批</button></view>
     <template v-else>
       <text v-if="!canUpload" class="muted">这个批次已结束，可回看文件；继续录入请新建一批。</text>
       <view class="actions">
-        <!-- 主按钮是「开始填表」（2026-11-24 反馈，第 22 节）：文件传完了之后，这一页上
+        <!-- 主按钮是「开始/继续填表」：文件传完了之后，这一页上
              要做的下一件事就是它；「继续选择文件」退成白色。App 的相机独占补充入口。
              原来那个名字「按日期和商家整理」
              说的是下一页叫什么，不是点它要干什么。
 
-             ⚠️ 2026-12-02 起它**自己就是「开始识别」**：进整理页时日期和商家已经在读，
-             整理页会罩一层「正在自动分类」。以前点完还要在整理页再找一次
-             「开始/继续识别」，而那一步本来就没有第二种选择。 -->
+             进整理页会自动读取未识别的日期和商家；中途离开后从这里继续也会续读。 -->
         <button v-if="canShoot" class="ui-button secondary" :disabled="!canUpload || running || tableKey !== null" @click="shoot">再拍一张</button>
         <button v-if="canChooseFiles" class="ui-button secondary" :disabled="!canUpload || running || tableKey !== null" @click="choose">继续选择文件</button>
-        <button class="ui-button" :disabled="running || tableKey !== null" @click="emit('organize', batch.id)">开始填表</button>
+        <button class="ui-button" :disabled="!canStartFilling" @click="startFilling">开始/继续填表</button>
         <button class="ui-button secondary" :disabled="processing" @click="refresh">刷新状态</button>
         <button v-if="batch.files.some(file => file.status === 'pending' || file.status === 'failed')" class="ui-button secondary" :disabled="processing" @click="process(true)">重试文件处理</button>
       </view>
+      <text v-if="batch.files.length === 0" class="muted">先上传至少一份文件，再开始/继续填表。</text>
       <text class="muted">可选 JPG、JPEG、PNG、HEIC、PDF、CSV、XLSX；单文件默认不超过 20 MB。服务端仍会最终校验。</text>
       <view v-if="batch.files.length" class="files saved">
         <text class="section-title">已保存的文件 · {{ batch.files.length }}</text>
@@ -269,6 +290,7 @@ onUnmounted(() => { stopped = true; stopGuard(); active?.abort(); if (poll) clea
         </view>
       </view>
     </view>
+    </view>
   </view>
 </template>
 
@@ -279,7 +301,9 @@ onUnmounted(() => { stopped = true; stopGuard(); active?.abort(); if (poll) clea
 .file-row { display:flex; justify-content:space-between; gap:12px; padding:12px; border:1px solid var(--line); border-radius:8px; }
 .file-row > view:first-child { min-width:0; display:flex; flex-direction:column; gap:4px; }.name { overflow-wrap:anywhere; }
 .error { color:var(--error); font-size:13px; }.progress { width:100%; height:8px; background:#e6ece7; border-radius:4px; overflow:hidden; }.progress view { height:100%; background:var(--green); }
-.back-list { align-self:flex-start; }
+.batch-page { display:flex; flex-direction:column; gap:10px; }
+/* 左上角，贴着内容区的左边：`ghost` 本来就没有边框，再去掉左内边距才真的对齐。 */
+.back-library { align-self:flex-start; padding-left:0; }
 .row-actions { display:flex; flex-wrap:wrap; align-items:center; gap:8px; }
 /* 红的：它真的会把这份文件的内容和分类删掉（第 16 节）。确认仍在对话框里问一次。 */
 .ui-button.danger { border-color:var(--error); background:var(--error); color:#fff; }

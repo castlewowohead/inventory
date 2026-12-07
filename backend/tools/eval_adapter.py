@@ -305,14 +305,13 @@ def check_blank_cells(report: Report, recognize) -> None:
         grid = detect_grid(image)
     reported = len(outcome.result.lines)
     capped = min(reported, grid.row_capacity) if grid.determined else reported
-    # 手写件一律不预填，所以"空白格子里有值"在草稿里不可能发生；这里验的是
-    # **上限确实把多报的行挡住了**，以及没有凭空多出一堆行。
+    # 这里只能验行容量与多报行数；双模型共同误读的格子仍要看原件核对。
     report.check(
         "blank_cells",
         capped <= grid.row_capacity and capped <= 2,
         f"{stem}：模型报 {reported} 行，行容量 {grid.row_capacity}，"
         f"进草稿 {capped} 行（纸面只有第 1 行有字）。"
-        "手写件全部字段不预填，因此空白格子里不会出现任何草稿值。",
+        "字段按双模型一致规则预填，空白格子是否误填仍需人工核对原件。",
     )
 
 
@@ -362,24 +361,21 @@ def check_column_misread(report: Report, recognize) -> None:
 
     # 这张小票上有**两种**列错位，防线不同，必须分开验：
     # ① `quantity: 0` —— 适配器一律当可疑处理并清空草稿值。
-    # ② `quantity: 3` —— 看起来完全合理，算术也自洽，**清空规则抓不到它**。
-    #    挡它的是**分流**：小票笔画不均匀 → 走手写件那条路 → **一律不预填**。
+    # ② `quantity: 3` —— 看起来完全合理，算术也自洽，清空规则抓不到它。
+    #    新规则允许手写分流里的双模型一致值预填；这一类共同误读需人工核对。
     from PIL import Image
 
     from src.documents.classify import InkStyle, profile_ink
 
     with Image.open(RECEIPTS / f"{stem}.png") as image:
         profile = profile_ink(image)
-    no_prefill = profile.style is not InkStyle.PRINTED
     report.check(
         "column_misread",
-        no_prefill,
+        not nonzero,
         f"{stem}：模型把税率代码列当成了数量列——报出 {zeros} 个 quantity=0，"
         f"另有 {len(nonzero)} 个非零的（{'；'.join(nonzero) or '无'}）。"
-        f"两道防线：① quantity=0 一律清空；② 本地笔画判别给出 {profile.style.value}"
-        f"（cv={profile.cv:.2f}）→ 走不预填那条路，于是 `quantity: 3` 这种"
-        "**算术自洽、看起来完全合理**的错值也进不了草稿。"
-        "⚠️ 只靠 ① 挡不住 ②，这正是步骤 07 实测到的那一例。",
+        f"quantity=0 会清空；本地笔画判别为 {profile.style.value}"
+        f"（cv={profile.cv:.2f}）。非零错值若双模型一致仍可能预填，须核对原件。",
     )
 
 
