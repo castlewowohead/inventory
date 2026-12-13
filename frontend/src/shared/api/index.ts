@@ -1,6 +1,6 @@
 import { apiRequest, apiRequestBinary, type BinaryResponse } from './request'
 import type {
-  Category, CategoryKind, ExtractionJob, Health, ItemList, Page, FoodItem, FoodItemIntake, FoodItemSuggestions, MergePlan, Invoice, InvoiceLine, MatchCandidate, Purchase, PriceUnits, PriceHistory, MonthlyPrices, WeeklyPrices, SourcePrices, PriceAlerts, AlertSettings, IntakeBatch, IntakeBatchFile, IntakeGroupPage, IntakeItem,
+  Category, CategoryKind, ExtractionJob, Health, ItemList, Page, FoodItem, FoodItemIntake, FoodItemSuggestions, MergePlan, Invoice, InvoiceLine, Purchase, PriceUnits, PriceHistory, MonthlyPrices, WeeklyPrices, SourcePrices, PriceAlerts, AlertSettings, IntakeBatch, IntakeBatchFile, IntakeGroupPage, IntakeItem,
   IntakeMoveResult, IntakeUnfinishedPage
   , PackDecision, PackSpecContext
 } from './types'
@@ -36,8 +36,6 @@ export interface FoodItemInput {
   name_zh: string | null
   specification: string | null
 }
-export const createFoodItem = (data: FoodItemInput) =>
-  apiRequest<FoodItem>('/api/food-items', { method: 'POST', data: { ...data } })
 export const updateFoodItem = (id: number, data: FoodItemInput) =>
   apiRequest<FoodItem>(`/api/food-items/${id}`, { method: 'PATCH', data: { ...data } })
 export const deleteFoodItem = (id: number) =>
@@ -349,11 +347,6 @@ function headerJson(value: string | undefined): unknown {
   }
 }
 
-/** Both candidate endpoints answer with `{"candidates": [...]}`. */
-export interface MatchCandidateList {
-  candidates: MatchCandidate[]
-}
-
 /**
  * The business fields of one draft line.
  *
@@ -400,29 +393,6 @@ export const updateInvoiceLine = (invoiceId: number, lineId: number, data: Invoi
 /** Delete a line. The backend allows this only for hand-added lines (`raw_fields` NULL). */
 export const deleteInvoiceLine = (invoiceId: number, lineId: number) =>
   apiRequest<{ status: string }>(`/api/invoices/${invoiceId}/lines/${lineId}`, { method: 'DELETE' })
-
-/**
- * "Which food item did this supplier description get confirmed to before?"
- *
- * Exact hit on the normalised description. ⚠️ Useless on handwriting: the
- * cross-model disagreement on Chinese product names was 96.0%, so the text
- * itself is near-certainly wrong there — that path uses `supplier-candidates`.
- */
-export const matchDescription = (description: string, source?: string | null) => {
-  const params = new URLSearchParams({ description })
-  if (source) params.set('source', source)
-  return apiRequest<MatchCandidateList>(`/api/invoices/match?${params.toString()}`)
-}
-
-/** What this supplier has been bought from before, most recently used first. */
-export const getSupplierCandidates = (invoiceId: number, source?: string | null) => {
-  const params = new URLSearchParams()
-  if (source) params.set('source', source)
-  const query = params.toString()
-  return apiRequest<MatchCandidateList>(
-    `/api/invoices/${invoiceId}/supplier-candidates${query ? `?${query}` : ''}`
-  )
-}
 
 // --- F08：逐行状态与入账 ---------------------------------------------------
 export interface ConfirmLineChoice {

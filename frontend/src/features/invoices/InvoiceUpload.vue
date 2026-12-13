@@ -41,7 +41,6 @@ const {
   add, remove, move, run, cancel, reset
 } = useUploadQueue()
 
-const manualOnly = ref(false)
 const notice = ref('')
 const outcome = ref<RunOutcome | null>(null)
 
@@ -53,7 +52,7 @@ const startLabel = computed(() => {
   const count = remainingCount.value
   if (doneCount.value > 0) return `继续上传剩下 ${count} 个`
   return props.mode === 'create'
-    ? (manualOnly.value ? `只保存 ${count} 个文件` : `上传 ${count} 个文件并识别`)
+    ? `上传 ${count} 个文件并识别`
     : `上传 ${count} 个文件`
 })
 const stateLabel: Record<ItemState, string> = {
@@ -78,12 +77,6 @@ const stopGuard = registerLeaveGuard(
   }
 )
 onUnmounted(() => stopGuard())
-
-/** uni's `switch` reports the new value in `event.detail.value`; the bundled type omits it. */
-function toggleManualOnly(event: unknown) {
-  const detail = (event as { detail?: { value?: unknown } }).detail
-  manualOnly.value = Boolean(detail?.value)
-}
 
 function take(files: PickedFile[]) {
   outcome.value = null
@@ -116,7 +109,7 @@ async function start() {
   notice.value = ''
   const result = await run({
     invoiceId: props.mode === 'append' ? props.invoiceId ?? null : invoiceId.value,
-    startExtractionWhenDone: props.mode === 'create' && !manualOnly.value
+    startExtractionWhenDone: props.mode === 'create'
   })
   outcome.value = result
   if (props.mode === 'append' && result.uploaded > 0) emit('stored')
@@ -174,11 +167,6 @@ onMounted(() => {
     </text>
     <text class="muted hint">这一入口把所选文件作为同一张单据的多页。不同单据和 CSV / XLSX 可使用混合文件整理；旧表格单独导入仍在单据列表。</text>
     <button v-if="props.mode === 'create'" class="ui-button ghost" :disabled="running" @click="emit('openBatch')">改用混合文件整理</button>
-
-    <view v-if="props.mode === 'create'" class="manual-toggle">
-      <switch :checked="manualOnly" :disabled="running" color="#176b4d" @change="toggleManualOnly" />
-      <text>只保存文件，手工录入（不启动识别）</text>
-    </view>
 
     <text v-if="notice" class="field-error" role="alert">{{ notice }}</text>
     <text v-if="hasHeic" class="history-note">
@@ -239,7 +227,6 @@ onMounted(() => {
 .section-title { font-size: 18px; font-weight: 650; }
 .entries { display: flex; flex-wrap: wrap; gap: 10px; }
 .hint { font-size: 13px; line-height: 1.5; }
-.manual-toggle { display: flex; align-items: center; gap: 10px; min-height: 44px; font-size: 14px; }
 .field-error { color: var(--error); font-size: 13px; line-height: 1.5; }
 .history-note { padding: 12px; border-radius: 6px; background: #fff5e9; color: #704007; font-size: 13px; line-height: 1.5; }
 .queue { display: flex; flex-direction: column; gap: 10px; }

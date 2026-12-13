@@ -3,7 +3,7 @@
  * its own. It lives inside 「单据库 · 待处理」 as folder cards, and opening one
  * goes straight to that batch's `batch` (upload) view.
  */
-export type WorkspaceView = 'home' | 'upload' | 'batch' | 'organize' | 'ledger' | 'invoices' | 'review' | 'ingredients'
+export type WorkspaceView = 'upload' | 'batch' | 'organize' | 'ledger' | 'invoices' | 'review' | 'ingredients'
 
 export interface WorkspaceLocation {
   view: WorkspaceView
@@ -48,8 +48,7 @@ export function readWorkspaceLocation(): WorkspaceLocation {
 export function writeWorkspaceLocation(location: WorkspaceLocation, replace = false): void {
   // #ifdef H5
   const next = new URL(window.location.href)
-  if (location.view === 'home') next.searchParams.delete('view')
-  else next.searchParams.set('view', location.view)
+  next.searchParams.set('view', location.view)
   if (location.view === 'review' && location.invoiceId !== null) {
     next.searchParams.set('invoice', String(location.invoiceId))
   } else {

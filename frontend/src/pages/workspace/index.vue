@@ -11,7 +11,7 @@ import PriceWorkspace from '../../features/prices/PriceWorkspace.vue'
 import { ApiError, errorMessage, getCategories, getCurrentIntakeBatch, getHealth, getIntakeBatch, reopenIntakeBatch } from '../../shared/api'
 import { confirmLeave, pendingLeaveReason, watchPageUnload } from '../../shared/platform/leaveGuard'
 import {
-  hasSeparateCameraEntry, isCameraCaptureAvailable, isCancelledPick, pickIntakeFiles,
+  isCameraCaptureAvailable, isCancelledPick, pickIntakeFiles,
   pickPhotos, type PickedFile
 } from '../../shared/platform/filePicker'
 import { countLocalPages } from '../../shared/platform/documentPreview'
@@ -29,7 +29,6 @@ const seenLedger = ref(location.value.view === 'ledger')
 watch(() => location.value.view, (view) => {
   if (view === 'organize') seenOrganize.value = true
   if (view === 'ledger') seenLedger.value = true
-  if (view === 'home') void readCurrentBatch()
 })
 const isReview = computed(() => location.value.view === 'review')
 const serviceState = ref<'checking' | 'ready' | 'error'>('checking')
@@ -57,11 +56,6 @@ const reviewOrigin = ref<'invoices' | 'organize' | 'ledger'>('invoices')
 const organizeAutoRecognize = ref(0)
 const uploadPickError = ref('')
 const batchOpenError = ref('')
-/**
- * U08：能拍照的设备上，上传入口是**两个并排的按钮**而不是一个。读一次就定下来，
- * 和批次页的「再拍一张」用的是同一个判据（`hasSeparateCameraEntry()`）。
- */
-const cameraEntry = ref(false)
 let stopHistory = () => {}
 let stopUnload = () => {}
 
@@ -375,7 +369,6 @@ onMounted(() => {
   boardRoutePending.value = location.value.view === 'organize' || location.value.view === 'ledger'
   stopHistory = onWorkspaceHistoryChange(() => { void syncHistory() })
   stopUnload = watchPageUnload()
-  cameraEntry.value = hasSeparateCameraEntry()
   void checkConnection()
   void readCurrentBatch()
   void verifyInitialBoard()
@@ -396,34 +389,16 @@ onUnmounted(() => { stopHistory(); stopUnload() })
     </view>
     <view class="main-area">
       <view class="content-wrap">
-        <view v-if="serviceState !== 'ready' || location.view === 'home' || !isReview" class="connection-line" role="status" aria-live="polite">
+        <view v-if="serviceState !== 'ready' || !isReview" class="connection-line" role="status" aria-live="polite">
           <text class="connection-dot" :class="serviceState" aria-hidden="true"></text>
           <text>{{ serviceText }}</text>
           <button v-if="serviceState === 'error'" class="retry" @click="checkConnection">重试</button>
         </view>
         <text v-if="serviceError" class="service-error" role="alert">{{ serviceError }}</text>
-        <text v-if="uploadPickError && location.view !== 'home'" class="upload-pick-error" role="alert">{{ uploadPickError }}</text>
+        <text v-if="uploadPickError" class="upload-pick-error" role="alert">{{ uploadPickError }}</text>
         <!-- U10：打不开那个任务（作废了、服务不通）要说在单据库这一页上，卡片就在下面。 -->
         <text v-if="batchOpenError" class="upload-pick-error" role="alert">{{ batchOpenError }}</text>
 
-        <view v-if="location.view === 'home'" class="home">
-          <text class="home-brand">Inventory</text>
-          <text class="home-subtitle">采购单据工作台</text>
-          <view class="home-actions">
-            <!-- U08：能拍照的设备上两个**并排**的按钮——相机直达相机、文件直达文件，
-                 谁都不先问一句。点哪个都是一次点击，都进同一个批次（第 11 节 ①）。
-                 桌面仍只有一个「上传单据」，不多摆一个按不动的相机。 -->
-            <view v-if="cameraEntry" class="home-pair">
-              <button class="home-action primary camera" @click="shootPhoto"><text class="home-action-title">拍照</text><text class="home-action-description">直接开相机，拍完接着拍下一张</text></button>
-              <button class="home-action" @click="openDocumentUpload"><text class="home-action-title">选择文件</text><text class="home-action-description">图片、PDF、CSV 或 XLSX</text></button>
-            </view>
-            <button v-else class="home-action primary" @click="openDocumentUpload"><text class="home-action-title">上传单据</text><text class="home-action-description">选择图片、PDF、CSV 或 XLSX；手机拍照后可继续上传</text></button>
-            <!-- U10：没做完的上传任务在单据库「待处理」里，不再单设一个入口。 -->
-            <button class="home-action" @click="navigate('invoices')"><text class="home-action-title">单据库</text><text class="home-action-description">待处理、已完成，还没整理完的上传任务也在这里</text></button>
-            <button class="home-action" @click="navigate('ingredients')"><text class="home-action-title">食材</text><text class="home-action-description">维护食材与查看价格</text></button>
-          </view>
-          <text v-if="uploadPickError" class="upload-pick-error" role="alert">{{ uploadPickError }}</text>
-        </view>
         <InvoiceUpload v-if="location.view === 'upload'" mode="create" :initial-files="uploadFiles" :auto-start="true" @uploaded="finishedUpload" @open-existing="finishedUpload" @open-batch="openBatchFromLegacy" @close="navigate('invoices')" />
         <IntakeBatchUpload v-if="location.view === 'batch'" :batch-id="location.batchId" :initial-files="batchFiles" @opened="batchOpened" @list="navigate('invoices')" @organize="openOrganize" />
         <view v-if="!boardRoutePending && (location.view === 'organize' || location.view === 'ledger')" class="intake-views">
@@ -465,18 +440,6 @@ onUnmounted(() => { stopHistory(); stopUnload() })
 
 .review-queue { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
 .review-queue .active { border-color: var(--green); color: var(--green); font-weight: 700; }
-.home { min-height: min(78vh, 720px); display: flex; flex-direction: column; align-items: center; justify-content: center; padding: 32px 0 80px; text-align: center; }
-.home-brand { color: var(--ink); font-size: clamp(36px, 6vw, 64px); font-weight: 750; }
-.home-subtitle { margin-top: 8px; color: var(--muted); font-size: 18px; }
-.home-actions { width: min(100%, 480px); display: flex; flex-direction: column; gap: 18px; margin-top: 50px; }
-.home-action { min-height: 110px; display: flex; flex-direction: column; align-items: flex-start; justify-content: center; gap: 8px; margin: 0; padding: 22px 28px; border: 1px solid var(--line); border-radius: 12px; background: #fff; color: var(--ink); text-align: left; cursor: pointer; }
-.home-action.primary { border-color: var(--green); background: var(--green); color: #fff; }
-/* 两个按钮一行并排；相机那个占宽一些，它是「大的」那一个。 */
-.home-pair { display: flex; gap: 14px; }
-.home-pair .home-action { flex: 1 1 0; min-width: 0; }
-.home-pair .home-action.camera { flex: 1.45 1 0; }
-.home-action-title { font-size: 22px; font-weight: 700; }
-.home-action-description { font-size: 13px; opacity: .8; }
 .upload-pick-error { margin-top: 20px; color: var(--error); font-size: 14px; }
 .connection-line { min-height: 28px; display: flex; align-items: center; justify-content: flex-end; gap: 8px; margin-bottom: 16px; color: var(--muted); font-size: 12px; }
 .connection-dot { width: 8px; height: 8px; flex: none; border-radius: 50%; background: #889c8e; }
@@ -494,7 +457,5 @@ onUnmounted(() => { stopHistory(); stopUnload() })
   .review-shell .content-wrap { padding: 12px 16px calc(92px + env(safe-area-inset-bottom)); }
   .connection-line { justify-content: flex-start; min-height: 24px; margin-bottom: 12px; }
   .service-error { margin: -4px 0 12px; text-align: left; }
-  .home { min-height: 75vh; padding: 20px 0 60px; }
-  .home-actions { margin-top: 32px; }
 }
 </style>
