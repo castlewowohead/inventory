@@ -1,11 +1,10 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, onMounted, onUnmounted, ref } from 'vue'
 import InvoiceList from '../../features/invoices/InvoiceList.vue'
 import InvoiceUpload from '../../features/invoices/InvoiceUpload.vue'
 import InvoiceDetail from '../../features/invoices/InvoiceDetail.vue'
 import IntakeBatchUpload from '../../features/invoices/IntakeBatchUpload.vue'
 import IntakeOrganizer from '../../features/invoices/IntakeOrganizer.vue'
-import IntakeLedger from '../../features/invoices/IntakeLedger.vue'
 import IngredientList from '../../features/ingredients/IngredientList.vue'
 import PriceWorkspace from '../../features/prices/PriceWorkspace.vue'
 import { ApiError, errorMessage, getCategories, getCurrentIntakeBatch, getHealth, getIntakeBatch, reopenIntakeBatch } from '../../shared/api'
@@ -16,6 +15,7 @@ import {
 } from '../../shared/platform/filePicker'
 import { countLocalPages } from '../../shared/platform/documentPreview'
 import {
+  legacyWorkspaceView,
   onWorkspaceHistoryChange,
   readWorkspaceLocation,
   writeWorkspaceLocation,
@@ -23,13 +23,7 @@ import {
 } from '../../shared/platform/workspaceNavigation'
 
 const location = ref<WorkspaceLocation>(readWorkspaceLocation())
-const boardRoutePending = ref(location.value.view === 'organize' || location.value.view === 'ledger')
-const seenOrganize = ref(location.value.view === 'organize')
-const seenLedger = ref(location.value.view === 'ledger')
-watch(() => location.value.view, (view) => {
-  if (view === 'organize') seenOrganize.value = true
-  if (view === 'ledger') seenLedger.value = true
-})
+const boardRoutePending = ref(location.value.view === 'organize')
 const isReview = computed(() => location.value.view === 'review')
 const serviceState = ref<'checking' | 'ready' | 'error'>('checking')
 const serviceText = ref('正在连接…')
@@ -38,15 +32,6 @@ const invoiceList = ref<{ refresh: () => Promise<void>; showCompleted: () => voi
 const uploadFiles = ref<PickedFile[]>([])
 const batchFiles = ref<PickedFile[]>([])
 const currentBatchId = ref<number | null>(null)
-const reviewQueue = ref<number[]>([])
-/**
- * Where the fill page was entered from while its source batch is still open.
- *
- * 第 11 节 ⑤: the whole batch should be finishable from the organizing board,
- * so a draft opened from it must not drop the user in the invoice database on
- * the way out.
- */
-const reviewOrigin = ref<'invoices' | 'organize' | 'ledger'>('invoices')
 /**
  * 上传页按一次「开始/继续填表」就加一，整理页据此自动开始识别（2026-12-02 反馈：
  * 那个按钮要做的事就是「开始识别」，不该让人进了整理页再点一次）。
@@ -78,11 +63,19 @@ function replaceClosedBoard() {
   void invoiceList.value?.refresh()
 }
 
+/**
+ * ⚠️ 旧链接 `?view=ledger&batch=N` 落在**同一批**的卡片整理页（财务表格
+ * 2026-12-13 下架）。批次已经结束的仍旧回单据库，走的还是 `replaceClosedBoard()`。
+ * 无论哪一种，URL 里的别名都用 replace 改写掉，后退不会再回到它。
+ */
 async function verifyInitialBoard() {
   const initial = location.value
-  if (initial.view !== 'organize' && initial.view !== 'ledger') return
+  if (initial.view !== 'organize') return
   const openId = await openBatchId(initial.batchId)
-  if (location.value === initial && openId === null) replaceClosedBoard()
+  if (location.value === initial) {
+    if (openId === null) replaceClosedBoard()
+    else if (legacyWorkspaceView()) writeWorkspaceLocation(initial, true)
+  }
   boardRoutePending.value = false
 }
 
@@ -181,7 +174,7 @@ async function openBatchFromLegacy() {
 function batchOpened(id: number) {
   currentBatchId.value = id
   const view = location.value.view
-  if ((view === 'batch' || view === 'organize' || view === 'ledger') && location.value.batchId !== id) {
+  if ((view === 'batch' || view === 'organize') && location.value.batchId !== id) {
     const next: WorkspaceLocation = { view, invoiceId: null, batchId: id }
     location.value = next
     writeWorkspaceLocation(next, true)
@@ -224,12 +217,6 @@ async function openUnfinishedBatch(id: number, view: 'batch' | 'organize' = 'bat
  */
 const undoInBatch = (id: number) => openUnfinishedBatch(id, 'organize')
 
-async function switchIntakeView(view: 'organize' | 'ledger') {
-  const batchId = await openBatchId(location.value.batchId ?? currentBatchId.value)
-  if (batchId === null) { go({ view: 'invoices', invoiceId: null }); return }
-  go({ view, invoiceId: null, batchId })
-}
-
 async function backToBatchUpload() {
   if (!await confirmLeave()) return
   go({ view: 'batch', invoiceId: null, batchId: currentBatchId.value })
@@ -257,22 +244,9 @@ async function selectIngredientTab(tab: 'catalog' | 'prices') {
   go({ view: 'ingredients', invoiceId: null, foodItemId: tab === 'prices' ? location.value.foodItemId : null, ingredientTab: tab })
 }
 
-async function openReview(id: number, origin: 'invoices' | 'organize' | 'ledger' = 'invoices') {
+/** 一次只开一张（2026-12-13：整批勾选填表那条路已撤下）。 */
+async function openReview(id: number) {
   if (!await confirmLeave()) return
-  reviewQueue.value = [id]
-  reviewOrigin.value = origin
-  go({ view: 'review', invoiceId: id })
-}
-
-async function openReviewSelection(ids: number[]) {
-  if (!ids.length || !await confirmLeave()) return
-  reviewQueue.value = ids
-  reviewOrigin.value = 'organize'
-  go({ view: 'review', invoiceId: ids[0] })
-}
-
-async function switchReview(id: number) {
-  if (location.value.invoiceId === id || !await confirmLeave()) return
   go({ view: 'review', invoiceId: id })
 }
 
@@ -280,7 +254,7 @@ async function backToInvoices(batchId: number | null) {
   if (!await confirmLeave()) return
   const openId = await openBatchId(batchId)
   if (openId !== null) {
-    go({ view: reviewOrigin.value === 'ledger' ? 'ledger' : 'organize', invoiceId: null, batchId: openId })
+    go({ view: 'organize', invoiceId: null, batchId: openId })
     return
   }
   go({ view: 'invoices', invoiceId: null })
@@ -288,23 +262,15 @@ async function backToInvoices(batchId: number | null) {
 }
 
 /**
- * 一张填完了。`batchId` 是**这张单据自己**的出处（`intake_sources`）。
- *
- * ⚠️ 不能只看 `reviewOrigin`：它是内存里的一个 ref，刷新一下就回到默认的
- * 「单据库」，从单据库点进来接着填的那一张也一样。于是填完一张就被丢回单据库，
- * 而第 11 节 ⑤ 说好的是整批在整理页里走完（2026-11-24 反馈，第 22 节）。
- * 批次是否仍开放以服务端状态为准；已经收口的批次回单据库。
+ * 一张填完了。`batchId` 是**这张单据自己**的出处（`intake_sources`），
+ * 不是内存里记着的「从哪儿进来的」：刷新一下那个 ref 就没了，于是填完一张
+ * 就被丢回单据库，而第 11 节 ⑤ 说好的是整批在整理页里走完（2026-11-24
+ * 反馈，第 22 节）。批次是否仍开放以服务端状态为准；已经收口的批次回单据库。
  */
 async function completedInvoice(batchId: number | null) {
-  const currentIndex = reviewQueue.value.indexOf(location.value.invoiceId ?? -1)
-  if (currentIndex >= 0 && currentIndex + 1 < reviewQueue.value.length) {
-    go({ view: 'review', invoiceId: reviewQueue.value[currentIndex + 1] })
-    return
-  }
-  reviewQueue.value = []
   const openId = await openBatchId(batchId)
   if (openId !== null) {
-    go({ view: reviewOrigin.value === 'ledger' ? 'ledger' : 'organize', invoiceId: null, batchId: openId })
+    go({ view: 'organize', invoiceId: null, batchId: openId })
     return
   }
   go({ view: 'invoices', invoiceId: null })
@@ -319,7 +285,6 @@ async function completedInvoice(batchId: number | null) {
  * 固定叫「接着整理」，终点是清单。
  */
 async function finishedOrganizing() {
-  reviewQueue.value = []
   batchFiles.value = []
   await readCurrentBatch()
   go({ view: 'invoices', invoiceId: null })
@@ -338,10 +303,12 @@ async function syncHistory() {
     writeWorkspaceLocation(current)
     return
   }
-  if ((next.view === 'organize' || next.view === 'ledger') && await openBatchId(next.batchId) === null) {
+  if (next.view === 'organize' && await openBatchId(next.batchId) === null) {
     replaceClosedBoard()
     return
   }
+  // 后退到一个旧的 `?view=ledger` 链接也要改写掉，否则再后退一次又回到它。
+  if (legacyWorkspaceView()) writeWorkspaceLocation(next, true)
   if (current.view === 'batch' && next.view !== 'batch') batchFiles.value = []
   location.value = next
   if (next.view === 'invoices') void invoiceList.value?.refresh()
@@ -366,7 +333,7 @@ async function checkConnection() {
 
 onMounted(() => {
   location.value = readWorkspaceLocation()
-  boardRoutePending.value = location.value.view === 'organize' || location.value.view === 'ledger'
+  boardRoutePending.value = location.value.view === 'organize'
   stopHistory = onWorkspaceHistoryChange(() => { void syncHistory() })
   stopUnload = watchPageUnload()
   void checkConnection()
@@ -384,7 +351,7 @@ onUnmounted(() => { stopHistory(); stopUnload() })
       <!-- U10：**侧栏没有「接着整理」了**。没做完的上传任务是单据库「待处理」里的
            文件夹卡片，上传页与整理页都从那张卡进去——「没做完的东西」只有一个地方
            找，而不是横幅在这儿、清单在那儿。 -->
-      <button class="sidebar-link" :class="{ active: location.view === 'invoices' || location.view === 'review' || location.view === 'upload' || location.view === 'batch' || location.view === 'organize' || location.view === 'ledger' }" :aria-current="location.view === 'invoices' ? 'page' : undefined" @click="navigate('invoices')">单据库</button>
+      <button class="sidebar-link" :class="{ active: location.view === 'invoices' || location.view === 'review' || location.view === 'upload' || location.view === 'batch' || location.view === 'organize' }" :aria-current="location.view === 'invoices' ? 'page' : undefined" @click="navigate('invoices')">单据库</button>
       <button class="sidebar-link" :class="{ active: location.view === 'ingredients' }" :aria-current="location.view === 'ingredients' ? 'page' : undefined" @click="navigate('ingredients')">食材</button>
     </view>
     <view class="main-area">
@@ -401,18 +368,8 @@ onUnmounted(() => { stopHistory(); stopUnload() })
 
         <InvoiceUpload v-if="location.view === 'upload'" mode="create" :initial-files="uploadFiles" :auto-start="true" @uploaded="finishedUpload" @open-existing="finishedUpload" @open-batch="openBatchFromLegacy" @close="navigate('invoices')" />
         <IntakeBatchUpload v-if="location.view === 'batch'" :batch-id="location.batchId" :initial-files="batchFiles" @opened="batchOpened" @list="navigate('invoices')" @organize="openOrganize" />
-        <view v-if="!boardRoutePending && (location.view === 'organize' || location.view === 'ledger')" class="intake-views">
-          <IntakeOrganizer v-if="seenOrganize" v-show="location.view === 'organize'" :active="location.view === 'organize'" :batch-id="location.batchId" :auto-recognize="organizeAutoRecognize" @opened="batchOpened" @upload="backToBatchUpload" @ledger="switchIntakeView('ledger')" @review="openReviewSelection" @finished="finishedOrganizing" />
-          <IntakeLedger v-if="seenLedger" v-show="location.view === 'ledger'" :active="location.view === 'ledger'" :batch-id="location.batchId" @opened="batchOpened" @upload="backToBatchUpload" @cards="switchIntakeView('organize')" @review="openReview($event, 'ledger')" />
-        </view>
+        <IntakeOrganizer v-if="!boardRoutePending && location.view === 'organize'" :active="true" :batch-id="location.batchId" :auto-recognize="organizeAutoRecognize" @opened="batchOpened" @upload="backToBatchUpload" @review="openReview" @finished="finishedOrganizing" />
         <InvoiceList v-show="location.view === 'invoices'" ref="invoiceList" @open="openReview" @open-batch="openUnfinishedBatch" @open-organize="undoInBatch" @upload="openDocumentUpload" @shoot="shootPhoto" />
-        <view v-if="location.view === 'review' && reviewQueue.length > 1" class="review-queue">
-          <text>本次选中 {{ reviewQueue.length }} 张单据，分别填表</text>
-          <button v-for="(id, index) in reviewQueue" :key="id" class="ui-button secondary"
-            :class="{ active: location.invoiceId === id }" @click="switchReview(id)">
-            第 {{ index + 1 }} 张 · 单据 #{{ id }}
-          </button>
-        </view>
         <InvoiceDetail v-if="location.view === 'review'" :invoice-id="location.invoiceId" @back="backToInvoices" @saved="invoiceList?.refresh()" @completed="completedInvoice" @open-existing="openReview" />
         <view v-if="location.view === 'ingredients'" class="ingredients-workspace">
           <IngredientList v-if="location.ingredientTab !== 'prices'" @open-prices="selectIngredientTab('prices')" />
@@ -438,8 +395,6 @@ onUnmounted(() => { stopHistory(); stopUnload() })
 .content-wrap { max-width: 1440px; margin: 0 auto; padding: 24px 32px 48px; }
 .review-shell .content-wrap { max-width: none; padding: 12px 20px 24px; }
 
-.review-queue { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
-.review-queue .active { border-color: var(--green); color: var(--green); font-weight: 700; }
 .upload-pick-error { margin-top: 20px; color: var(--error); font-size: 14px; }
 .connection-line { min-height: 28px; display: flex; align-items: center; justify-content: flex-end; gap: 8px; margin-bottom: 16px; color: var(--muted); font-size: 12px; }
 .connection-dot { width: 8px; height: 8px; flex: none; border-radius: 50%; background: #889c8e; }

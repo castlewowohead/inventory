@@ -398,33 +398,26 @@ try {
   // 「开始/继续填表」，原来写死的「点「开始/继续识别」」是上一轮漏改的。
   assert(findings.head_lines.length === 1 && findings.head_lines[0].includes('开始/继续填表'),
     `说明文字只留那一行：${JSON.stringify(findings.head_lines)}`)
-  await cdp.eval(`document.querySelector('.head .title-row .caret').click()`)
-  findings.view_menu = await waitUntil(async () => {
-    const items = await cdp.eval(`[...document.querySelectorAll('.head .view-menu button,.head .view-menu uni-button')]
-      .map((node) => node.innerText.trim())`)
-    return items.length ? { label: '▾', items } : null
-  }, 'the view menu opens')
-  assert(findings.view_menu.items.includes('财务表格形式'),
-    `标题旁的菜单里该有「财务表格形式」：${JSON.stringify(findings.view_menu)}`)
-  // 进去之后，回来的入口在同一个位置（③）。
-  await cdp.click('财务表格形式', `document.querySelector('.head .view-menu')`)
-  await waitUntil(async () => (await cdp.eval('location.search')).includes('view=ledger'), 'ledger view')
-  await waitUntil(() => cdp.eval(`!!document.querySelector('.ledger .heading .title-row .caret')`),
-    'the ledger heading')
-  const ledgerActions = await cdp.eval(`[...document.querySelectorAll(
-    '.ledger .heading .heading-actions button,.ledger .heading .heading-actions uni-button')]
-    .map((node) => node.innerText.trim())`)
-  await cdp.eval(`document.querySelector('.ledger .heading .title-row .caret').click()`)
-  findings.ledger_back = await waitUntil(async () => {
-    const items = await cdp.eval(`[...document.querySelectorAll('.ledger .view-menu button,.ledger .view-menu uni-button')]
-      .map((node) => node.innerText.trim())`)
-    return items.length ? { actions: ledgerActions, items } : null
-  }, 'the ledger view menu opens')
-  assert(findings.ledger_back.items.includes('卡片整理形式')
-    && !findings.ledger_back.actions.some((label) => label.includes('返回卡片整理')),
-    `回卡片整理的入口该在左上角标题旁：${JSON.stringify(findings.ledger_back)}`)
-  await cdp.click('卡片整理形式', `document.querySelector('.ledger .view-menu')`)
-  await waitUntil(async () => (await cdp.eval('location.search')).includes('view=organize'), 'back on the board')
+  // 2026-12-13：财务表格形式**下架**。标题旁边那个「▾」连同它唯一的去处一起去掉，
+  // 所以这里守的是「没有了」——菜单、按钮、整条路都不该再出现在整理页上。
+  findings.view_menu = await cdp.eval(`(() => {
+    const row = document.querySelector('.head .title-row')
+    return { caret: !!row.querySelector('.caret'), menu: !!document.querySelector('.head .view-menu'),
+      text: document.body.innerText.includes('财务表格') }
+  })()`)
+  assert(!findings.view_menu.caret && !findings.view_menu.menu && !findings.view_menu.text,
+    `整理页上不该再有「财务表格形式」：${JSON.stringify(findings.view_menu)}`)
+  // 旧链接 `?view=ledger&batch=N`：批次还开着就落到**同一批**的卡片整理页，
+  // 并且把别名从 URL 里换掉（收口批次回单据库那一条在本文件末尾另验）。
+  await cdp.go(`http://127.0.0.1:${WEB}/?view=ledger&batch=${batch.id}`)
+  findings.legacy_ledger = await waitUntil(async () => {
+    const search = await cdp.eval('location.search')
+    return search.includes('view=organize') ? { search,
+      title: await cdp.eval(`document.querySelector('.head .title')?.innerText.trim() ?? ''`) } : null
+  }, 'an open batch maps view=ledger onto its own board')
+  assert(findings.legacy_ledger.search.includes(`batch=${batch.id}`)
+    && findings.legacy_ledger.title === '按日期和商家整理',
+    `旧链接要落在同一批的卡片整理页：${JSON.stringify(findings.legacy_ledger)}`)
 
   // 勾选框：看得见的方框是 22px，点击区仍是 44px（第 13 节 ④）。
   findings.checkbox = await cdp.eval(`(() => {
@@ -563,7 +556,9 @@ try {
   await waitUntil(async () => !(await cdp.text()).includes('编辑中'), 'card back to 已确认')
   findings.withdrawn = { item_id: back.id, kept: '2026-06-03 / Smoke Market', draft: 404 }
 
-  // ⑥ 多选那条路：跨日期的勾选必须暗下来，并且悬停说得出原因。
+  // ⑥ 2026-12-13：组上那个「勾选多个文件填表」**下架**，填表一次只能一张。
+  //    这里守的是「组上没有那个按钮」，以及卡片上的「开始填表」仍是进填写页的那条路。
+  //    勾选本身留着（「移入所选」「修改商家」还要用），所以仍然勾两张来确认它没被牵连。
   const thirdPage = (await api(`/api/intake-batches/${batch.id}/items`)).data.items
     .find((item) => item.page_no === 3)
   await api(`/api/intake-batches/${batch.id}/moves`, json('POST', {
@@ -571,29 +566,37 @@ try {
     items: [{ id: thirdPage.id, version: thirdPage.version }],
     purchase_date: '2026-06-18', source_name: 'Smoke Market' }))
   await cdp.go(`http://127.0.0.1:${WEB}/?view=organize&batch=${batch.id}`)
-  await waitUntil(async () => (await cdp.text()).includes('勾选多个文件填表'), 'the renamed button')
+  await waitUntil(async () => (await cdp.text()).includes('开始填表'), 'the board with the cards')
   const pick = (page) => `([...document.querySelectorAll('[aria-label*="选中"]')]
     .find((node) => node.getAttribute('aria-label').includes('第 ${page} 页'))).click()`
   await cdp.eval(pick(1))
   await cdp.eval(pick(3))
   await waitUntil(async () => (await cdp.text()).includes('已选 2 项'), 'two cards across two days')
-  const readMultiButtons = () => cdp.eval(`[...document.querySelectorAll('button,uni-button')]
-    .filter((node) => node.innerText.trim() === '勾选多个文件填表')
-    .map((node) => ({ disabled: node.hasAttribute('disabled'), title: node.getAttribute('title') }))`)
-  findings.multi_blocked = await readMultiButtons()
-  assert(findings.multi_blocked.length >= 2, `两个日期各有一个按钮：${JSON.stringify(findings.multi_blocked)}`)
-  assert(findings.multi_blocked.every((button) => button.disabled
-    && button.title === '无法同时入库来自不同日期或者不同来源的文件。'),
-    `跨日期勾选要暗下来并说明原因：${JSON.stringify(findings.multi_blocked)}`)
+  findings.no_multi_handoff = await cdp.eval(`(() => {
+    const labels = [...document.querySelectorAll('.group .group-actions button,.group .group-actions uni-button')]
+      .map((node) => node.innerText.trim())
+    return { group_actions: [...new Set(labels)],
+      multi: labels.filter((label) => label.includes('多个')).length,
+      body: document.body.innerText.includes('勾选多个文件填表') }
+  })()`)
+  assert(findings.no_multi_handoff.multi === 0 && !findings.no_multi_handoff.body,
+    `组上不该再有「勾选多个文件填表」：${JSON.stringify(findings.no_multi_handoff)}`)
+  // 勾选没被牵连：「移入所选」仍然带着已选的张数。
+  assert(findings.no_multi_handoff.group_actions.some((label) => label.includes('移入所选（2）')),
+    `勾选要仍然喂给分组操作：${JSON.stringify(findings.no_multi_handoff)}`)
 
-  // 取消跨组的那一张，按钮回到可按，并且走的仍是多选这条路。
+  // 进填写页只剩卡片上的「开始填表」这一条路。
   await cdp.eval(pick(3))
   await waitUntil(async () => (await cdp.text()).includes('已选 1 项'), 'back to one card')
-  findings.multi_ready = (await readMultiButtons()).filter((button) => !button.disabled).length
-  assert(findings.multi_ready === 1, `只有那一组该可按：${JSON.stringify(await readMultiButtons())}`)
-  await cdp.eval(`[...document.querySelectorAll('button,uni-button')]
-    .find((node) => node.innerText.trim() === '勾选多个文件填表' && !node.hasAttribute('disabled')).click()`)
+  await cdp.eval(`([...document.querySelectorAll('button,uni-button')]
+    .find((node) => (node.getAttribute('aria-label') ?? '').startsWith('开始填写')
+      && (node.getAttribute('aria-label') ?? '').includes('第 1 页')
+      && !node.hasAttribute('disabled'))).click()`)
   await waitUntil(async () => (await cdp.eval('location.search')).includes('view=review'), 'new draft')
+  // 一次一张：没有「本次选中 N 张单据，分别填表」那条切换条。
+  // ⚠️ 不能只搜「本次选中」——填写页本来就写着「本次选中 1 页」，那说的是
+  //    这**一张**单据有几页，是另一回事。
+  assert(!(await cdp.text()).includes('张单据，分别填表'), '填写页不该再有多张切换条')
   const refilled = Number(await cdp.eval(`new URLSearchParams(location.search).get('invoice')`))
   findings.refilled_draft = refilled
 

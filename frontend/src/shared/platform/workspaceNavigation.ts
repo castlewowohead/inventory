@@ -3,7 +3,7 @@
  * its own. It lives inside 「单据库 · 待处理」 as folder cards, and opening one
  * goes straight to that batch's `batch` (upload) view.
  */
-export type WorkspaceView = 'upload' | 'batch' | 'organize' | 'ledger' | 'invoices' | 'review' | 'ingredients'
+export type WorkspaceView = 'upload' | 'batch' | 'organize' | 'invoices' | 'review' | 'ingredients'
 
 export interface WorkspaceLocation {
   view: WorkspaceView
@@ -15,13 +15,22 @@ export interface WorkspaceLocation {
 
 const fallback: WorkspaceLocation = { view: 'invoices', invoiceId: null, foodItemId: null }
 
-/** Keep browser history details outside business components. App back handling is a later adapter task. */
+/**
+ * Keep browser history details outside business components. App back handling is a later adapter task.
+ *
+ * ⚠️ 两个**旧链接别名**在这里落地，而不是在页面里：`view=prices` 是食材页的价格
+ * 页签，`view=ledger` 是 2026-12-13 下架的财务表格——它落到**同一批**的卡片整理页，
+ * `batch` 参数照旧带着。别名一律由调用方用 replace 改写掉（见 `legacyWorkspaceView`），
+ * 免得这条链接留在历史里，后退一次又回到一个已经没有的视图。
+ */
 export function readWorkspaceLocation(): WorkspaceLocation {
   // #ifdef H5
   const params = new URLSearchParams(window.location.search)
   const requested = params.get('view')
-  const view: WorkspaceView = requested === 'upload' || requested === 'batch' || requested === 'organize' || requested === 'ledger' || requested === 'ingredients' || requested === 'review' || requested === 'invoices' || requested === 'prices'
-    ? requested === 'prices' ? 'ingredients' : requested
+  const view: WorkspaceView = requested === 'upload' || requested === 'batch' || requested === 'organize' || requested === 'ingredients' || requested === 'review' || requested === 'invoices'
+    ? requested
+    : requested === 'prices' ? 'ingredients'
+    : requested === 'ledger' ? 'organize'
     : 'invoices'
   const rawId = params.get('invoice')
   const invoiceId = rawId && /^[1-9]\d*$/.test(rawId) && Number.isSafeInteger(Number(rawId))
@@ -37,12 +46,26 @@ export function readWorkspaceLocation(): WorkspaceLocation {
   return {
     view,
     invoiceId: view === 'review' ? invoiceId : null,
-    batchId: view === 'batch' || view === 'organize' || view === 'ledger' ? batchId : null,
+    batchId: view === 'batch' || view === 'organize' ? batchId : null,
     foodItemId: view === 'ingredients' ? foodItemId : null,
     ingredientTab: view === 'ingredients' && (requested === 'prices' || params.get('tab') === 'prices') ? 'prices' : 'catalog'
   }
   // #endif
   return fallback
+}
+
+/**
+ * Is the URL currently on a legacy alias (`view=prices`, `view=ledger`)?
+ *
+ * The caller rewrites it with `writeWorkspaceLocation(location, true)` once the
+ * destination is settled, so the alias never stays in the history.
+ */
+export function legacyWorkspaceView(): boolean {
+  // #ifdef H5
+  const requested = new URLSearchParams(window.location.search).get('view')
+  return requested === 'prices' || requested === 'ledger'
+  // #endif
+  return false
 }
 
 export function writeWorkspaceLocation(location: WorkspaceLocation, replace = false): void {
@@ -54,7 +77,7 @@ export function writeWorkspaceLocation(location: WorkspaceLocation, replace = fa
   } else {
     next.searchParams.delete('invoice')
   }
-  if ((location.view === 'batch' || location.view === 'organize' || location.view === 'ledger') && location.batchId) {
+  if ((location.view === 'batch' || location.view === 'organize') && location.batchId) {
     next.searchParams.set('batch', String(location.batchId))
   } else {
     next.searchParams.delete('batch')

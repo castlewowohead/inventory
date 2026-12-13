@@ -229,41 +229,45 @@ c.commit()`, db, JSON.stringify(items.map((item) => item.id))])
   await cdp.send('Page.navigate', { url: `http://127.0.0.1:5312/?view=organize&batch=${batch.id}` })
   await waitUntil(async () => (await cdp.eval('document.body.innerText')).includes('开始填表'), 'organizer reloaded')
 
-  // ⚠️ 组上的按钮 2026-11-24 改名为「勾选多个文件填表」（第 13 节 ⑥）；卡片上那个
-  //    「开始填表」是单张那条路，所以这里按整句匹配，不能用 includes('开始填表')。
-  // Select page one and verify that review cannot navigate to pages two or three.
+  // ⚠️ 2026-12-13：组上那个「勾选多个文件填表」下架了，填表只能从**卡片上**的
+  //    「开始填表」逐张进。所以这里按 aria-label 找到那一页自己的按钮，
+  //    别用 includes('开始填表')——那句话板上到处都是。
   const checkboxes = await cdp.eval(`[...document.querySelectorAll('[aria-label^="选中"]')]
     .filter(b=>b.getAttribute('aria-label').includes('three.pdf')).map(b=>b.getAttribute('aria-label'))`)
   assert(checkboxes.length >= 3, `expected three page checkboxes: ${JSON.stringify(checkboxes)}`)
-  await cdp.eval(`([...document.querySelectorAll('[aria-label^="选中"]')]
-    .find(b=>b.getAttribute('aria-label').includes('three.pdf'))).click()`)
-  await cdp.eval(`([...document.querySelectorAll('button,uni-button')]
-    .find(b=>b.innerText.trim()==='勾选多个文件填表' && !b.hasAttribute('disabled'))).click()`)
+  const startPage = (page) => `([...document.querySelectorAll('button,uni-button')]
+    .find(b=>(b.getAttribute('aria-label') ?? '').startsWith('开始填写')
+      && (b.getAttribute('aria-label') ?? '').includes('第 ${page} 页')
+      && !b.hasAttribute('disabled'))).click()`
+  const noGroupHandoff = await cdp.eval(`[...document.querySelectorAll('button,uni-button')]
+    .map(b=>b.innerText.trim()).filter(t=>t.includes('勾选多个文件填表'))`)
+  assert(noGroupHandoff.length === 0, `组上不该再有多选填表：${JSON.stringify(noGroupHandoff)}`)
+
+  // Open page one by itself and verify review cannot navigate to pages two or three.
+  await cdp.eval(startPage(1))
   await waitUntil(async () => (await cdp.eval('location.search')).includes('view=review'), 'review page')
   await waitUntil(async () => (await cdp.eval('document.body.innerText')).includes('本次选中 1 页'), 'one selected page')
   const controls = await cdp.eval(`(() => { const b=[...document.querySelectorAll('button,uni-button')];
     return {prev:b.find(x=>x.textContent==='上一页')?.hasAttribute('disabled'),
       next:b.find(x=>x.textContent==='下一页')?.hasAttribute('disabled'),
-      text:document.body.innerText.includes('第 1 页 · 共选 1 页')} })()`)
-  assert(controls.prev && controls.next && controls.text, `page restriction: ${JSON.stringify(controls)}`)
+      text:document.body.innerText.includes('第 1 页 · 共选 1 页'),
+      queue:document.body.innerText.includes('本次选中 2 张单据')} })()`)
+  assert(controls.prev && controls.next && controls.text && !controls.queue,
+    `page restriction: ${JSON.stringify(controls)}`)
 
+  // 第二张也从卡片进，每次只开一张；两张分别是两份单据。
   await cdp.send('Page.navigate', { url: `http://127.0.0.1:5312/?view=organize&batch=${batch.id}` })
   await waitUntil(async () => (await cdp.eval('document.body.innerText')).includes('开始填表'), 'organizer again')
-  await cdp.eval(`[...document.querySelectorAll('[aria-label^="选中"]')]
-    .filter(b=>b.getAttribute('aria-label').includes('three.pdf')
-      && (b.getAttribute('aria-label').includes('第 2 页') || b.getAttribute('aria-label').includes('第 3 页')))
-    .forEach(b=>b.click())`)
-  await waitUntil(async () => (await cdp.eval('document.body.innerText')).includes('已选 2 项'), 'two selected')
-  await cdp.eval(`([...document.querySelectorAll('button,uni-button')]
-    .find(b=>b.innerText.trim()==='勾选多个文件填表' && !b.hasAttribute('disabled'))).click()`)
-  await waitUntil(async () => (await cdp.eval('document.body.innerText')).includes('本次选中 2 张单据'), 'two draft tabs')
-  assert((await cdp.eval('document.body.innerText')).includes('本次选中 1 页'), 'first draft shows one page')
-  await cdp.eval(`([...document.querySelectorAll('button,uni-button')].find(b=>b.textContent.includes('第 2 张 · 单据'))).click()`)
+  await cdp.eval(startPage(3))
+  await waitUntil(async () => (await cdp.eval('location.search')).includes('view=review'), 'second draft')
   await waitUntil(async () => (await cdp.eval('document.body.innerText')).includes('第 3 页 · 共选 1 页'),
     'second draft restricted to page three')
+  const secondInvoice = Number(await cdp.eval(`new URLSearchParams(location.search).get('invoice')`))
+  assert(Number.isSafeInteger(secondInvoice) && secondInvoice > 0,
+    `second draft should have its own invoice: ${secondInvoice}`)
   console.log(JSON.stringify({ passed: true, batch_id: batch.id, selected_page: 1,
     page_controls: controls, date_created_and_deleted: '2026-06-10',
-    dragged_to_pending: draggedId, distinct_invoices: 2 }))
+    dragged_to_pending: draggedId, second_invoice: secondInvoice }))
 } finally {
   cdp?.socket.close()
   if (server) await new Promise((resolve) => server.close(resolve))

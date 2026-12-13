@@ -64,8 +64,12 @@ import {
  * 上传页和整理页之间来回走好几趟，布尔说不出「这是新的一次请求」。
  */
 const props = withDefaults(defineProps<{ batchId?: number | null; active?: boolean; autoRecognize?: number }>(), { batchId: null, active: true, autoRecognize: 0 })
+/**
+ * 2026-12-13：`review` 只送**一张**单据。整批勾选一次填好几张那条路已经撤下，
+ * 填表一次只开一张（卡片上的「开始填表」）。
+ */
 const emit = defineEmits<{
-  upload: []; ledger: []; opened: [id: number]; review: [invoiceIds: number[]]; finished: []
+  upload: []; opened: [id: number]; review: [invoiceId: number]; finished: []
 }>()
 
 /** How many cards one page of a bucket holds. 加载更多 asks for the next page. */
@@ -203,8 +207,6 @@ const newDate = ref('')
 const dateBusy = ref(false)
 const dateToDelete = ref<string | null>(null)
 const narrow = ref(isNarrowViewport())
-/** 标题旁边那个「▾」展开的显示形式菜单（卡片整理 / 财务表格）。 */
-const viewMenu = ref(false)
 /**
  * 这一批还有几项识别失败——**只为了决定「重试识别失败项」要不要出现**。
  *
@@ -958,24 +960,6 @@ function moveSelected(zone: DropZone) {
 // --- 送入审核（M08 的命令，闭环的下一步） -----------------------------------
 
 /**
- * The selected contents currently displayed in this suggested or edited group.
- *
- * Handing off takes **what the user picked**, not the group: one group can hold
- * several real invoices, so the page must not decide where one invoice ends.
- */
-function selectedIn(target: BoardTarget): IntakeItem[] {
-  const ids = new Set((buckets.value[bucketKey(target)]?.items ?? []).map((item) => item.id))
-  return selection.value.filter((item) => ids.has(item.id))
-}
-
-function handoffBlocked(target: BoardTarget): string {
-  if (!selection.value.length) return '先勾选要一起填表的文件；只填一份的话，点那张卡片上的「开始填表」。'
-  // 用户的原话（2026-11-24）：这正是按钮暗下来时鼠标悬停要看到的那句。
-  if (selection.value.length !== selectedIn(target).length) return '无法同时入库来自不同日期或者不同来源的文件。'
-  return handoffProblem(selectedIn(target), true)
-}
-
-/**
  * Why this one card cannot start a form by itself, or `''`.
  *
  * 单张不看别处的勾选：它要的只是这张卡片**当前所在的组**已经有日期和商家。
@@ -988,32 +972,30 @@ function startProblem(item: IntakeItem, purchaseDate: string | null, sourceName:
   return handoffProblem([item], true)
 }
 
-/** 卡片上的「开始填表」：只送这一张，不动用户已经勾上的其它内容。 */
-function startOne(item: IntakeItem, purchaseDate: string | null, sourceName: string | null) {
-  void handOff({ purchaseDate, sourceName }, [item], startProblem(item, purchaseDate, sourceName))
-}
-
-async function handOff(target: BoardTarget, picked?: IntakeItem[], blocked?: string) {
+/**
+ * 卡片上的「开始填表」：**唯一**一条进填写页的路（2026-12-13）。
+ * 只送这一张，不动用户已经勾上的其它内容。
+ */
+async function startOne(item: IntakeItem, purchaseDate: string | null, sourceName: string | null) {
   if (!batch.value || handing.value || moving.value) return
-  const items = picked ?? selectedIn(target)
-  const problem = blocked ?? handoffBlocked(target)
+  const problem = startProblem(item, purchaseDate, sourceName)
   if (problem) { conflict.value = problem; return }
   handing.value = true
   notice.value = ''
   try {
     const result = await startIntakeForms(
-      batch.value.id, items.map((item) => ({ id: item.id, version: item.version })),
-      { purchase_date: target.purchaseDate!, source_name: target.sourceName! })
+      batch.value.id, [{ id: item.id, version: item.version }],
+      { purchase_date: purchaseDate!, source_name: sourceName! })
     conflict.value = ''
     error.value = ''
     lastMove.value = null
-    const sent = new Set(items.map((item) => item.id))
-    selection.value = selection.value.filter((item) => !sent.has(item.id))
+    selection.value = selection.value.filter((picked) => picked.id !== item.id)
     notice.value = result.created
-      ? `已为 ${items.length} 项准备 ${result.invoice_ids.length} 张填表草稿。`
+      ? '已准备好这一张的填表草稿。'
       : '这些内容已有填表草稿，没有重复建单。'
     await refresh()
-    emit('review', result.invoice_ids)
+    // 一张卡片对一张单据；拿不到 id 就留在整理页，别把人送去空页。
+    if (result.invoice_ids.length) emit('review', result.invoice_ids[0])
   } catch (reason) {
     if (reason instanceof ApiError && reason.status === 409) {
       conflict.value = reason.message
@@ -1039,7 +1021,7 @@ function resumeForm(item: IntakeItem) {
     conflict.value = '这一项的填表草稿找不到了，请刷新整理页。'
     return
   }
-  emit('review', [item.review_invoice_id])
+  emit('review', item.review_invoice_id)
 }
 
 /** Asks first: withdrawing throws away what was typed into that draft. */
@@ -1188,7 +1170,7 @@ async function confirmRefill() {
     error.value = ''
     refillAsk.value = null
     // 落进那张新的空表。整页换掉本身就是反馈，所以这里不再弹一句话。
-    emit('review', [result.invoice_id])
+    emit('review', result.invoice_id)
   } catch (reason) {
     refillError.value = reason instanceof ApiError && reason.status === 409
       ? reason.message : errorMessage(reason)
@@ -1299,7 +1281,7 @@ function submitPanel() {
 
 async function openGroupEdit(kind: 'date' | 'source', targets: BoardTarget[], value: string, count: number) {
   if (!batch.value || !canMove.value || loadingGroupEdit.value) return
-  if (count > 200) { error.value = '这一组超过 200 项，请在财务表格里分批修改。'; return }
+  if (count > 200) { error.value = '这一组超过 200 项，请勾选一部分卡片，用「移到…」分批修改。'; return }
   loadingGroupEdit.value = true
   try {
     const pages = await Promise.all(targets.map((target) => getIntakeGroupItems(batch.value!.id, target, 200)))
@@ -1534,9 +1516,8 @@ onUnmounted(() => {
 <template>
   <view class="organizer">
     <view class="ui-card head">
-      <!-- 标题右边的「▾」是这一批的**显示形式**：卡片整理 / 财务表格。
-           它原来是工具栏上一个叫「财务表格」的按钮，和「刷新」「开始识别」这些
-           **动作**挤在一排，而它根本不是动作，是换一种看法（第 18 节 ①）。 -->
+      <!-- 2026-12-13：标题旁边那个「▾」没有了。它唯一的去处是财务表格形式，
+           而财务表格已经下架（见本文件顶部 emit 的注记）。 -->
       <!-- ⚠️ 标题上**不写批次号**（第 19 节）。它是 `intake_batches.id`，库里的主键，
            而界面上从来没有「在几个批次里挑一个」这回事：要么是刚传完的这一批，
            要么是侧栏「接着整理」打开的 `/current`。它真正的用处在 URL
@@ -1544,13 +1525,6 @@ onUnmounted(() => {
            的那条理由。`data-batch-id` 留在元素上，浏览器实跑仍认得出是哪一批。 -->
       <view class="title-row" :data-batch-id="batch ? batch.id : undefined">
         <text class="title">按日期和商家整理</text>
-        <view v-if="!narrow" class="view-switch">
-          <button class="caret" :aria-expanded="viewMenu ? 'true' : 'false'" aria-label="切换显示形式"
-            @click="viewMenu = !viewMenu">▾</button>
-          <view v-if="viewMenu" class="view-menu">
-            <button class="ui-button ghost" @click="viewMenu = false; emit('ledger')">财务表格形式</button>
-          </view>
-        </view>
       </view>
       <text class="muted">从上传页点「开始/继续填表」会自动读出还没读过的日期和商家；中途离开后，返回上传页再点一次就接着读。自动读出的建议和你自己改过的会分开标明。</text>
       <view class="actions">
@@ -1695,13 +1669,9 @@ onUnmounted(() => {
                     @click="moveSelected({ kind: 'group', purchaseDate: section.purchaseDate, sourceName: group.sourceName })">
                     移入所选（{{ selection.length }}）
                   </button>
-                  <button v-if="group.sourceName !== null" class="ui-button small"
-                    :disabled="handing || moving || !canMove
-                      || handoffBlocked({ purchaseDate: section.purchaseDate, sourceName: group.sourceName }) !== ''"
-                    :title="handoffBlocked({ purchaseDate: section.purchaseDate, sourceName: group.sourceName })"
-                    @click="handOff({ purchaseDate: section.purchaseDate, sourceName: group.sourceName })">
-                    勾选多个文件填表
-                  </button>
+                  <!-- 2026-12-13：组上那个「勾选多个文件填表」没有了。填表一次一张，
+                       入口是卡片上的「开始填表」。勾选本身留着，它还给
+                       「移入所选」「修改商家」这些分组操作用。 -->
                   <button class="ui-button ghost small"
                     @click="toggleExpanded({ purchaseDate: section.purchaseDate, sourceName: group.sourceName })">
                     {{ isExpanded({ purchaseDate: section.purchaseDate, sourceName: group.sourceName }) ? '收起' : '查看内容' }}
@@ -2120,11 +2090,6 @@ onUnmounted(() => {
 .title-row { position: relative; display: flex; align-items: center; gap: 6px; }
 .title { font-size: 21px; font-weight: 700; }
 /* 「▾」挨着标题：它说的是「这一批还能怎么看」，不是一个动作。 */
-.view-switch { position: relative; display: flex; align-items: center; }
-.caret { width: 36px; min-height: 36px; margin: 0; padding: 0; border: 0; background: transparent; color: var(--green); font-size: 16px; line-height: 1; cursor: pointer; }
-.caret::after { border: 0; }
-.view-menu { position: absolute; top: calc(100% + 4px); left: 0; z-index: 8; min-width: 160px; padding: 6px; border: 1px solid var(--line); border-radius: 8px; background: #fff; box-shadow: 0 10px 28px #173b2e20; }
-.view-menu .ui-button { width: 100%; margin: 0; text-align: left; }
 .muted { color: var(--muted); font-size: 13px; line-height: 1.6; }
 .counts { font-size: 13px; font-weight: 650; }
 .actions { display: flex; flex-wrap: wrap; gap: 10px; }
