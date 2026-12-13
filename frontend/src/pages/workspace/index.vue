@@ -8,27 +8,18 @@ import IntakeOrganizer from '../../features/invoices/IntakeOrganizer.vue'
 import IngredientList from '../../features/ingredients/IngredientList.vue'
 import PriceWorkspace from '../../features/prices/PriceWorkspace.vue'
 import { ApiError, errorMessage, getCategories, getCurrentIntakeBatch, getHealth, getIntakeBatch, reopenIntakeBatch } from '../../shared/api'
-import { confirmLeave, pendingLeaveReason, watchPageUnload } from '../../shared/platform/leaveGuard'
+import { confirmLeave } from '../../shared/platform/leaveGuard'
 import {
   isCameraCaptureAvailable, isCancelledPick, pickIntakeFiles,
   pickPhotos, type PickedFile
 } from '../../shared/platform/filePicker'
 import { countLocalPages } from '../../shared/platform/documentPreview'
-import {
-  legacyWorkspaceView,
-  onWorkspaceHistoryChange,
-  readWorkspaceLocation,
-  writeWorkspaceLocation,
-  type WorkspaceLocation
-} from '../../shared/platform/workspaceNavigation'
+import { useWorkspaceRouting, type InvoiceListHandle } from './useWorkspaceRouting'
 
-const location = ref<WorkspaceLocation>(readWorkspaceLocation())
-const boardRoutePending = ref(location.value.view === 'organize')
-const isReview = computed(() => location.value.view === 'review')
 const serviceState = ref<'checking' | 'ready' | 'error'>('checking')
 const serviceText = ref('正在连接…')
 const serviceError = ref('')
-const invoiceList = ref<{ refresh: () => Promise<void>; showCompleted: () => void } | null>(null)
+const invoiceList = ref<InvoiceListHandle | null>(null)
 const uploadFiles = ref<PickedFile[]>([])
 const batchFiles = ref<PickedFile[]>([])
 const currentBatchId = ref<number | null>(null)
@@ -41,52 +32,21 @@ const currentBatchId = ref<number | null>(null)
 const organizeAutoRecognize = ref(0)
 const uploadPickError = ref('')
 const batchOpenError = ref('')
-let stopHistory = () => {}
-let stopUnload = () => {}
 
-function go(next: WorkspaceLocation) {
-  location.value = next
-  writeWorkspaceLocation(next)
-}
+const { location, boardRoutePending, openBatchId, navigateTo, start, stop } = useWorkspaceRouting({
+  list: () => invoiceList.value,
+  // 前进后退离开上传批次页：那一摞还没传上去的文件不跟着走。
+  onHistoryLeave: (from, to) => { if (from.view === 'batch' && to.view !== 'batch') batchFiles.value = [] }
+})
+const isReview = computed(() => location.value.view === 'review')
 
-/** A finished batch is historical evidence; its classification board is no longer a destination. */
-async function openBatchId(batchId: number | null | undefined): Promise<number | null> {
-  if (batchId == null) return null
-  try { return (await getIntakeBatch(batchId)).status === 'open' ? batchId : null }
-  catch { return null }
-}
-
-function replaceClosedBoard() {
-  const next: WorkspaceLocation = { view: 'invoices', invoiceId: null }
-  location.value = next
-  writeWorkspaceLocation(next, true)
-  void invoiceList.value?.refresh()
-}
-
-/**
- * ⚠️ 旧链接 `?view=ledger&batch=N` 落在**同一批**的卡片整理页（财务表格
- * 2026-12-13 下架）。批次已经结束的仍旧回单据库，走的还是 `replaceClosedBoard()`。
- * 无论哪一种，URL 里的别名都用 replace 改写掉，后退不会再回到它。
- */
-async function verifyInitialBoard() {
-  const initial = location.value
-  if (initial.view !== 'organize') return
-  const openId = await openBatchId(initial.batchId)
-  if (location.value === initial) {
-    if (openId === null) replaceClosedBoard()
-    else if (legacyWorkspaceView()) writeWorkspaceLocation(initial, true)
-  }
-  boardRoutePending.value = false
-}
-
-/** Every view switch asks the components first; unsaved input is theirs to keep. */
+/** 侧栏那两项。离开上传页或批次页时，本地那一摞挑好的文件也就放下了。 */
 async function navigate(view: 'invoices' | 'ingredients') {
   if (!await confirmLeave()) return
   batchOpenError.value = ''
   if (location.value.view === 'upload') uploadFiles.value = []
   if (location.value.view === 'batch') batchFiles.value = []
-  go({ view, invoiceId: null, ingredientTab: 'catalog' })
-  if (view === 'invoices') void invoiceList.value?.refresh()
+  await navigateTo({ view, invoiceId: null, ingredientTab: 'catalog' }, { confirm: false, list: 'refresh' })
 }
 
 /**
@@ -123,11 +83,11 @@ function chooseExistingFiles() {
     if (!await confirmLeave()) return
     if (!isCameraCaptureAvailable() && await isSingleDocument(files)) {
       uploadFiles.value = files
-      go({ view: 'upload', invoiceId: null })
+      await navigateTo({ view: 'upload', invoiceId: null }, { confirm: false })
       return
     }
     batchFiles.value = files
-    go({ view: 'batch', invoiceId: null, batchId: null })
+    await navigateTo({ view: 'batch', invoiceId: null, batchId: null }, { confirm: false })
   }).catch((error) => {
     if (!isCancelledPick(error)) uploadPickError.value = errorMessage(error)
   })
@@ -150,7 +110,7 @@ function shootPhoto() {
     if (!files.length) return
     if (!await confirmLeave()) return
     batchFiles.value = files
-    go({ view: 'batch', invoiceId: null, batchId: null })
+    await navigateTo({ view: 'batch', invoiceId: null, batchId: null }, { confirm: false })
   }).catch((error) => {
     if (!isCancelledPick(error)) uploadPickError.value = errorMessage(error)
   })
@@ -168,26 +128,33 @@ async function openBatchFromLegacy() {
   if (!await confirmLeave()) return
   uploadFiles.value = []
   batchFiles.value = []
-  go({ view: 'batch', invoiceId: null, batchId: currentBatchId.value })
+  await navigateTo({ view: 'batch', invoiceId: null, batchId: currentBatchId.value }, { confirm: false })
 }
 
+/** 服务端给了这一批的号；把它补进地址栏，刷新才回得来。 */
 function batchOpened(id: number) {
   currentBatchId.value = id
   const view = location.value.view
   if ((view === 'batch' || view === 'organize') && location.value.batchId !== id) {
-    const next: WorkspaceLocation = { view, invoiceId: null, batchId: id }
-    location.value = next
-    writeWorkspaceLocation(next, true)
+    void navigateTo({ view, invoiceId: null, batchId: id }, { confirm: false, replace: true })
   }
 }
 
-/** 上传页 → 整理页。Asks first: the upload queue is local, not on the server. */
+/**
+ * 上传页 → 整理页。Asks first: the upload queue is local, not on the server.
+ *
+ * ⚠️ 自动识别只在真的落到整理页时才加一次：批次要是已经结束了，这一下是回单据库，
+ * 不该给下一次打开整理页留一个「进去就开始读纸」的欠账。
+ */
 async function openOrganize(id: number) {
   if (!await confirmLeave()) return
   batchFiles.value = []
-  if (await openBatchId(id) === null) { go({ view: 'invoices', invoiceId: null }); return }
+  if (await openBatchId(id) === null) {
+    await navigateTo({ view: 'invoices', invoiceId: null }, { confirm: false })
+    return
+  }
   organizeAutoRecognize.value += 1
-  go({ view: 'organize', invoiceId: null, batchId: id })
+  await navigateTo({ view: 'organize', invoiceId: null, batchId: id }, { confirm: false })
 }
 
 /**
@@ -206,7 +173,7 @@ async function openUnfinishedBatch(id: number, view: 'batch' | 'organize' = 'bat
     if (batch.status === 'closed') await reopenIntakeBatch(id)
     else if (batch.status !== 'open') throw new Error('这批单据已作废，无法继续整理。')
     batchFiles.value = []
-    go({ view, invoiceId: null, batchId: id })
+    await navigateTo({ view, invoiceId: null, batchId: id }, { confirm: false })
   } catch (error) { batchOpenError.value = errorMessage(error) }
 }
 
@@ -218,8 +185,7 @@ async function openUnfinishedBatch(id: number, view: 'batch' | 'organize' = 'bat
 const undoInBatch = (id: number) => openUnfinishedBatch(id, 'organize')
 
 async function backToBatchUpload() {
-  if (!await confirmLeave()) return
-  go({ view: 'batch', invoiceId: null, batchId: currentBatchId.value })
+  await navigateTo({ view: 'batch', invoiceId: null, batchId: currentBatchId.value })
 }
 
 async function readCurrentBatch() {
@@ -227,38 +193,29 @@ async function readCurrentBatch() {
   catch (reason) { if (reason instanceof ApiError && reason.status === 404) currentBatchId.value = null }
 }
 
+/** 传完一份单据就直接进它的填写页，**改写**掉上传页那一条：后退不该回到已经传完的队列。 */
 function finishedUpload(id: number) {
   uploadFiles.value = []
-  const review: WorkspaceLocation = { view: 'review', invoiceId: id }
-  location.value = review
-  writeWorkspaceLocation(review, true)
+  void navigateTo({ view: 'review', invoiceId: id }, { confirm: false, replace: true })
   void invoiceList.value?.refresh()
 }
 
 function selectPriceFoodItem(id: number | null) {
-  go({ view: 'ingredients', invoiceId: null, foodItemId: id, ingredientTab: 'prices' })
+  void navigateTo({ view: 'ingredients', invoiceId: null, foodItemId: id, ingredientTab: 'prices' }, { confirm: false })
 }
 
 async function selectIngredientTab(tab: 'catalog' | 'prices') {
-  if (!await confirmLeave()) return
-  go({ view: 'ingredients', invoiceId: null, foodItemId: tab === 'prices' ? location.value.foodItemId : null, ingredientTab: tab })
+  await navigateTo({ view: 'ingredients', invoiceId: null, foodItemId: tab === 'prices' ? location.value.foodItemId : null, ingredientTab: tab })
 }
 
 /** 一次只开一张（2026-12-13：整批勾选填表那条路已撤下）。 */
 async function openReview(id: number) {
-  if (!await confirmLeave()) return
-  go({ view: 'review', invoiceId: id })
+  await navigateTo({ view: 'review', invoiceId: id })
 }
 
+/** 填写页上的「返回」：这张单据还有出处就回它那一批的整理页，否则回单据库。 */
 async function backToInvoices(batchId: number | null) {
-  if (!await confirmLeave()) return
-  const openId = await openBatchId(batchId)
-  if (openId !== null) {
-    go({ view: 'organize', invoiceId: null, batchId: openId })
-    return
-  }
-  go({ view: 'invoices', invoiceId: null })
-  void invoiceList.value?.refresh()
+  await navigateTo({ view: 'organize', invoiceId: null, batchId }, { checkBatch: true, list: 'refresh' })
 }
 
 /**
@@ -268,13 +225,7 @@ async function backToInvoices(batchId: number | null) {
  * 反馈，第 22 节）。批次是否仍开放以服务端状态为准；已经收口的批次回单据库。
  */
 async function completedInvoice(batchId: number | null) {
-  const openId = await openBatchId(batchId)
-  if (openId !== null) {
-    go({ view: 'organize', invoiceId: null, batchId: openId })
-    return
-  }
-  go({ view: 'invoices', invoiceId: null })
-  invoiceList.value?.showCompleted()
+  await navigateTo({ view: 'organize', invoiceId: null, batchId }, { confirm: false, checkBatch: true, list: 'completed' })
 }
 
 /**
@@ -287,31 +238,7 @@ async function completedInvoice(batchId: number | null) {
 async function finishedOrganizing() {
   batchFiles.value = []
   await readCurrentBatch()
-  go({ view: 'invoices', invoiceId: null })
-  invoiceList.value?.showCompleted()
-}
-
-/**
- * Browser back / forward. The URL already changed when this runs, so a user who
- * decides to stay gets the previous view pushed back on.
- */
-async function syncHistory() {
-  const next = readWorkspaceLocation()
-  const current = location.value
-  if (next.view === current.view && next.invoiceId === current.invoiceId && (next.batchId ?? null) === (current.batchId ?? null) && (next.foodItemId ?? null) === (current.foodItemId ?? null) && (next.ingredientTab ?? 'catalog') === (current.ingredientTab ?? 'catalog')) return
-  if (pendingLeaveReason() && !await confirmLeave()) {
-    writeWorkspaceLocation(current)
-    return
-  }
-  if (next.view === 'organize' && await openBatchId(next.batchId) === null) {
-    replaceClosedBoard()
-    return
-  }
-  // 后退到一个旧的 `?view=ledger` 链接也要改写掉，否则再后退一次又回到它。
-  if (legacyWorkspaceView()) writeWorkspaceLocation(next, true)
-  if (current.view === 'batch' && next.view !== 'batch') batchFiles.value = []
-  location.value = next
-  if (next.view === 'invoices') void invoiceList.value?.refresh()
+  await navigateTo({ view: 'invoices', invoiceId: null }, { confirm: false, list: 'completed' })
 }
 
 async function checkConnection() {
@@ -332,15 +259,11 @@ async function checkConnection() {
 }
 
 onMounted(() => {
-  location.value = readWorkspaceLocation()
-  boardRoutePending.value = location.value.view === 'organize'
-  stopHistory = onWorkspaceHistoryChange(() => { void syncHistory() })
-  stopUnload = watchPageUnload()
+  start()
   void checkConnection()
   void readCurrentBatch()
-  void verifyInitialBoard()
 })
-onUnmounted(() => { stopHistory(); stopUnload() })
+onUnmounted(stop)
 </script>
 
 <template>
