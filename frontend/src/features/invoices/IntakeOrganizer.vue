@@ -2,6 +2,17 @@
 /**
  * 按日期和商家整理（M10）：左边待归类卡片，右边「日期 → 商家」目标组。
  *
+ * 这一页只做组装。真正的三件事各自住在 `organizer/` 下：
+ *
+ * - `useBoard`：这一批、分组、每组的卡片、展开状态（含手动收起过的那几组）和勾选，
+ *   以及整页的枢纽 `refresh()`；
+ * - `useBoardMoves`：那一条 `/moves` 命令、撤销、`request_key` 重试、409 处理，
+ *   以及「放进别人家的组」要先问一句；
+ * - `useRecognition`：识别循环与 `RECOGNIZE_CHUNK`，加上读不出日期/商家时的补填队列。
+ *
+ * 留在这个文件里的是「板子以外的那些界面」：原件预览、更多菜单、删除与撤回的几张
+ * 对话框、「移到…」面板、拖拽，以及窄屏那张浮动贴片。
+ *
  * ### Three ways to move, one command
  *
  * Dragging a grip, pressing 移入所选 on a group, and choosing a target in the
@@ -11,14 +22,12 @@
  * version check, the idempotency key and the undo journal are the server's,
  * not three client-side variations of them.
  *
- * ### Handing a suggested or edited group to review
+ * ### Handing a card to review
  *
- * 整理 ends here; 填写 and 逐行确认 do not live on this page. The 送入审核 button
- * posts the M08 command for the **explicitly selected** contents of one
- * group — never for "the group", because a 日期/商家 group may hold
- * several real invoices and a draft made of all of them would be a fake single
- * invoice. A handed-off content stops accepting moves; the card says so instead
- * of waiting for the server's 409.
+ * 整理 ends here; 填写 and 逐行确认 do not live on this page. 卡片上的「开始填表」
+ * posts the M08 command for **that one card** (2026-12-13：整批勾选一次填好几张
+ * 那条路已撤下). A handed-off content stops accepting moves; the card says so
+ * instead of waiting for the server's 409.
  *
  * Dragging is the desktop shortcut only. Every move is reachable by keyboard
  * and by single taps, which is what makes the narrow layout and W3C G219 work.
@@ -28,34 +37,27 @@
  * The right-hand side is a read-only projection of paper candidates plus human
  * edits. A same-file unambiguous date can disambiguate the other pages. Group
  * labels show the suggestion count; nothing is written as a human decision
- * until the person edits the group or sends selected contents to review.
- *
- * ### Conflicts and failures
- *
- * Contents carry a version. The whole batch of a move is checked before the
- * first write, so a stale card fails the move instead of half-applying it; the
- * page then says so and re-reads. A failure that is not a conflict keeps the
- * same `request_key` for 重试这一步, so a retry cannot move anything twice.
+ * until the person edits the group or starts a form from a card.
  */
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import {
-  ApiError, closeIntakeBatch, createIntakeDateGroup, deleteIntakeDateGroup, deleteIntakeItem, deleteIntakeItems, errorMessage, getIntakeBatch, getIntakeGroupItems, getIntakeGroups, getInvoice, voidInvoice,
-  getCurrentIntakeBatch, getIntakeItems, moveIntakeItems, processIntakeBatch, startIntakeForms,
-  recognizeIntakeBatch,
-  refillIntakeForm, setIntakeItemNotPurchase, undoIntakeMove, withdrawIntakeForms,
-  type IntakeBatch, type IntakeGroup, type IntakeItem, type IntakeSource, type Invoice
+  ApiError, deleteIntakeItem, deleteIntakeItems, errorMessage, getInvoice, startIntakeForms,
+  voidInvoice, withdrawIntakeForms, refillIntakeForm,
+  type IntakeItem, type IntakeSource, type Invoice
 } from '../../shared/api'
 import { isNarrowViewport, watchViewport } from '../../shared/platform/viewport'
 import { attachFloatingHandle, boardDragSupported, cancelBoardDrag, startBoardDrag } from '../../shared/platform/dragBoard'
 import DateFieldInput from './DateFieldInput.vue'
-import IntakeCard from './IntakeCard.vue'
 import OriginalDocumentViewer from './OriginalDocumentViewer.vue'
+import BoardCards from './organizer/BoardCards.vue'
+import BoardDateSection from './organizer/BoardDateSection.vue'
+import { PENDING, useBoard } from './organizer/useBoard'
+import { PENDING_ZONE, useBoardMoves } from './organizer/useBoardMoves'
+import { RECOGNIZE_CHUNK, useRecognition } from './organizer/useRecognition'
+import type { CardActions } from './organizer/types'
 import {
-  alreadyThere, bucketKey, buildBoard, cardLocation, dropKey, handoffProblem, isHandedOff,
-  isIsoDate, knownSourceOf, monthDayLabel, paperSourceOf, parseDropKey, recognitionNote,
-  sameSource, suggestionsOf, unreadableFields, yearLabel,
-  zoneAction, zoneLabel, zoneTarget,
-  type BoardTarget, type DropZone
+  bucketKey, cardLocation, dropKey, handoffProblem, isHandedOff, isIsoDate, monthDayLabel,
+  parseDropKey, recognitionNote, sameSource, suggestionsOf, type DropZone
 } from './intakeBoard'
 
 /**
@@ -72,68 +74,44 @@ const emit = defineEmits<{
   upload: []; opened: [id: number]; review: [invoiceId: number]; finished: []
 }>()
 
-/** How many cards one page of a bucket holds. 加载更多 asks for the next page. */
-const PAGE_SIZE = 20
-/** Groups per request; a batch with more than this many groups keeps paging. */
-const GROUP_PAGE = 100
-const MAX_GROUPS = 300
-/**
- * 一次驱动识别队列读几页。与后端的 `RECOGNITION_WORKERS` 对齐：那几页在服务端是
- * **同时读**的，所以一次要够它们一起跑；要一页一页地问，并发就白给了。
- * 它也是遮罩的时长——第一轮读完就放人进来，所以不能太大。
- */
-const RECOGNIZE_CHUNK = 4
+const boardState = useBoard({
+  batchId: () => props.batchId,
+  onOpened: (id) => emit('opened', id),
+  onFinished: () => emit('finished')
+})
+const moves = useBoardMoves(boardState)
+const recognition = useRecognition(boardState, moves, () => props.autoRecognize)
+// 刷新板子时补填队列跟着重算；`boot` 读完这一批之后才看要不要自动识别。
+boardState.onRefresh(recognition.reloadFixQueue)
+boardState.onBoot(recognition.autoRecognizeIfAsked)
 
-interface Bucket {
-  items: IntakeItem[]
-  total: number
-  loading: boolean
-  error: string
-}
+const {
+  batch, buckets, expanded, selection, loading, error, conflict, notice,
+  archived, archivedOpen, archiveBusy, archiveError, failedCount,
+  finishing, finishError, newDate, dateBusy, dateToDelete,
+  board, canMove, selectedIds, pendingBucket, contentTotal, groupedTotal,
+  knownSources, unsettledFiles, itemCount, finishBlocked, deleteSelectedBlocked,
+  isExpanded, toggleExpanded, loadBucket, refresh, boot, reset,
+  setNotPurchase, finishBatch, addDateGroup, removeDateGroup,
+  toggle, selectAllPending, clearSelection
+} = boardState
+const {
+  moving, lastMove, failed, sourceClash, groupEdit, loadingGroupEdit,
+  nextRequestKey, dispatchMove, resolveSourceClash, retryFailedMove, undoLast,
+  moveSelected, sendToPending: dispatchToPending, confirmSuggestedDate, openGroupEdit, saveGroupEdit
+} = moves
+const {
+  processing, recognizing, splitting, recognizedCount, busy,
+  fixQueue, fixOpen, fixDraft, fixSaving, fixPick,
+  fixCurrent, fixMissing, fixShown, fixAsk, fixReady, fixChoices,
+  process, recognize, openFix, closeFix, skipFix, saveFix
+} = recognition
 
-const PENDING: BoardTarget = { purchaseDate: null, sourceName: null }
-const PENDING_ZONE: DropZone = { kind: 'pending' }
 /** Dropping into the empty right column opens the existing date/source form. */
 const CREATE_DROP_KEY = JSON.stringify(['create-group'])
 
-const batch = ref<IntakeBatch | null>(null)
-/** Older running backends do not yet send the two completion counters. */
-const fallbackCounts = ref<{ batchId: number; total: number; unfinished: number } | null>(null)
-const groups = ref<IntakeGroup[]>([])
-const buckets = ref<Record<string, Bucket>>({})
-const expanded = ref<string[]>([])
-const manuallyClosed = new Set<string>()
-const selection = ref<IntakeItem[]>([])
-const loading = ref(true)
-const error = ref('')
-const conflict = ref('')
-const notice = ref('')
-const moving = ref(false)
-const processing = ref(false)
-const recognizing = ref(false)
-/** 自动这一趟在等后台切页：识别要读的那几页还没切出来。 */
-const splitting = ref(false)
-/**
- * 遮罩只罩到**第一批读完**为止，不是罩到整批读完。
- *
- * ⚠️ 这一条是 2026-12-02 反馈的落点：单页 10—18 秒是远端模型的时间，十几页就是
- * 三四分钟。全程锁页等于把这三四分钟原样摆在人面前；而第一批读完，右边已经有
- * 几组可以动手了，剩下的页在后台一轮一轮读、自己补到板子上——这正是加遮罩之前
- * 「感觉挺快」的那个样子。
- */
-const blocking = ref(false)
-/** 这一轮识别已经读完几项——**数出来的那个数**，不是编的百分比（同后端 README 5.6）。 */
-const recognizedCount = ref(0)
-const lastMove = ref<{ id: number; text: string } | null>(null)
-const failed = ref<{ key: string; zone: DropZone; items: IntakeItem[] } | null>(null)
 const preview = ref<IntakeItem | null>(null)
 const cardMenu = ref<IntakeItem | null>(null)
-/** U01a：归档成「不是进货单」的那几页，以及它们那一折的开合与出错提示。 */
-const ARCHIVED_PAGE = 50
-const archived = ref<IntakeItem[]>([])
-const archivedOpen = ref(false)
-const archiveBusy = ref(false)
-const archiveError = ref('')
 const deleteAsk = ref<IntakeItem | null>(null)
 const deleteInvoice = ref<Invoice | null>(null)
 const deleteLoading = ref(false)
@@ -155,25 +133,6 @@ interface MovePanel {
   typedSource: string
 }
 const panel = ref<MovePanel | null>(null)
-/**
- * 改**一整组**日期/商家的那张小面板。
- *
- * ⚠️ 单张卡片不走这里：改一张的日期或商家都弹补填面板，对着原件改
- * （`openDateEdit` / `openSourceEdit`）。
- */
-const groupEdit = ref<{
-  kind: 'date' | 'source'; items: IntakeItem[]; value: string
-} | null>(null)
-const loadingGroupEdit = ref(false)
-/**
- * 「这一张要放进别人家吗」——拖到某个商家组、而这张卡片自己已经有商家时问一次。
- *
- * ⚠️ 这不是多一道手续，而是一次实际发生过的静默覆盖：`03_Kunkee_Trading_1p.pdf`
- * 那一页纸面读出 KUN KEE TRADING INC.，一下拖进 NEW MOY'S 组就被写成了
- * NEW MOY'S，之后再怎么改日期都跟着错（第 17 节 ②）。两条路都留着：合并过去，
- * 或者只改日期、把它自己的商家留着。
- */
-const sourceClash = ref<{ zone: DropZone; items: IntakeItem[]; target: string; names: string[] } | null>(null)
 const handing = ref(false)
 /** The cards a pending 撤回填表 would clear; `null` while nothing is being asked. */
 const withdrawAsk = ref<IntakeItem[] | null>(null)
@@ -195,25 +154,7 @@ const withdrawResult = ref<{ ok: boolean; text: string } | null>(null)
 const refillAsk = ref<IntakeItem | null>(null)
 const refilling = ref(false)
 const refillError = ref('')
-/**
- * 「确认完成所有填写」正在收口（第 22 节）。
- *
- * 失败就留在按钮旁边说（同第 13 节 ③：反馈要落在手指边上）；成功的反馈是
- * 整页换成了单据库，再弹一句只是挡路。
- */
-const finishing = ref(false)
-const finishError = ref('')
-const newDate = ref('')
-const dateBusy = ref(false)
-const dateToDelete = ref<string | null>(null)
 const narrow = ref(isNarrowViewport())
-/**
- * 这一批还有几项识别失败——**只为了决定「重试识别失败项」要不要出现**。
- *
- * 不能数页面上已加载的卡片：整理页只加载展开了的那几组，一张收起来的组里的失败
- * 项数不到。所以问服务端一次 `missing=recognition_failed`，只要 `total`。
- */
-const failedCount = ref(0)
 const stickerOpen = ref(true)
 const stickerPosition = ref({ left: 12, top: 176 })
 const stickerGrip = ref<unknown>(null)
@@ -223,739 +164,13 @@ const hoverKey = ref<string | null>(null)
 const canDrag = boardDragSupported()
 
 let dragItems: IntakeItem[] = []
-let moveCounter = 0
-let stopped = false
 let stopViewport = () => {}
 let detachSticker = () => {}
 let poll: ReturnType<typeof setInterval> | null = null
 
-const board = computed(() => buildBoard(groups.value))
-const canMove = computed(() => batch.value?.status === 'open')
-/**
- * 什么时候罩住整页：等切页、以及第一批页正在读。之后让人进来干活。
- *
- * ⚠️ `blocking` 后面**与 `recognizing` 相乘**，不是单看它自己（2026-12-02）：遮罩
- * 说的是「正在读」，所以它不能活得比那次读更久。`recognize()` 任何一条提前返回
- * 的路（批次换了、已经有一轮在跑、页面要走了）都因此不会把遮罩留在屏幕上——
- * 这比「每条返回路上都记得清一次标志」可靠，漏一条就是一块撤不掉的遮罩。
- */
-const busy = computed(() => splitting.value || (blocking.value && recognizing.value))
-/**
- * 还剩几项没填完——**问服务端的那个数**，不是数页面上的卡片。
- *
- * 整理页只加载展开了的那几组，一个收起来的组里还剩几项数不到，那样这个按钮会在
- * 真还没填完时亮起来——比少一个按钮糟得多（同第 18 节 ①）。
- */
-const itemCount = computed(() => {
-  if (!batch.value) return null
-  if (typeof batch.value.item_count === 'number') return batch.value.item_count
-  return fallbackCounts.value?.batchId === batch.value.id ? fallbackCounts.value.total : null
-})
-const unfinishedCount = computed(() => {
-  if (!batch.value) return null
-  if (typeof batch.value.unfinished_item_count === 'number') return batch.value.unfinished_item_count
-  return fallbackCounts.value?.batchId === batch.value.id ? fallbackCounts.value.unfinished : null
-})
-/** 按不动时说得出还差什么（第 13 节 ⑥：按钮自己暗着并解释，不是点下去才被拒）。 */
-const finishBlocked = computed(() => {
-  if (!batch.value) return ''
-  if (!canMove.value) return '这一批已经结束了。'
-  if (itemCount.value === null || unfinishedCount.value === null) return '正在核对这一批的填写状态…'
-  if (itemCount.value === 0) return '这一批还没有可整理的内容。'
-  if (unfinishedCount.value > 0) {
-    return `还有 ${unfinishedCount.value} 项没有填完：每一项都要填完并「完成单据」，或者在上传页把用不上的文件移除。`
-  }
-  return ''
-})
-const pendingBucket = computed(() => buckets.value[bucketKey(PENDING)] ?? null)
-const contentTotal = computed(() => groups.value.reduce((sum, group) => sum + group.item_count, 0))
-const groupedTotal = computed(() => contentTotal.value - board.value.pendingCount)
-
-/** Read every item only when the running API lacks the completion counters. */
-async function loadFallbackCounts(current: IntakeBatch) {
-  if (typeof current.item_count === 'number' && typeof current.unfinished_item_count === 'number') {
-    fallbackCounts.value = null
-    return
-  }
-  fallbackCounts.value = null
-  let offset = 0
-  let total = 0
-  let unfinished = 0
-  do {
-    const page = await getIntakeItems(current.id, 200, offset)
-    total = page.total
-    unfinished += page.items.filter((item) => item.review_status !== 'completed').length
-    offset += page.items.length
-    if (!page.items.length && offset < total) throw new Error('无法读取完整批次内容，请刷新后重试。')
-  } while (offset < total)
-  if (!stopped && batch.value?.id === current.id) fallbackCounts.value = { batchId: current.id, total, unfinished }
-}
-const selectedIds = computed(() => new Set(selection.value.map((item) => item.id)))
-/** Every supplier name decided anywhere in this batch, for the 移到… panel. */
-const knownSources = computed(() => {
-  const names = new Map<string, string>()
-  for (const group of groups.value) {
-    if (group.source_name) names.set(group.source_name_normalized ?? group.source_name, group.source_name)
-  }
-  return [...names.values()]
-})
-const unsettledFiles = computed(() =>
-  (batch.value?.files ?? []).filter((file) => file.status === 'pending' || file.status === 'failed'))
-
-/**
- * 补填队列：**读完一页算一页**，读不出日期/商家的那张立刻排进来（2026-12-02）。
- *
- * ⚠️ 为什么要有这条队列：这些页等多久都不会自己变好——识别已经跑完了，纸上那一
- * 格就是没读出来。后台还在读别的页，人这时候正好把它们补掉，两件事叠在一起走。
- *
- * 队列只进**没在填表**的页：已经送审的页要在填表页改分类，整理页动不了它。
- */
-const fixQueue = ref<IntakeItem[]>([])
-/** 人点了「先不补了」。新来的页不再把它弹回来——那是打扰，不是提醒。 */
-const fixDismissed = ref(false)
-const fixOpen = ref(false)
-const fixDraft = ref<{ date: string; source: string }>({ date: '', source: '' })
-/** 格子里现在装的是哪一张卡片的值。换了卡片才重新取值，否则会冲掉正在打的字。 */
-let fixDraftFor: number | null = null
-/** 已经处理过的「开始/继续填表」计数（见 `autoRecognizeIfAsked`）。声明放在这里，是因为
- *  补填队列要用它判断「识别马上就要开始」，而那段代码在上面。 */
-let autoHandled = 0
-const fixSaving = ref(false)
-/**
- * 人自己从卡片上点「改日期」挑的那一张（2026-12-02 反馈）。
- *
- * ⚠️ 它借的是补填队列**那一张面板**：对着原件填日期，和队列里做的是同一件事，
- * 没有理由一个给整张原图、另一个给一个光秃秃的小对话框。区别只有两处：要填哪
- * 几格是点的时候定的（队列里是「识别读不出来的那几格」），以及它不排队——填完
- * 或取消就回到板子上。
- */
-const fixPick = ref<{ item: IntakeItem; fields: ('purchase_date' | 'source_name')[] } | null>(null)
-const fixCurrent = computed(() => fixPick.value?.item ?? fixQueue.value[0] ?? null)
-const fixMissing = computed(() => fixPick.value
-  ? fixPick.value.fields
-  : (fixCurrent.value ? unreadableFields(fixCurrent.value) : []))
-/** 面板开着没有：队列开着，或者人自己挑了一张。 */
-const fixShown = computed(() => (fixOpen.value || fixPick.value !== null) && fixCurrent.value !== null)
-/** 面板上那一行大字：这张要你填什么。它是整页唯一的说明。 */
-const fixAsk = computed(() => {
-  // 自己点进来改一张已经有值的：说「改」才对得上他按的那个按钮。
-  const picked = fixPick.value
-  if (picked && picked.fields.length === 1) {
-    const date = picked.fields[0] === 'purchase_date'
-    const has = date ? picked.item.decided_purchase_date : picked.item.decided_source_name
-    return `请${has ? '修改' : '填写'}这张单据的${date ? '日期' : '商家'}`
-  }
-  if (fixMissing.value.length === 2) return '请填写这张单据的日期和商家'
-  if (fixMissing.value[0] === 'source_name') return '请填写这张单据的商家'
-  return '请填写这张单据的日期'
-})
-/** 这一张缺的那几格都填上了才算补完；只缺商家时不要求填日期，反之亦然。 */
-const fixReady = computed(() => {
-  const missing = fixMissing.value
-  if (!missing.length) return false
-  if (missing.includes('purchase_date') && !isIsoDate(fixDraft.value.date.trim())) return false
-  if (missing.includes('source_name') && !fixDraft.value.source.trim()) return false
-  return true
-})
-
-/**
- * ⚠️ Returns the bucket **read back out of the ref**, never the object that was
- * just put in. Writing to the plain object would skip the reactive proxy, and
- * the symptom is specific and misleading: the group keeps showing 正在读取…
- * forever because the finished load never reaches the template.
- */
-function bucketOf(target: BoardTarget): Bucket {
-  const key = bucketKey(target)
-  if (!buckets.value[key]) buckets.value[key] = { items: [], total: 0, loading: false, error: '' }
-  return buckets.value[key]
-}
-
-function isExpanded(target: BoardTarget): boolean {
-  return expanded.value.includes(bucketKey(target))
-}
-
-async function toggleExpanded(target: BoardTarget) {
-  const key = bucketKey(target)
-  if (expanded.value.includes(key)) {
-    manuallyClosed.add(key)
-    expanded.value = expanded.value.filter((value) => value !== key)
-    return
-  }
-  manuallyClosed.delete(key)
-  expanded.value = [...expanded.value, key]
-  if (!buckets.value[key]?.items.length) await loadBucket(target)
-}
-
-/** A re-read hands over fresh versions; the selection must follow them. */
-function syncSelection(items: IntakeItem[]) {
-  if (!selection.value.length) return
-  const byId = new Map(items.map((item) => [item.id, item]))
-  selection.value = selection.value.map((item) => byId.get(item.id) ?? item)
-}
-
-async function loadBucket(target: BoardTarget, append = false) {
-  if (!batch.value) return
-  const bucket = bucketOf(target)
-  bucket.loading = true
-  try {
-    const page = await getIntakeGroupItems(batch.value.id, {
-      purchaseDate: target.purchaseDate, sourceName: target.sourceName
-    }, PAGE_SIZE, append ? bucket.items.length : 0)
-    bucket.items = append ? [...bucket.items, ...page.items] : page.items
-    bucket.total = page.total
-    bucket.error = ''
-    syncSelection(page.items)
-  } catch (reason) {
-    bucket.error = errorMessage(reason)
-  } finally {
-    bucket.loading = false
-  }
-}
-
-/** 只问个数；失败了就当作「没有失败项」，不拿它去打扰工具栏。 */
-async function loadFailedCount(batchId: number) {
-  try {
-    failedCount.value = (await getIntakeItems(batchId, 1, 0, { missing: 'recognition_failed' })).total
-  } catch { failedCount.value = 0 }
-}
-
-/**
- * U01a：这一批里被归档成「不是进货单」的那几页。
- *
- * 它们不在任何一组里（服务端的分组查询把它们排除掉了），所以必须单独读一遍——
- * 否则「它去哪了」在界面上没有答案，而归档本来就是**可撤销**的。
- */
-async function loadArchived(batchId: number) {
-  try {
-    archived.value = (await getIntakeItems(batchId, ARCHIVED_PAGE, 0, { notPurchase: 'true' })).items
-  } catch { archived.value = [] }
-}
-
-/**
- * 「这不是进货单」：归档这一页，或者把归档撤销。
- *
- * ⚠️ 归档**不是删除**：原件、读出来的候选与人确认过的日期/商家一个字都不动，
- * 所以这里不问「确定吗」——红色对话框留给真会清空东西的操作（第 13 节 ②）。
- */
-async function setNotPurchase(item: IntakeItem, archive: boolean) {
-  if (!batch.value || archiveBusy.value) return
-  archiveBusy.value = true
-  archiveError.value = ''
-  cardMenu.value = null
-  try {
-    await setIntakeItemNotPurchase(batch.value.id, item.id, item.version, archive)
-    archivedOpen.value = true
-    await refresh()
-  } catch (reason) {
-    archiveError.value = errorMessage(reason)
-  } finally { archiveBusy.value = false }
-}
-
-async function loadGroups(batchId: number) {
-  const collected: IntakeGroup[] = []
-  for (;;) {
-    const page = await getIntakeGroups(batchId, GROUP_PAGE, collected.length)
-    collected.push(...page.groups)
-    if (!page.groups.length || collected.length >= page.total || collected.length >= MAX_GROUPS) break
-  }
-  groups.value = collected
-}
-
-/**
- * 这一批填完了（第 22 节）：收口，回单据库。
- *
- * 没有确认对话框：按钮只有在这一批**一项不剩**时才按得动，收口不删任何东西、
- * 也不动已经入账的采购记录，多问一句只是挡路（红色对话框留给真会清空东西的那些
- * 操作，第 13 节 ②）。
- */
-async function finishBatch() {
-  if (!batch.value || finishing.value || finishBlocked.value) return
-  finishing.value = true
-  finishError.value = ''
-  try {
-    batch.value = await closeIntakeBatch(batch.value.id)
-    emit('finished')
-  } catch (reason) {
-    finishError.value = errorMessage(reason)
-    await refresh()
-  } finally { finishing.value = false }
-}
-
-async function addDateGroup() {
-  if (!batch.value || dateBusy.value) return
-  const value = newDate.value.trim()
-  if (!isIsoDate(value)) { error.value = '请填写合法的 YYYY-MM-DD 日期。'; return }
-  dateBusy.value = true
-  try {
-    await createIntakeDateGroup(batch.value.id, value)
-    newDate.value = ''
-    error.value = ''
-    notice.value = `已新建 ${monthDayLabel(value)} 日期类别。`
-    await refresh()
-  } catch (reason) { error.value = errorMessage(reason) }
-  finally { dateBusy.value = false }
-}
-
-async function removeDateGroup() {
-  const value = dateToDelete.value
-  if (!batch.value || !value || dateBusy.value) return
-  dateBusy.value = true
-  try {
-    await deleteIntakeDateGroup(batch.value.id, value)
-    dateToDelete.value = null
-    error.value = ''
-    notice.value = `已删除 ${monthDayLabel(value)} 空日期类别。`
-    await refresh()
-  } catch (reason) { error.value = errorMessage(reason) }
-  finally { dateBusy.value = false }
-}
-
-/**
- * 每一组默认都是展开的，卡片直接露在外面。
- *
- * ⚠️ 原来只有小看板（≤12 组且 ≤30 项）才自动展开，再大一点就每组都要先点一下
- * 「查看内容」（2026-12-02 反馈）。整理这件事要做的就是一张张看纸，收起来是
- * 帮倒忙——而且组越多、纸越多，要点的次数越多，正好反了。「收起」按钮留着，
- * 手动收起过的那几组仍然记着（`manuallyClosed`），刷新不会把它们弹回来。
- *
- * 代价是每次刷新按组各取一页（每页 20 张）：组多的时候请求也多，但都是小 JSON，
- * 而且本来展开了就要取。
- */
-async function reloadVisible() {
-  const live = new Set(groups.value.map((group) =>
-    bucketKey({ purchaseDate: group.purchase_date, sourceName: group.source_name })))
-  expanded.value = expanded.value.filter((key) => live.has(key))
-  const visibleGroups = groups.value.filter((group) =>
-    group.purchase_date !== null || group.source_name !== null)
-  expanded.value = [...new Set([...expanded.value, ...visibleGroups
-    .map((group) => bucketKey({ purchaseDate: group.purchase_date, sourceName: group.source_name }))
-    .filter((key) => !manuallyClosed.has(key))])]
-  const targets: BoardTarget[] = [PENDING]
-  for (const group of groups.value) {
-    const target = { purchaseDate: group.purchase_date, sourceName: group.source_name }
-    if (expanded.value.includes(bucketKey(target))) targets.push(target)
-  }
-  await Promise.all(targets.map((target) => loadBucket(target)))
-}
-
-async function refresh(showSpinner = false) {
-  if (!batch.value) return
-  if (showSpinner) loading.value = true
-  try {
-    const [current] = await Promise.all([
-      getIntakeBatch(batch.value.id), loadGroups(batch.value.id), loadFailedCount(batch.value.id),
-      loadArchived(batch.value.id), reloadFixQueue(batch.value.id)])
-    if (stopped) return
-    batch.value = current
-    await loadFallbackCounts(current)
-    await reloadVisible()
-    error.value = ''
-  } catch (reason) {
-    error.value = errorMessage(reason)
-  } finally {
-    loading.value = false
-  }
-}
-
-async function boot() {
-  loading.value = true
-  try {
-    const opened = props.batchId ? await getIntakeBatch(props.batchId) : await getCurrentIntakeBatch()
-    if (stopped) return
-    batch.value = opened
-    emit('opened', opened.id)
-    await Promise.all([loadGroups(opened.id), loadFailedCount(opened.id), loadFallbackCounts(opened),
-      loadArchived(opened.id), reloadFixQueue(opened.id)])
-    await reloadVisible()
-  } catch (reason) {
-    if (reason instanceof ApiError && reason.status === 404 && props.batchId === null) batch.value = null
-    else error.value = errorMessage(reason)
-  } finally {
-    loading.value = false
-  }
-  void autoRecognizeIfAsked()
-}
-
-/** Page splitting runs in the background, so a pending file is worth re-reading. */
-async function process() {
-  if (!batch.value || processing.value) return
-  processing.value = true
-  try {
-    batch.value = (await processIntakeBatch(batch.value.id, true)).batch
-    await refresh()
-  } catch (reason) {
-    error.value = errorMessage(reason)
-  } finally {
-    processing.value = false
-  }
-}
-
-/**
- * Recognition sends scanned pages to the configured OCR provider. 从上传页点
- * 「开始/继续填表」时自动读取 pending；失败项仍由「重试识别失败项」处理。
- */
-async function recognize(retryFailed = false) {
-  // 没跑起来就别留着遮罩（与 `busy` 那条乘法互为双保险）。
-  if (!batch.value || recognizing.value) { blocking.value = false; return }
-  const batchId = batch.value.id
-  recognizing.value = true
-  recognizedCount.value = 0
-  notice.value = '正在读取日期和商家；扫描页可能需要几分钟。'
-  try {
-    let count = 0
-    let failedCount = 0
-    for (;;) {
-      const result = await recognizeIntakeBatch(batchId, retryFailed, retryFailed ? 50 : RECOGNIZE_CHUNK)
-      if (stopped || batch.value?.id !== batchId) return
-      if (!result.results.length) break
-      count += result.results.length
-      recognizedCount.value = count
-      failedCount += result.results.filter((item) => item.outcome === 'failed').length
-      // 第一批读完就撤遮罩：右边已经有东西可以动手了，剩下的页继续在后台读。
-      blocking.value = false
-      // ⚠️ 一轮读一次板子，**不是一页读一次**。一次 refresh 是 12—13 个请求
-      // （2026-12-02 本机日志实测），一页一次时它们整整齐齐夹在两次模型调用之间，
-      // 而遮罩盖着的那一轮还没人看得见。
-      await refresh()
-      notice.value = `已读取 ${count} 项；可在右侧核对和修改建议分组。`
-      // A failed item stays eligible for retry. Never retry it in a tight loop.
-      if (retryFailed) break
-    }
-    await refresh()
-    notice.value = count
-      ? `本次读取 ${count} 项${failedCount ? `，其中 ${failedCount} 项失败，可重试` : ''}。可在右侧核对和修改建议分组。`
-      : '没有待识别的内容；已有建议会显示在右侧。'
-  } catch (reason) {
-    if (!stopped) error.value = errorMessage(reason)
-  } finally {
-    recognizing.value = false
-    // 出错、批次换掉、页面离开时也要把人放出来，不能把遮罩留在屏幕上。
-    blocking.value = false
-  }
-}
-
-/**
- * 重算补填队列。每读完一轮叫一次，所以它要**便宜**：只问「人还没定日期或商家」
- * 的那些页（服务端筛掉大半），读不出来的判断在本地做——接口上的 `missing=` 回答
- * 不了「识别有没有读出候选」。
- *
- * 已经在队列里的页保持原来的位置：一张卡片在人填着的时候跳到别处就填错了。
- */
-async function reloadFixQueue(batchId: number) {
-  try {
-    const page = await getIntakeItems(batchId, 200, 0, { missing: 'any' })
-    if (stopped || batch.value?.id !== batchId) return
-    const waiting = page.items.filter((item) => !isHandedOff(item) && unreadableFields(item).length)
-    const order = new Map(fixQueue.value.map((item, index) => [item.id, index]))
-    fixQueue.value = waiting.sort((left, right) =>
-      (order.get(left.id) ?? Number.MAX_SAFE_INTEGER) - (order.get(right.id) ?? Number.MAX_SAFE_INTEGER))
-    if (!fixQueue.value.length) { fixOpen.value = false; return }
-    // 第一张排进来就弹出来——除非人已经说过「先不补了」，或者遮罩还盖着。
-    //
-    // ⚠️ `autoPending`：刚从上传页按着「开始/继续填表」进来、识别**马上就要开始**时也
-    // 先不弹。那一刻 `boot` 已经读到上一轮留下的读不出的页，而遮罩还没升起来，
-    // 于是面板会先弹出来、再被遮罩盖住——2026-12-02 实际遇到的就是这一幕。
-    //
-    // 人正对着自己挑的那一张填（`fixPick`）时也不动：换走他手里的纸就是填错。
-    const autoPending = props.autoRecognize !== autoHandled
-    if (fixPick.value) return
-    if (!fixDismissed.value && !busy.value && !autoPending && canMove.value && !fixOpen.value) openFix()
-    else if (fixOpen.value) loadFixDraft()
-  } catch {
-    // 补填队列是帮忙的，读不到就安静退场：页头的「刷新」仍然能把它带回来。
-  }
-}
-
-/**
- * 把手里这张卡片的现有值放进格子里。
- *
- * ⚠️ **同一张卡片不重放一次**：后台每读完一轮就 `refresh` 一次（十几秒一轮），
- * 那时候人正一位一位地敲日期——重放等于每十几秒把他打的字清一遍。只有换了
- * 卡片才重新取值。
- */
-function loadFixDraft() {
-  const item = fixCurrent.value
-  if (item && fixDraftFor === item.id) return
-  fixDraftFor = item?.id ?? null
-  fixDraft.value = {
-    date: item?.decided_purchase_date ?? '',
-    source: item ? knownSourceOf(item) ?? '' : ''
-  }
-}
-
-function openFix() {
-  if (!fixQueue.value.length) return
-  fixDismissed.value = false
-  fixOpen.value = true
-  loadFixDraft()
-}
-
-function closeFix() {
-  // ⚠️ 取消一张**自己挑的**卡片不等于说「先不补了」：那会把识别读不出来的那一队
-  // 也一起按下去，而他根本没看过它们。
-  if (fixPick.value) {
-    fixPick.value = null
-    fixDraftFor = null
-    loadFixDraft()
-    return
-  }
-  fixOpen.value = false
-  fixDismissed.value = true
-}
-
-/**
- * 「这张不是进货单」：补填面板上的归档出口。
- *
- * ⚠️ 走的是卡片菜单上**同一条路**（`setNotPurchase` → U01a 的归档接口），不另开
- * 写路径。归档不是删除：原件、读出来的候选与已确认的值一个字都不动，撤销就回来，
- * 所以这里和卡片菜单上一样不问「确定吗」。
- *
- * ⚠️ **不自己动 `fixQueue`**：服务端的内容查询默认排除归档过的页，`setNotPurchase`
- * 末尾的 `refresh()` 会重算队列，这一张自己就不在了。两处各删一次迟早出现
- * 「界面上没了、服务端还在」。队列空了由 `reloadFixQueue` 关掉面板。
- *
- * 人自己挑的那一张（`fixPick`）归档完要放回板子：那张纸已经不用填了，还停在
- * 「请填写这张单据的商家」上，就是在问一个没有答案的问题。
- */
-async function archiveFix() {
-  const item = fixCurrent.value
-  if (!item || fixSaving.value || archiveBusy.value) return
-  await setNotPurchase(item, true)
-  // ⚠️ 归档没成功就不要把人从这张纸上弹走：错误写在按钮上面那一行，他还看着原件。
-  if (stopped || archiveError.value) return
-  if (fixPick.value?.item.id === item.id) {
-    fixPick.value = null
-    fixDraftFor = null
-  }
-  loadFixDraft()
-}
-
-/** 这张先放着：排到队尾，不写任何决定（跳过不是「填错了也认」）。 */
-function skipFix() {
-  if (fixQueue.value.length < 2) { closeFix(); return }
-  fixQueue.value = [...fixQueue.value.slice(1), fixQueue.value[0]]
-  loadFixDraft()
-}
-
-/**
- * 补填这一张：走的是**同一条 `/moves` 命令**（第 4 节），不另开写路径——拖拽、
- * 多选批量、点目标组、这里，四条路进同一个版本检查、同一个幂等键、同一本撤销账。
- */
-async function saveFix() {
-  const item = fixCurrent.value
-  if (!item || !fixReady.value || fixSaving.value) return
-  // ⚠️ 自己挑的那一张**只写他点的那一格**：点「改日期」就只发日期。格子里的商家
-  // 是为了显示才填上的，顺手把它写成人工决定就是一次没人要的覆盖（第 17 节 ②）。
-  // 队列那条路不受影响：它要填的就是识别读不出来的那几格。
-  const fields = fixPick.value?.fields ?? null
-  const date = !fields || fields.includes('purchase_date') ? fixDraft.value.date.trim() : ''
-  const source = !fields || fields.includes('source_name') ? fixDraft.value.source.trim() : ''
-  const zone: DropZone = date && source
-    ? { kind: 'group', purchaseDate: date, sourceName: source }
-    : date ? { kind: 'date', purchaseDate: date } : { kind: 'source', sourceName: source }
-  fixSaving.value = true
-  try {
-    // confirmed：人正看着这一页的原件在填它自己的商家，不是把它拖进别人家的组。
-    await dispatchMove(zone, [item], undefined, true)
-  } finally {
-    fixSaving.value = false
-  }
-  if (stopped) return
-  // 自己挑的那一张填完就回板子上，不接着往下排队。
-  if (fixPick.value?.item.id === item.id) {
-    fixPick.value = null
-    fixDraftFor = null
-    loadFixDraft()
-    return
-  }
-  // dispatchMove 末尾会 refresh，队列随之重算；这张填完了就不在队列里了。
-  if (fixCurrent.value?.id === item.id) skipFix()
-  else loadFixDraft()
-  if (!fixQueue.value.length) fixOpen.value = false
-}
-
-const delay = (ms: number) => new Promise<void>((resolve) => { setTimeout(resolve, ms) })
-
-/**
- * 切页在后台跑。这时候开始识别，只会读到已经切出来的那几页，剩下的留在
- * 「等待识别」里。所以先等切页落定，最多约两分钟；等不到就照常开始，
- * 其余内容可从上传页按「开始/继续填表」续读。失败的切页仍可点「重试文件处理」。
- */
-async function waitForSplit() {
-  const pending = () => batch.value?.files.some((file) => file.status === 'pending') ?? false
-  if (!pending()) return
-  splitting.value = true
-  try {
-    for (let tries = 0; tries < 40; tries += 1) {
-      await delay(3000)
-      if (stopped || !batch.value) return
-      await refresh()
-      if (stopped || !pending()) return
-    }
-  } finally {
-    splitting.value = false
-  }
-}
-
-/**
- * 上传页的「开始/继续填表」会触发识别；其它入口只回看，避免意外调用 OCR。
- *
- * ⚠️ 只认**新的一次**请求：`autoHandled` 记下已经处理过的计数，所以在整理页里
- * 刷新、切到财务表格再切回来都不会再发一轮 OCR 调用。
- */
-async function autoRecognizeIfAsked() {
-  const token = props.autoRecognize
-  if (!token || token === autoHandled) return
-  autoHandled = token
-  if (!batch.value || batch.value.status !== 'open' || recognizing.value) return
-  await waitForSplit()
-  if (stopped || !batch.value || batch.value.status !== 'open') return
-  // 自动这一趟只罩到第一批读完；进入整理页时无需再点一次识别。
-  blocking.value = true
-  await recognize(false)
-}
-
-// --- 选择 -------------------------------------------------------------------
-
-function toggle(item: IntakeItem) {
-  selection.value = selectedIds.value.has(item.id)
-    ? selection.value.filter((selected) => selected.id !== item.id)
-    : [...selection.value, item]
-}
-
-function selectAllPending() {
-  const items = pendingBucket.value?.items ?? []
-  const missing = items.filter((item) => !selectedIds.value.has(item.id))
-  selection.value = missing.length
-    ? [...selection.value, ...missing]
-    : selection.value.filter((item) => !items.some((loaded) => loaded.id === item.id))
-}
-
-function clearSelection() {
-  selection.value = []
-}
-
-// --- 移动 -------------------------------------------------------------------
-
-function nextRequestKey(action: string): string {
-  moveCounter += 1
-  return `org-${batch.value?.id ?? 0}-${action}-${Date.now().toString(36)}-${moveCounter}`
-}
-
-async function dispatchMove(zone: DropZone, items: IntakeItem[], reuseKey?: string, confirmed = false) {
-  if (!batch.value || moving.value) return
-  if (!canMove.value) {
-    conflict.value = '这个批次已经收口或作废，不能再移动内容。'
-    return
-  }
-  // Already in a draft: say why instead of letting the server refuse the batch.
-  const locked = items.filter(isHandedOff)
-  const movable = items.filter((item) => !isHandedOff(item))
-  if (!movable.length) {
-    conflict.value = locked.length === 1
-      ? '这一项正在填表，整理页不能移动它；可在填表页修改分类，或用「撤回填表」退回。'
-      : `选中的 ${locked.length} 项都在填表中，整理页不能移动它们；可在填表页修改分类，或先「撤回填表」。`
-    return
-  }
-  const pending = movable.filter((item) => !alreadyThere(item, zone))
-  if (!pending.length) {
-    notice.value = `选中的内容已经在 ${zoneLabel(zone)}，这一步没有改动任何内容。`
-    return
-  }
-  const action = zoneAction(zone)
-  const target = zoneTarget(zone)
-  // 把一张已经有商家的卡片放进另一家的组里，先问一句（第 17 节 ②）。
-  if (action === 'group' && !confirmed) {
-    const clashing = pending.filter((item) =>
-      knownSourceOf(item) !== null && !sameSource(knownSourceOf(item), target.sourceName))
-    if (clashing.length) {
-      sourceClash.value = {
-        zone, items: pending, target: target.sourceName ?? '',
-        names: [...new Set(clashing.map((item) => knownSourceOf(item) as string))]
-      }
-      return
-    }
-  }
-  const key = reuseKey ?? nextRequestKey(action)
-  moving.value = true
-  notice.value = ''
-  try {
-    const result = await moveIntakeItems(batch.value.id, {
-      request_key: key,
-      action,
-      items: pending.map((item) => ({ id: item.id, version: item.version })),
-      ...(action === 'date' || action === 'group' ? { purchase_date: target.purchaseDate as string } : {}),
-      ...(action === 'source' || action === 'group' ? { source_name: target.sourceName as string } : {})
-    })
-    const moved = new Set(result.items.map((item) => item.id))
-    selection.value = selection.value.filter((item) => !moved.has(item.id))
-    const skipped = locked.length ? `，另有 ${locked.length} 项在填表中没有移动` : ''
-    lastMove.value = {
-      id: result.move_id,
-      text: `已把 ${result.items.length} 项移到 ${zoneLabel(zone)}${skipped}`
-    }
-    failed.value = null
-    conflict.value = ''
-    error.value = ''
-    if (zone.kind !== 'pending') expanded.value = [...new Set([...expanded.value, bucketKey(target)])]
-    await refresh()
-  } catch (reason) {
-    if (reason instanceof ApiError && reason.status === 409) {
-      // The server rolled the whole move back, so nothing moved by halves.
-      conflict.value = `${reason.message}（没有内容被改动）`
-      failed.value = null
-      await refresh()
-    } else {
-      error.value = errorMessage(reason)
-      failed.value = { key, zone, items: pending }
-    }
-  } finally {
-    moving.value = false
-  }
-}
-
-/**
- * 「合并过去」还是「只改日期」。
- *
- * 只改日期这一条走的是普通的 `date` 命令：卡片自己的商家（人定的或纸面读出的）
- * 一个字不动，于是它会在那一天下面**自成一组**，而不是并进别人家。
- */
-function resolveSourceClash(keepSource: boolean) {
-  const ask = sourceClash.value
-  if (!ask) return
-  sourceClash.value = null
-  const target = zoneTarget(ask.zone)
-  if (!keepSource) { void dispatchMove(ask.zone, ask.items, undefined, true); return }
-  if (target.purchaseDate) void dispatchMove({ kind: 'date', purchaseDate: target.purchaseDate }, ask.items)
-}
-
-function retryFailedMove() {
-  const pendingRetry = failed.value
-  if (pendingRetry) void dispatchMove(pendingRetry.zone, pendingRetry.items, pendingRetry.key)
-}
-
-async function undoLast() {
-  const move = lastMove.value
-  if (!batch.value || !move || moving.value) return
-  moving.value = true
-  try {
-    await undoIntakeMove(batch.value.id, move.id)
-    lastMove.value = null
-    conflict.value = ''
-    notice.value = '已撤销上一步移动。'
-    await refresh()
-  } catch (reason) {
-    if (reason instanceof ApiError && reason.status === 409) conflict.value = reason.message
-    else error.value = errorMessage(reason)
-  } finally {
-    moving.value = false
-  }
-}
-
-/** 移入所选 on a group, and the keyboard equivalent of dropping. */
-function moveSelected(zone: DropZone) {
-  if (selection.value.length) void dispatchMove(zone, [...selection.value])
-}
+const closeCardMenu = () => { cardMenu.value = null }
+const archiveItem = (item: IntakeItem, archive: boolean) =>
+  setNotPurchase(item, archive, closeCardMenu)
 
 // --- 送入审核（M08 的命令，闭环的下一步） -----------------------------------
 
@@ -1016,7 +231,7 @@ async function startOne(item: IntakeItem, purchaseDate: string | null, sourceNam
  * marked 编辑中 with no way in.
  */
 function resumeForm(item: IntakeItem) {
-  cardMenu.value = null
+  closeCardMenu()
   if (item.review_invoice_id === null) {
     conflict.value = '这一项的填表草稿找不到了，请刷新整理页。'
     return
@@ -1026,7 +241,7 @@ function resumeForm(item: IntakeItem) {
 
 /** Asks first: withdrawing throws away what was typed into that draft. */
 function askWithdraw(items: IntakeItem[]) {
-  cardMenu.value = null
+  closeCardMenu()
   const editing = items.filter((item) => isHandedOff(item) && item.review_status !== 'completed')
   if (!editing.length) {
     conflict.value = items.some(isHandedOff)
@@ -1087,13 +302,6 @@ async function confirmWithdraw() {
  * ⚠️ **不进撤销日志**：删除不可撤销，塞进去会做出一个点下去什么也恢复不了的
  * 「撤销上一步」（第 16 节踩过这个坑）。所以删完要把 `lastMove` 清掉。
  */
-const deleteSelectedBlocked = computed(() => {
-  const started = selection.value.filter(isHandedOff)
-  if (!canMove.value) return '这个批次已经收口或作废，不能删除内容。'
-  if (started.length) return `其中 ${started.length} 项已经开始填表，先撤回填表再删`
-  return ''
-})
-
 function askDeleteSelected() {
   if (deleteSelectedBlocked.value || !selection.value.length) return
   deleteSelectedAsk.value = [...selection.value]
@@ -1143,7 +351,7 @@ async function confirmDeleteSelected() {
  * （一个回到「还没开始填」，一个直接落进新的空表），不合成一个按钮。
  */
 function askRefill(item: IntakeItem) {
-  cardMenu.value = null
+  closeCardMenu()
   if (item.review_status !== 'completed') {
     conflict.value = '这一项还没有完成，要重来请用「撤回填表」。'
     return
@@ -1222,7 +430,7 @@ function openCardMenu(item: IntakeItem) {
 
 function openPanel(items: IntakeItem[]) {
   if (!items.length) return
-  cardMenu.value = null
+  closeCardMenu()
   panel.value = {
     items, dateMode: 'pick', date: '', typedDate: '', sourceMode: 'unknown', source: '', typedSource: ''
   }
@@ -1279,102 +487,40 @@ function submitPanel() {
   void dispatchMove(zone, items)
 }
 
-async function openGroupEdit(kind: 'date' | 'source', targets: BoardTarget[], value: string, count: number) {
-  if (!batch.value || !canMove.value || loadingGroupEdit.value) return
-  if (count > 200) { error.value = '这一组超过 200 项，请勾选一部分卡片，用「移到…」分批修改。'; return }
-  loadingGroupEdit.value = true
-  try {
-    const pages = await Promise.all(targets.map((target) => getIntakeGroupItems(batch.value!.id, target, 200)))
-    if (pages.some((page) => page.total > 200)) { error.value = '这一组超过 200 项，请分批修改。'; return }
-    const items = pages.flatMap((page) => page.items)
-    if (!items.length) { error.value = '组内没有可修改的内容，请刷新。'; return }
-    groupEdit.value = { kind, items, value }
-    error.value = ''
-  } catch (reason) { error.value = errorMessage(reason) }
-  finally { loadingGroupEdit.value = false }
-}
-
-/**
- * 只改这一张卡片的商家（第 17 节 ①）。
- *
- * 用的是组上「修改商家」那条同一个命令（`action: "source"`，带版本检查与撤销
- * 记录），只是作用在一项上，日期一个字不动。
- *
- * ⚠️ 弹的是**补填队列那一张面板**，和「改日期」一样（2026-12-07 反馈）：商家名
- * 也印在纸上，光一个小对话框加一排名字，人只能凭记忆认。可点的名字面板自己
- * 有（`fixChoices`：这张纸读出的，加这一批已有的），所以这里只管把现有的值放
- * 进格子。
- */
-function openSourceEdit(item: IntakeItem) {
-  cardMenu.value = null
-  if (!canMove.value) { conflict.value = '这个批次已经结束，不能再修改商家。'; return }
-  if (isHandedOff(item)) {
-    conflict.value = '这一项正在填表，整理页不能改它的商家；可在填表页修改，或先「撤回填表」。'
-    return
-  }
-  fixPick.value = { item, fields: ['source_name'] }
-  fixDraftFor = item.id
-  fixDraft.value = {
-    date: item.decided_purchase_date ?? '',
-    source: item.decided_source_name ?? paperSourceOf(item) ?? ''
-  }
-  error.value = ''
-}
-
-/**
- * 只改这一张卡片的日期（2026-12-02 反馈）。
- *
- * ⚠️ 弹的是**补填队列那一张面板**，不是一个小对话框（同日第二次反馈）：日期就
- * 写在纸上，不给原件就只能凭记忆填。两条路因此共用同一块界面，区别只有「要填
- * 哪一格是点的时候定的」。保存走 `action: "date"`，只写日期——「只定了商家，还缺
- * 日期」那一组的商家是人定的，别被一次补日期顺手改掉。
- */
-function openDateEdit(item: IntakeItem) {
-  cardMenu.value = null
-  if (!canMove.value) { conflict.value = '这个批次已经结束，不能再修改日期。'; return }
-  if (isHandedOff(item)) {
-    conflict.value = '这一项正在填表，整理页不能改它的日期；可在填表页修改，或先「撤回填表」。'
-    return
-  }
-  const paper = item.candidates.find(
-    (candidate) => candidate.field === 'purchase_date' && candidate.value)?.value ?? null
-  fixPick.value = { item, fields: ['purchase_date'] }
-  fixDraftFor = item.id
-  fixDraft.value = {
-    date: item.decided_purchase_date ?? paper ?? '',
-    source: knownSourceOf(item) ?? ''
-  }
-  error.value = ''
-}
-
-function saveGroupEdit() {
-  const edit = groupEdit.value
-  if (!edit) return
-  const value = edit.value.trim()
-  if (edit.kind === 'date' && !isIsoDate(value)) { error.value = '请填写合法的 YYYY-MM-DD 日期。'; return }
-  if (edit.kind === 'source' && !value) { error.value = '请填写商家名称。'; return }
-  groupEdit.value = null
-  const zone: DropZone = edit.kind === 'date'
-    ? { kind: 'date', purchaseDate: value } : { kind: 'source', sourceName: value }
-  void dispatchMove(zone, edit.items)
-}
-
 function sendToPending(items: IntakeItem[]) {
-  cardMenu.value = null
-  if (items.length) void dispatchMove(PENDING_ZONE, items)
-}
-
-function confirmSuggestedDate(item: IntakeItem, date: string) {
-  if (!isIsoDate(date)) { error.value = '日期建议无效，请在「移到…」里填写日期。'; return }
-  const zone: DropZone = item.decided_source_name
-    ? { kind: 'group', purchaseDate: date, sourceName: item.decided_source_name }
-    : { kind: 'date', purchaseDate: date }
-  void dispatchMove(zone, [item])
+  closeCardMenu()
+  dispatchToPending(items)
 }
 
 function openPreview(item: IntakeItem) {
-  cardMenu.value = null
+  closeCardMenu()
   preview.value = item
+}
+
+/** 卡片菜单上的「改日期 / 改商家」先把菜单收掉，再弹补填那张面板。 */
+function editDateOf(item: IntakeItem) {
+  closeCardMenu()
+  recognition.openDateEdit(item)
+}
+
+function editSourceOf(item: IntakeItem) {
+  closeCardMenu()
+  recognition.openSourceEdit(item)
+}
+
+/** 补填面板上的「这张不是进货单」走卡片菜单那条同一条归档路。 */
+const archiveFix = () => recognition.archiveFix((item) => archiveItem(item, true))
+
+/**
+ * 板子上三处卡片共用的接线（待归类、日期组、缺日期组）。
+ * `BoardCards.vue` 只认这一个对象，所以三处不会各自漂走。
+ */
+const cardActions: CardActions = {
+  toggle, preview: openPreview, menu: openCardMenu, drag: beginDrag,
+  confirmDate: confirmSuggestedDate, resume: resumeForm,
+  withdraw: (item) => askWithdraw([item]), refill: askRefill,
+  start: (item, purchaseDate, sourceName) => { void startOne(item, purchaseDate, sourceName) },
+  editSource: editSourceOf, editDate: editDateOf, startProblem
 }
 
 /**
@@ -1395,13 +541,13 @@ function menuPending() {
 
 function menuToggle() {
   if (cardMenu.value) toggle(cardMenu.value)
-  cardMenu.value = null
+  closeCardMenu()
 }
 
 async function menuDelete() {
   const item = cardMenu.value
   if (!item) return
-  cardMenu.value = null
+  closeCardMenu()
   deleteAsk.value = item
   deleteInvoice.value = null
   deleteError.value = ''
@@ -1461,27 +607,17 @@ function viewerSource(item: IntakeItem | null): IntakeSource[] {
 }
 const previewSource = computed<IntakeSource[]>(() => viewerSource(preview.value))
 const fixSource = computed<IntakeSource[]>(() => viewerSource(fixCurrent.value))
-/** 补填面板里能直接点的商家名：这张纸自己读出的，加上这一批已经有的。 */
-const fixChoices = computed(() => {
-  const paper = fixCurrent.value ? paperSourceOf(fixCurrent.value) : null
-  return [...new Set([...(paper ? [paper] : []), ...knownSources.value])]
-})
 
 watch(() => props.batchId, (next, previous) => {
   if (next === previous || next === null) return
-  batch.value = null
-  groups.value = []
-  buckets.value = {}
-  expanded.value = []
-  manuallyClosed.clear()
-  selection.value = []
+  reset()
   void boot()
 })
 watch(() => props.active, (active) => {
   if (active && batch.value) void refresh()
 })
 // 组件已经挂着、只是从上传页又按了一次「开始/继续填表」时，`boot` 不会重跑。
-watch(() => props.autoRecognize, () => { if (!loading.value) void autoRecognizeIfAsked() })
+watch(() => props.autoRecognize, () => { if (!loading.value) void recognition.autoRecognizeIfAsked() })
 
 function bindSticker() {
   detachSticker()
@@ -1505,7 +641,6 @@ onMounted(() => {
   }, 3000)
 })
 onUnmounted(() => {
-  stopped = true
   stopViewport()
   detachSticker()
   cancelBoardDrag()
@@ -1604,14 +739,9 @@ onUnmounted(() => {
             <text v-else>待归类是空的——这一批的内容都已经有日期或商家了。</text>
           </view>
           <view v-else class="cards">
-            <IntakeCard v-for="item in pendingBucket.items" :key="item.id" :item="item"
-              :selected="selectedIds.has(item.id)" :draggable="canDrag && canMove" :confirmable="canMove && !moving"
-              :compact="narrow"
-              :proposed-date="false" :proposed-source="false" :start-problem="startProblem(item, null, null)"
-              @toggle="toggle(item)" @preview="openPreview(item)" @menu="openCardMenu(item)"
-              @drag="beginDrag(item, $event)" @confirm-date="confirmSuggestedDate(item, $event)"
-              @resume="resumeForm(item)" @withdraw="askWithdraw([item])" @refill="askRefill(item)" @start="startOne(item, null, null)"
-              @edit-source="openSourceEdit(item)" @edit-date="openDateEdit(item)" />
+            <BoardCards :bucket="pendingBucket" :target="PENDING" :selected-ids="selectedIds"
+              :actions="cardActions" :draggable="canDrag && canMove" :confirmable="canMove && !moving"
+              :compact="narrow" />
             <button v-if="pendingBucket.items.length < pendingBucket.total" class="ui-button secondary"
               :disabled="pendingBucket.loading" @click="loadBucket(PENDING, true)">
               加载更多（还有 {{ pendingBucket.total - pendingBucket.items.length }} 项）
@@ -1636,76 +766,15 @@ onUnmounted(() => {
                用户说的「拖到 Day1 里面」指的就是这一整块。里面的商家组各有自己的
                `data-drop-key`，`closest()` 取最近的那个，所以放到某一家头上仍然是
                「日期和商家一起定」。 -->
-          <view v-for="section in board.dated" :key="section.purchaseDate" class="ui-card section"
-            :class="zoneClass({ kind: 'date', purchaseDate: section.purchaseDate })"
-            :data-drop-key="dropKey({ kind: 'date', purchaseDate: section.purchaseDate })">
-            <view class="section-head" :class="zoneClass({ kind: 'date', purchaseDate: section.purchaseDate })">
-              <view class="section-title-wrap">
-                <text class="date-label">{{ monthDayLabel(section.purchaseDate) }}</text>
-                <text class="muted">{{ yearLabel(section.purchaseDate) }} · {{ section.itemCount }} 项<text v-if="section.suggestedCount"> · 系统建议 {{ section.suggestedCount }} 项</text></text>
-              </view>
-              <button class="ui-button ghost small" :disabled="loadingGroupEdit || moving || !canMove"
-                @click="openGroupEdit('date', section.groups, section.purchaseDate, section.itemCount)">修改日期</button>
-              <button v-if="section.itemCount === 0" class="ui-button ghost small" :disabled="dateBusy || !canMove"
-                @click="dateToDelete = section.purchaseDate">删除类别</button>
-              <button class="ui-button secondary small" :disabled="!selection.length || moving || !canMove"
-                @click="moveSelected({ kind: 'date', purchaseDate: section.purchaseDate })">
-                只定这一天（{{ selection.length }}）
-              </button>
-            </view>
-            <text v-if="section.itemCount === 0" class="muted empty-inline">这个日期暂无内容，可把原件拖到这里，或选中后点「只定这一天」。</text>
-            <view v-for="group in section.groups" :key="group.sourceName ?? 'unknown'" class="group"
-              :class="zoneClass({ kind: 'group', purchaseDate: section.purchaseDate, sourceName: group.sourceName })"
-              :data-drop-key="dropKey({ kind: 'group', purchaseDate: section.purchaseDate, sourceName: group.sourceName })">
-              <view class="group-head">
-                <text class="group-name" :class="{ unknown: group.sourceName === null }">
-                  {{ group.sourceName ?? '商家待定' }} · {{ group.itemCount }} 项
-                </text>
-                <text v-if="group.suggestedCount" class="muted">系统建议 {{ group.suggestedCount }} 项</text>
-                <view class="group-actions">
-                  <button class="ui-button ghost small" :disabled="loadingGroupEdit || moving || !canMove"
-                    @click="openGroupEdit('source', [{ purchaseDate: section.purchaseDate, sourceName: group.sourceName }], group.sourceName ?? '', group.itemCount)">修改商家</button>
-                  <button class="ui-button secondary small" :disabled="!selection.length || moving || !canMove"
-                    @click="moveSelected({ kind: 'group', purchaseDate: section.purchaseDate, sourceName: group.sourceName })">
-                    移入所选（{{ selection.length }}）
-                  </button>
-                  <!-- 2026-12-13：组上那个「勾选多个文件填表」没有了。填表一次一张，
-                       入口是卡片上的「开始填表」。勾选本身留着，它还给
-                       「移入所选」「修改商家」这些分组操作用。 -->
-                  <button class="ui-button ghost small"
-                    @click="toggleExpanded({ purchaseDate: section.purchaseDate, sourceName: group.sourceName })">
-                    {{ isExpanded({ purchaseDate: section.purchaseDate, sourceName: group.sourceName }) ? '收起' : '查看内容' }}
-                  </button>
-                </view>
-              </view>
-              <view v-if="isExpanded({ purchaseDate: section.purchaseDate, sourceName: group.sourceName })" class="cards">
-                <text v-if="buckets[bucketKey({ purchaseDate: section.purchaseDate, sourceName: group.sourceName })]?.loading
-                  && !buckets[bucketKey({ purchaseDate: section.purchaseDate, sourceName: group.sourceName })]?.items.length"
-                  class="muted" role="status">正在读取…</text>
-                <text v-else-if="buckets[bucketKey({ purchaseDate: section.purchaseDate, sourceName: group.sourceName })]?.error"
-                  class="conflict-text" role="alert">
-                  {{ buckets[bucketKey({ purchaseDate: section.purchaseDate, sourceName: group.sourceName })].error }}
-                </text>
-                <IntakeCard
-                  v-for="item in buckets[bucketKey({ purchaseDate: section.purchaseDate, sourceName: group.sourceName })]?.items ?? []"
-                  :key="item.id" :item="item" :selected="selectedIds.has(item.id)" :draggable="canDrag && canMove" :confirmable="canMove && !moving"
-                  :proposed-date="!item.decided_purchase_date" :proposed-source="!item.decided_source_name && group.sourceName !== null"
-                  :start-problem="startProblem(item, section.purchaseDate, group.sourceName)"
-                  @toggle="toggle(item)" @preview="openPreview(item)" @menu="openCardMenu(item)"
-                  @drag="beginDrag(item, $event)" @confirm-date="confirmSuggestedDate(item, $event)"
-                  @resume="resumeForm(item)" @withdraw="askWithdraw([item])" @refill="askRefill(item)"
-                  @start="startOne(item, section.purchaseDate, group.sourceName)"
-                  @edit-source="openSourceEdit(item)" @edit-date="openDateEdit(item)" />
-                <button
-                  v-if="(buckets[bucketKey({ purchaseDate: section.purchaseDate, sourceName: group.sourceName })]?.items.length ?? 0)
-                    < (buckets[bucketKey({ purchaseDate: section.purchaseDate, sourceName: group.sourceName })]?.total ?? 0)"
-                  class="ui-button secondary"
-                  @click="loadBucket({ purchaseDate: section.purchaseDate, sourceName: group.sourceName }, true)">
-                  加载更多
-                </button>
-              </view>
-            </view>
-          </view>
+          <BoardDateSection v-for="section in board.dated" :key="section.purchaseDate"
+            :section="section" :buckets="buckets" :expanded-keys="expanded" :selected-ids="selectedIds"
+            :selection-count="selection.length" :can-move="canMove" :can-drag="canDrag"
+            :moving="moving" :loading-group-edit="loadingGroupEdit" :date-busy="dateBusy"
+            :dragging="dragging !== null" :hover-key="hoverKey" :actions="cardActions"
+            @toggle-expanded="toggleExpanded" @load-more="loadBucket($event, true)"
+            @edit-date="(targets, value, count) => openGroupEdit('date', targets, value, count)"
+            @edit-source="(target, value, count) => openGroupEdit('source', [target], value, count)"
+            @move-selected="moveSelected" @delete-date="dateToDelete = $event" />
 
           <view v-if="board.undated.length" class="ui-card section">
             <view class="section-head plain">
@@ -1724,15 +793,9 @@ onUnmounted(() => {
                 </button>
               </view>
               <view v-if="isExpanded(group)" class="cards">
-                <IntakeCard v-for="item in buckets[bucketKey(group)]?.items ?? []" :key="item.id" :item="item"
-                  :selected="selectedIds.has(item.id)" :draggable="canDrag && canMove" :confirmable="canMove && !moving"
-                  :proposed-date="false" :proposed-source="!item.decided_source_name"
-                  :start-problem="startProblem(item, null, group.sourceName)"
-                  @toggle="toggle(item)" @preview="openPreview(item)" @menu="openCardMenu(item)"
-                  @drag="beginDrag(item, $event)" @confirm-date="confirmSuggestedDate(item, $event)"
-                  @resume="resumeForm(item)" @withdraw="askWithdraw([item])" @refill="askRefill(item)"
-                  @start="startOne(item, null, group.sourceName)"
-                  @edit-source="openSourceEdit(item)" @edit-date="openDateEdit(item)" />
+                <BoardCards :bucket="buckets[bucketKey(group)] ?? null" :target="group"
+                  :selected-ids="selectedIds" :actions="cardActions"
+                  :draggable="canDrag && canMove" :confirmable="canMove && !moving" />
               </view>
             </view>
           </view>
@@ -1752,7 +815,7 @@ onUnmounted(() => {
                 <view class="archived-actions">
                   <button class="ui-button ghost small" @click="openPreview(item)">看原件</button>
                   <button class="ui-button secondary small" :disabled="!canMove || archiveBusy"
-                    @click="setNotPurchase(item, false)">撤销归档</button>
+                    @click="archiveItem(item, false)">撤销归档</button>
                 </view>
               </view>
             </view>
@@ -1899,7 +962,7 @@ onUnmounted(() => {
           <!-- U01a（导师第 8 条）：废油回收单、外卖平台出餐单一下归档，不用删掉、
                也不用一行行写跳过原因。⚠️ 它不是红的——归档不丢任何东西。 -->
           <button class="ui-button secondary" :disabled="!canMove || archiveBusy"
-            @click="setNotPurchase(cardMenu, true)">这不是进货单</button>
+            @click="archiveItem(cardMenu, true)">这不是进货单</button>
         </template>
         <button class="ui-button secondary" @click="menuToggle">
           {{ selectedIds.has(cardMenu.id) ? '取消选中' : '选中这一张' }}
