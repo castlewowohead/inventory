@@ -29,6 +29,7 @@ from src.models import (
     INTAKE_FILE_STATUS_READY,
     INTAKE_ITEM_KIND_PAGE,
 )
+from src.repositories.intake.batches import IntakeItemRepository
 from src.services.intake.batches import IntakeService
 from src.services.intake.ingest import (
     ERROR_BYTES_MISSING,
@@ -439,6 +440,121 @@ def test_an_already_ingested_file_says_so_instead_of_splitting_again(
     assert repeat.outcome == OUTCOME_ALREADY_INGESTED
     assert repeat.page_count == 1
     assert repeat.items == ()
+
+
+def test_两个切页者的事务重叠时报冲突而不是_500(
+    intake_service: IntakeService,
+    storage: LocalFileStorage,
+    batch_id: int,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`status` 那道闸门是 check-then-act，挡不住**事务重叠**的两个切页者。
+
+    上面几个用例验的都是**先后**：第一个切完了，第二个才来读状态，于是读到 `ready`
+    就走掉。这一个验的是**同时**：两个切页者各自在自己的事务里读到 `pending`，
+    都往下走。⚠️ 这正是线上那一幕——上传入口的后台线程刚开始切，前端紧接着调一次
+    `/process`（2026-12-14 实测每传一份文件必现一次 500：
+    `UNIQUE constraint failed: intake_items.batch_file_id, intake_items.page_no`）。
+
+    这里不起线程：用 `IntakeItemRepository.add` 的第一次调用当切入点，在**同一个
+    事务中途**把另一次切页整份跑完并提交，比抢时序确定得多。
+    """
+    service = IntakeIngestService(
+        intake_service,
+        file_storage=storage,
+        upload_max_bytes=64 * 1024,
+        scheduler=_NeverRuns(),
+    )
+    file_id = service.upload(batch_id, upload_of("two.pdf", pdf_bytes(2))).ref.id
+
+    real_add = IntakeItemRepository.add
+    fired: list[int] = []
+
+    def add_once(self: IntakeItemRepository, item):  # noqa: ANN001, ANN202
+        if not fired:
+            fired.append(1)
+            # 另一个切页者在这中间整份切完并提交。
+            intake_service.record_items(file_id, pages=(1, 2))
+        return real_add(self, item)
+
+    monkeypatch.setattr(IntakeItemRepository, "add", add_once)
+
+    with pytest.raises(ConflictError) as conflict:
+        intake_service.record_items(file_id, pages=(1, 2))
+
+    assert conflict.value.details == {
+        "batch_file_id": file_id,
+        "status": INTAKE_FILE_STATUS_READY,
+    }
+    # 输的那一方一页都没写进去：页还是赢的那一方切出来的两页，id 稳定。
+    items = intake_service.list_items(batch_id).items
+    assert [item.page_no for item in items] == [1, 2]
+
+
+def test_抢输了的切页者汇报已经切过而不是把异常抛给调用方(
+    intake_service: IntakeService,
+    storage: LocalFileStorage,
+    batch_id: int,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """同一幕，从 `ingest_file` 这一层看：它是本方法文档里的第二种结局，不是失败。
+
+    这一层把 409 咽下去是有条件的——文件必须真的 `ready` 了。咽早了就会对一个根本
+    没有页的文件说「切好了」。
+    """
+    service = IntakeIngestService(
+        intake_service,
+        file_storage=storage,
+        upload_max_bytes=64 * 1024,
+        scheduler=_NeverRuns(),
+    )
+    file_id = service.upload(batch_id, upload_of("three.pdf", pdf_bytes(3))).ref.id
+
+    real_add = IntakeItemRepository.add
+    fired: list[int] = []
+
+    def add_once(self: IntakeItemRepository, item):  # noqa: ANN001, ANN202
+        if not fired:
+            fired.append(1)
+            intake_service.record_items(file_id, pages=(1, 2, 3))
+        return real_add(self, item)
+
+    monkeypatch.setattr(IntakeItemRepository, "add", add_once)
+
+    result = service.ingest_file(file_id)
+
+    assert result.outcome == OUTCOME_ALREADY_INGESTED
+    assert result.page_count == 3
+    assert result.items == ()
+    assert result.ref.status == INTAKE_FILE_STATUS_READY
+    assert [item.page_no for item in intake_service.list_items(batch_id).items] == [
+        1,
+        2,
+        3,
+    ]
+
+
+def test_批次在切页中途被收口仍然抛出去而不是谎称已经切过(
+    intake_service: IntakeService,
+    storage: LocalFileStorage,
+    batch_id: int,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """只有「真的切好了」才咽下 409。批次被收口时文件还是 `pending`，页一张都没有。"""
+    service = IntakeIngestService(
+        intake_service,
+        file_storage=storage,
+        upload_max_bytes=64 * 1024,
+        scheduler=_NeverRuns(),
+    )
+    file_id = service.upload(batch_id, upload_of("late.pdf", pdf_bytes(2))).ref.id
+    intake_service.close_batch(batch_id)
+
+    with pytest.raises(ConflictError):
+        service.ingest_file(file_id)
+
+    assert intake_service.get_file(file_id).status == INTAKE_FILE_STATUS_PENDING
+    assert intake_service.list_items(batch_id).total == 0
 
 
 def test_a_removed_file_is_not_silently_split_again(

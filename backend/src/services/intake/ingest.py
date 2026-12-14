@@ -437,7 +437,8 @@ class IntakeIngestService:
 
         - 切成了 → `ready`，`item_count` 是页数。
         - 已经切过 → 原样返回，页的 id 不变（`already_ingested`）。失败之后又被
-          重试到的、但页其实早就切好的文件也走这一条。
+          重试到的、但页其实早就切好的文件也走这一条；⚠️ **「我读状态的时候还没切、
+          落库的时候别人已经切完了」也走这一条**（见下面那个 `except`）。
         - 字节取不到、PDF 打不开、图片坏了、格式不受理 → `failed` + 原因，可重试。
         - 文件已从批次撤掉 → 冲突（撤掉的东西不该被偷偷切回来）。
         """
@@ -469,16 +470,37 @@ class IntakeIngestService:
             )
 
         fmt = sniff_format(content)
-        if fmt is DocumentFormat.PDF:
-            return self._ingest_pdf(ref, content)
-        if fmt in _IMAGE_FORMATS:
+        if fmt is not DocumentFormat.PDF and fmt not in _IMAGE_FORMATS:
+            return self._failed(
+                ref,
+                ERROR_CONTENT_UNSUPPORTED,
+                f"{ref.original_name} 的内容既不是图片也不是 PDF（文件头认不出来）。"
+                "文件名的后缀可能与真实内容不一致，请确认后重新上传。",
+            )
+
+        try:
+            if fmt is DocumentFormat.PDF:
+                return self._ingest_pdf(ref, content)
             return self._ingest_image(ref, content, fmt)
-        return self._failed(
-            ref,
-            ERROR_CONTENT_UNSUPPORTED,
-            f"{ref.original_name} 的内容既不是图片也不是 PDF（文件头认不出来）。"
-            "文件名的后缀可能与真实内容不一致，请确认后重新上传。",
-        )
+        except ConflictError:
+            # 上面那个 `status` 判断是在**另一个事务**里读的，读完到这里落库之间，
+            # 另一个切页者可能整份切完了——上传入口的后台线程刚开始切、前端紧接着
+            # 调一次 `/process` 就是这一幕。回读一次：文件真的已经 `ready` 了，
+            # 那就是本方法文档里的第二种结局（`already_ingested`），不是失败。
+            # ⚠️ 只认这一种。批次刚被收口、文件刚被撤掉同样抛 409，那时状态**不是**
+            # `ready`，原样抛出去——把它们一起咽下等于说「切好了」，而页根本没有。
+            fresh = self._intake.get_file(batch_file_id)
+            if fresh.status != INTAKE_FILE_STATUS_READY:
+                raise
+            logger.info(
+                "intake ingest lost the race, pages already recorded batch_file=%s",
+                batch_file_id,
+            )
+            return IngestedFile(
+                ref=fresh,
+                outcome=OUTCOME_ALREADY_INGESTED,
+                page_count=fresh.item_count or 0,
+            )
 
     def _ingest_pdf(self, ref: IntakeFileRefView, content: bytes) -> IngestedFile:
         """一份 PDF → 每页一个内容。

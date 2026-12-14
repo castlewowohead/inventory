@@ -32,6 +32,7 @@ from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 from typing import Any, Final, Mapping, Sequence
 
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from src.db import Database
@@ -1009,6 +1010,10 @@ class IntakeService:
 
         整个过程在**一个事务**里：内容、`item_count` 与 `status` 共同提交。切到一半
         出错时文件退回原状，不会留下「已就绪但只有三页」这种半套关系。
+
+        ⚠️ **「别人已经切过了」有两道防线**：下面那个 `status` 判断给看得懂的话，
+        `(batch_file_id, page_no)` 上的唯一索引挡并发。两道都报 409，因为它们说的
+        是同一件事——只是第二道要等到 flush 才知道（理由见那个 `except`）。
         """
         if (pages is None) == (rows is None):
             raise ValidationError(
@@ -1023,60 +1028,83 @@ class IntakeService:
                 "按页切的文件没有工作表名。", details={"field": "sheet_name"}
             )
 
-        with self._database.unit_of_work() as session:
-            batch_file = self._load_batch_file(session, batch_file_id)
-            self._require_batch_active(batch_file.batch)
-            if batch_file.status not in (
-                INTAKE_FILE_STATUS_PENDING,
-                INTAKE_FILE_STATUS_FAILED,
-            ):
-                raise ConflictError(
-                    f"文件 {batch_file.original_name} 当前是 {batch_file.status}，"
-                    "不能再登记一次内容。",
-                    details={
-                        "batch_file_id": batch_file.id,
-                        "status": batch_file.status,
-                    },
+        try:
+            with self._database.unit_of_work() as session:
+                batch_file = self._load_batch_file(session, batch_file_id)
+                self._require_batch_active(batch_file.batch)
+                if batch_file.status not in (
+                    INTAKE_FILE_STATUS_PENDING,
+                    INTAKE_FILE_STATUS_FAILED,
+                ):
+                    raise ConflictError(
+                        f"文件 {batch_file.original_name} 当前是 {batch_file.status}，"
+                        "不能再登记一次内容。",
+                        details={
+                            "batch_file_id": batch_file.id,
+                            "status": batch_file.status,
+                        },
+                    )
+
+                items = IntakeItemRepository(session)
+                created: list[IntakeItem] = []
+                if pages is not None:
+                    for page_no in _positive_ordinals(pages, field="pages"):
+                        created.append(
+                            items.add(
+                                IntakeItem(
+                                    batch_file_id=batch_file.id,
+                                    kind=INTAKE_ITEM_KIND_PAGE,
+                                    page_no=page_no,
+                                )
+                            )
+                        )
+                else:
+                    assert rows is not None
+                    batch_file.sheet_name = clean_sheet
+                    for row_no in _positive_ordinals(rows, field="rows"):
+                        created.append(
+                            items.add(
+                                IntakeItem(
+                                    batch_file_id=batch_file.id,
+                                    kind=INTAKE_ITEM_KIND_ROW,
+                                    row_no=row_no,
+                                )
+                            )
+                        )
+
+                batch_file.status = INTAKE_FILE_STATUS_READY
+                batch_file.item_count = len(created)
+                batch_file.error_code = None
+                batch_file.error_message = None
+                session.flush()
+                logger.info(
+                    "intake items recorded batch_file=%s count=%s",
+                    batch_file.id,
+                    len(created),
                 )
-
-            items = IntakeItemRepository(session)
-            created: list[IntakeItem] = []
-            if pages is not None:
-                for page_no in _positive_ordinals(pages, field="pages"):
-                    created.append(
-                        items.add(
-                            IntakeItem(
-                                batch_file_id=batch_file.id,
-                                kind=INTAKE_ITEM_KIND_PAGE,
-                                page_no=page_no,
-                            )
-                        )
-                    )
-            else:
-                assert rows is not None
-                batch_file.sheet_name = clean_sheet
-                for row_no in _positive_ordinals(rows, field="rows"):
-                    created.append(
-                        items.add(
-                            IntakeItem(
-                                batch_file_id=batch_file.id,
-                                kind=INTAKE_ITEM_KIND_ROW,
-                                row_no=row_no,
-                            )
-                        )
-                    )
-
-            batch_file.status = INTAKE_FILE_STATUS_READY
-            batch_file.item_count = len(created)
-            batch_file.error_code = None
-            batch_file.error_message = None
-            session.flush()
+                return tuple(IntakeItemView.of(item) for item in created)
+        except IntegrityError as error:
+            # 上面那道 `status` 闸门是 check-then-act：两个切页者各自在自己的事务里
+            # 读到 `pending`，都往下走，先提交的赢，后一个撞上
+            # `(batch_file_id, page_no)` 的唯一索引。⚠️ **这不是假设**：上传入口的
+            # 后台线程刚开始切、前端紧接着调一次 `/process`，就是这一幕
+            # （2026-12-14 实测，每传一份文件必现一次 500）。
+            # 与「确认同一行」那条同源：第一道防线给看得懂的话，数据库上的唯一索引
+            # 挡并发，撞上了翻译成同一句 409 而不是 500。
+            # ⚠️ 本次请求自己带重复页号的情形在 `_positive_ordinals` 就拦掉了，
+            # 所以撞上这条索引**只可能**是并发；但仍然回读一次确认，不靠解析
+            # 数据库的报错文本下结论。事务已经回滚，没有写进去半套页。
+            ref = self.get_file(batch_file_id)
+            if ref.status != INTAKE_FILE_STATUS_READY:
+                raise
             logger.info(
-                "intake items recorded batch_file=%s count=%s",
-                batch_file.id,
-                len(created),
+                "concurrent split blocked by unique index batch_file=%s",
+                batch_file_id,
             )
-            return tuple(IntakeItemView.of(item) for item in created)
+            raise ConflictError(
+                f"文件 {ref.original_name} 的内容已经由另一次切页登记过了。",
+                details={"batch_file_id": ref.id, "status": ref.status},
+            ) from error
 
     def fail_file(
         self, batch_file_id: int, *, error_code: str, error_message: str
