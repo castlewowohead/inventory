@@ -1,4 +1,11 @@
-/.claude/
+/.claude/*
+!/.claude/agents/
+!/.claude/skills/
+/.claude/agents/*
+!/.claude/agents/impeccable-*.md
+/.claude/skills/*
+!/.claude/skills/impeccable/
+!/.claude/skills/frontend-design/
 /.vscode/
 /kitchen-ledger/
 /restaurant-erp/
