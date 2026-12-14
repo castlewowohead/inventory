@@ -20,8 +20,14 @@ const fallback: WorkspaceLocation = { view: 'invoices', invoiceId: null, foodIte
  *
  * ⚠️ 两个**旧链接别名**在这里落地，而不是在页面里：`view=prices` 是食材页的价格
  * 页签，`view=ledger` 是 2026-12-13 下架的财务表格——它落到**同一批**的卡片整理页，
- * `batch` 参数照旧带着。别名一律由调用方用 replace 改写掉（见 `legacyWorkspaceView`），
- * 免得这条链接留在历史里，后退一次又回到一个已经没有的视图。
+ * `batch` 参数照旧带着。
+ *
+ * ⚠️ **改写地址栏的只有整理页这一条路**（`verifyInitialBoard` 只管 `view=organize`，
+ * 见 `legacyWorkspaceView`）：直接打开 `?view=ledger&batch=N` 会被 replace 成
+ * `?view=organize&batch=N`，而直接打开 `?view=prices` **地址栏不动**（2026-12-14
+ * 人工走查实测）。两者都不会「后退一次回到一个已经没有的视图」——`prices` 解析出来
+ * 的仍是活着的食材价格页签，只是那条别名留在地址栏里；之后从界面上离开再后退，
+ * `syncHistory()` 里那一下才会把它改写掉。`view=batches` 同理不改写（U10 已记）。
  */
 export function readWorkspaceLocation(): WorkspaceLocation {
   // #ifdef H5
