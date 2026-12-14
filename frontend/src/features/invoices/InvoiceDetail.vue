@@ -14,21 +14,34 @@
  *
  * F07 adds the draft form: the invoice header stays here, and LineEditor owns
  * one line. F08 keeps counts and line states from the server after each action.
+ *
+ * 2026-12-14（前端清理第 5 批）：这一页原先一个文件近 1,700 行，四件互不相干的事
+ * 挤在一起。现在它只负责**编排**，四摊各自住在 `detail/` 下：
+ *
+ * - `useExtractionGate`：识别门禁与轮询（这一页现在该给人看什么）；
+ * - `useInvoiceBoundary`：拆出 / 并入另一张单据；
+ * - `useInvoiceFiles`：原件管理与「补传文件」；
+ * - `useInvoiceBooking`：入库流程（整页那一下 → 食材页 → 入账 → 收口）。
+ *
+ * 留在这里的是「这张单据」本身：读取与重读、选中哪一行、单据头、自动填好那一下，
+ * 以及右上角那两个不对着原件做的动作（归档 / 删除整张单据）。
+ * ⚠️ **调用次序与文案一个字没改**，拆分不改变任何行为。
  */
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import {
-  acceptPageNumbers,
-  addInvoiceLine, ApiError, bookFoodItemIntake, completeInvoice, deleteInvoiceFile, errorMessage,
-  getFoodItemIntake, getPackSpecContext, getInvoice,
-  getInvoiceFileContent, getInvoices, getIntakeBatch,
-  getIntakeItemOriginal, reassignIntakeReviewContents, setInvoiceNotPurchase,
-  startExtraction, voidInvoice,
-  type ExtractionJob, type Invoice, type InvoiceLine
+  acceptPageNumbers, addInvoiceLine, errorMessage, getInvoice, getIntakeBatch,
+  setInvoiceNotPurchase, voidInvoice,
+  type Invoice, type InvoiceLine
 } from '../../shared/api'
 import { formatBytes } from '../../shared/format'
-import { downloadAttachment } from '../../shared/platform/download'
 import { isNarrowViewport, watchViewport } from '../../shared/platform/viewport'
 import { readLineEvidence } from './evidence'
+import { confirmAction } from './detail/confirmAction'
+import { useExtractionGate } from './detail/useExtractionGate'
+import { useInvoiceBoundary } from './detail/useInvoiceBoundary'
+import { useInvoiceBooking } from './detail/useInvoiceBooking'
+import { useInvoiceFiles } from './detail/useInvoiceFiles'
+import type { ActionBus, InvoiceStore, LineNavigation } from './detail/types'
 import ExtractionStatus from './ExtractionStatus.vue'
 import FoodItemIntakePage from './FoodItemIntakePage.vue'
 import CompletedInvoiceView from './CompletedInvoiceView.vue'
@@ -63,25 +76,11 @@ watch(() => sourceBatchId(invoice.value), async (batchId, _previous, onCleanup) 
 function returnFromInvoice() { emit('back', returnBatchId.value) }
 const state = ref<'loading' | 'ready' | 'error'>('loading')
 const failure = ref('')
-const saving = ref(false)
-const appending = ref(false)
 const narrow = ref(isNarrowViewport())
 const panel = ref<'document' | 'form'>('form')
 const selectedLineId = ref<number | null>(null)
 /** Page the user asked the viewer to show, overriding the line's own page. */
 const pageOverride = ref<number | null>(null)
-/** 原件清单与识别诊断保留折叠；单据信息始终展开。 */
-const filesOpen = ref(false)
-const diagnosticsOpen = ref(false)
-/** 识别任务卡自己报它有没有话说；只有 'done' 可以藏起来。 */
-const extractionActivity = ref<'loading' | 'busy' | 'failed' | 'warned' | 'done' | 'none' | 'error'>('loading')
-const extractionJobs = ref<ExtractionJob[]>([])
-const extractionSettling = ref(false)
-const extractionSettleError = ref('')
-const waitingLong = ref(false)
-const originalOnly = ref(false)
-const manualAfterFailure = ref(false)
-let waitTimer: ReturnType<typeof setTimeout> | null = null
 /**
  * The line editor, asked before the selection moves: unsaved cell edits belong
  * to it, and the plan requires that switching lines save or prompt first.
@@ -100,61 +99,12 @@ const headerEditor = ref<{
 const autoFillNote = ref('')
 const addingLine = ref(false)
 const addLineError = ref('')
-const closeoutOpen = ref(false)
-const checkedOriginal = ref(false)
-const completing = ref(false)
-const closeoutError = ref('')
-const closeoutSnapshot = ref('')
 const actionBusy = ref(false)
 const actionError = ref('')
 const actionNote = ref('')
-const originalDownloadError = ref('')
-const extractionStatus = ref<{ refresh: () => Promise<void> } | null>(null)
 let requestSequence = 0
 let stopViewport = () => {}
 
-const extractionGate = computed<'loading' | 'busy' | 'failed' | 'error' | null>(() => {
-  if (!invoice.value || invoice.value.entry_source === 'import' || invoice.value.status === 'voided') return null
-  if (extractionSettling.value) return 'loading'
-  if (extractionSettleError.value || extractionActivity.value === 'error') return 'error'
-  if (extractionActivity.value === 'loading') return 'loading'
-  if (extractionActivity.value === 'busy') return 'busy'
-  // A failed attempt may leave earlier or manually entered lines intact. Once
-  // there are lines to review, show them with the failure card above the form.
-  if (extractionActivity.value === 'failed' && !manualAfterFailure.value && invoice.value.lines.length === 0) return 'failed'
-  return null
-})
-/**
- * 「识别进度」这张卡什么时候不该出现（第 17 节 ③）。
- *
- * 批次来的单据没有自己的 `files`——原件挂在 `intake_sources` 上，识别在整理页就已经
- * 做完了，这张单据上**永远不会有**识别任务。于是这张卡只会写一句「请先上传可识别
- * 的单据文件。」，而用户面前明明摆着原件和识别出来的行。它占掉的是表格和原件的
- * 位置，却一个问题也回答不了。
- *
- * ⚠️ 只有 `none`（既没有任务、也没有可识别的文件）才藏。真的有任务在跑、失败或
- * 带着警告时照常显示——那几种状态要么需要等，要么需要人动手。
- */
-const extractionSilent = computed(() => {
-  const item = invoice.value
-  return !!item && item.files.length === 0 && item.intake_sources.length > 0
-    && extractionActivity.value === 'none'
-})
-const waitingText = computed(() => extractionJobs.value.some((job) => job.status === 'running')
-  ? '正在识别原件，完成后会显示完整的待核对行。'
-  : '原件已保存，正在等待识别。完成后会显示完整的待核对行。')
-
-watch(extractionGate, (gate) => {
-  if (waitTimer !== null) { clearTimeout(waitTimer); waitTimer = null }
-  waitingLong.value = false
-  if (gate === 'busy') waitTimer = setTimeout(() => { waitingLong.value = true }, 20_000)
-})
-
-const statusLabel: Record<Invoice['status'], string> = {
-  draft: '草稿', in_review: '审核中', ready_to_complete: '待完成', completed: '已完成',
-  voided: '已作废', not_purchase: '不是进货单'
-}
-const lineStatusLabel = { pending: '待核对', confirmed: '已入账', skipped: '已跳过' }
 const canManage = computed(() => invoice.value?.status !== 'completed'
   && invoice.value?.status !== 'voided' && invoice.value?.status !== 'not_purchase')
 
@@ -183,59 +133,9 @@ const pageCheckLine = computed(() => {
       return ''
   }
 })
-/** 服务端定位到的那一格；没有唯一解时是 null，界面据此决定标一格还是标整页。 */
-const locatedLineId = computed(() => pageCheck.value?.located?.line_id ?? null)
 
 /** U01b：那一句提示。**只提示**——不折叠、不跳过、不自动归档。 */
 const purchaseDocHint = computed(() => invoice.value?.purchase_doc_hint ?? null)
-
-/**
- * U03：入库前的食材页，单张单据版。
- *
- * ⚠️ **它只有一个入口，而且是整张单据的最后那一下**（2026-12-07 用户定）。
- * 第一版有三个入口：右上角一个常驻按钮、逐行「确认此行并入账」被拦下时弹一次、
- * 整页入账剩下待建食材时再弹一次。于是同一张单上它会弹好几回，每回只问一个
- * 商品——而这一页存在的全部理由就是「同一句描述只问一次、整张单一起问」。
- *
- * 现在：`confirmWholePage()` 先问服务端这张单有没有初次入库的商品，
- * **有才打开、没有就直接入账**（原先连「没有要建的食材」也会弹出来给人看一眼）。
- * 批次来的单据另有整批一页在整理页上，那条路不变。
- */
-const foodIntakeOpen = ref(false)
-const canComplete = computed(() => {
-  const item = invoice.value
-  return !!item && item.status === 'ready_to_complete'
-    && item.reconciliation.line_count > 0 && item.reconciliation.pending_count === 0
-    && !!item.invoice_date
-})
-/** 「完成单据」为什么还是灰的。没有理由就是能点了。 */
-const blockedReason = computed(() => {
-  const item = invoice.value
-  if (!item || canComplete.value) return ''
-  const pending = item.reconciliation.pending_count
-  if (pending > 0) return `还有 ${pending} 行待核对${item.invoice_date ? '' : '；请填写单据日期'}`
-  if (!item.invoice_date) return '请填写单据日期'
-  if (item.reconciliation.line_count === 0) return '这张单据还没有行'
-  return '暂时不能完成，请重新读取详情'
-})
-
-/**
- * 只在**对不上**的时候说话。对上了，上面的「差额 0.00」已经说完了同一件事，
- * 再写一句「在容差 0.05 内对上了」只是把它翻译成系统的词。
- */
-const reconciliationNote = computed(() => {
-  const result = invoice.value?.reconciliation
-  switch (result?.status) {
-    case 'balanced': return ''
-    case 'not_checked': return `还有 ${result.pending_count} 行没处理完，算不了差额。`
-    case 'no_total': return '单据上没有总额，算不了差额。'
-    case 'mixed_currencies': return '这张单里有多种币种，金额不能直接相加。'
-    case 'currency_required': return '还没填币种，算不了差额。'
-    case 'currency_mismatch': return '行的币种和单据上的不一样，算不了差额。'
-    case 'mismatch': return `入账金额和单据总额差 ${result.difference ?? '未知'}，可能漏了行或者哪一行金额填错了。`
-    default: return ''
-  }
-})
 
 const lines = computed<InvoiceLine[]>(() => invoice.value?.lines ?? [])
 const selectedLine = computed<InvoiceLine | null>(() =>
@@ -259,19 +159,9 @@ async function saveHeaderBeforeConfirm(): Promise<boolean> {
 }
 onUnmounted(() => {
   stopViewport()
-  if (waitTimer !== null) clearTimeout(waitTimer)
+  extraction.stop()
 })
 onMounted(() => { stopViewport = watchViewport((value) => { narrow.value = value }) })
-
-/**
- * 识别结果一就位就自动填（2026-12-06）。
- *
- * 挂在 `extractionGate` 上而不是 `load()` 里：打开单据时提取可能还在跑，行还没
- * 出来；gate 落回 `null` 才是「可以审核了」那一刻。`autoFillChecked` 自己按单据 id
- * 记一次，所以重读多少次都只跑一回。
- */
-watch([extractionGate, releasableCount, () => invoice.value?.id],
-  () => { void autoFillChecked() }, { immediate: true })
 
 /** Keeps the selected line across re-reads; defaults to the first pending one. */
 function keepSelection(item: Invoice) {
@@ -334,6 +224,111 @@ async function refreshQuiet() {
 }
 
 /**
+ * 四摊共用的「这张单据」。读取序号留在这里，因为 `load()`、`refreshQuiet()` 与
+ * 识别落定那一发共用同一个序号——换了一张单据之后，在飞的那几发都要作废。
+ */
+const store: InvoiceStore = {
+  invoice,
+  invoiceId: () => props.invoiceId,
+  canManage,
+  claim: () => ++requestSequence,
+  isCurrent: (token) => token === requestSequence,
+  adopt: (item) => { invoice.value = item; keepSelection(item) },
+  refreshQuiet,
+  emitSaved: () => emit('saved')
+}
+
+/** 右上角那两个动作与原件那几样共用的一组「忙 / 错 / 提示」。 */
+const actions: ActionBus = {
+  busy: actionBusy,
+  error: actionError,
+  note: actionNote,
+  prepare: (allowArchived = false) => prepareAction(allowArchived),
+  sync: () => syncAfterAction()
+}
+
+/**
+ * 把人送到某一行上。两种落法**不能合成一个**（原来就是两份代码）：
+ * `focusNext` 跟在「确认此行」后面，那一行刚存完、本来就不脏；`focusChecked`
+ * 可能从页面任何地方被叫起来，人手里那一行可能正脏着。
+ */
+const lineNav: LineNavigation = {
+  focusChecked: async (line) => {
+    if (selectedLineId.value !== line.id) {
+      if (lineEditor.value && !await lineEditor.value.confirmLeaveLine()) return
+      selectedLineId.value = line.id
+      pageOverride.value = null
+    }
+    if (narrow.value) panel.value = 'form'
+    await revealSelectedLine()
+    // ⚠️ 必须真的把光标放上去。那一行**可能本来就是展开的**（整页那一下就摆在页面
+    // 顶上，而人点它的时候第 1 行往往已经打开着），此时只改选中行等于什么都没发生：
+    // 页面不动、光标不动，按钮看起来是坏的。2026-12-06 实跑撞到的就是这一下。
+    await lineEditor.value?.focusFirstGap()
+  },
+  focusNext: async (line) => {
+    selectedLineId.value = line.id
+    pageOverride.value = null
+    if (narrow.value) panel.value = 'form'
+    await revealSelectedLine()
+    await lineEditor.value?.focusFirstGap()
+  },
+  show: (line) => {
+    selectedLineId.value = line.id
+    pageOverride.value = null
+    if (narrow.value) panel.value = 'form'
+  }
+}
+
+// --- 四摊接线。模板用到的名字在这里摊平，模板自己一个字没改 ----------------
+const extraction = useExtractionGate(store, actions, { addLine: () => addLine() })
+const {
+  extractionActivity, extractionJobs, extractionSettleError, waitingLong, originalOnly,
+  extractionStatus, extractionGate, extractionSilent, waitingText,
+  extractionFinished, retryExtraction, enterManualReview
+} = extraction
+const boundary = useInvoiceBoundary(store, { openExisting: (id) => emit('openExisting', id) })
+const {
+  selectedSources, mergeTargetId, mergeCandidates, boundaryBusy, boundaryError, boundaryNote,
+  canReassign, canSplit, toggleSource, splitSelected, mergeIntoTarget
+} = boundary
+const files = useInvoiceFiles(store, actions, {
+  canReassign: () => canReassign.value,
+  loadMergeCandidates: () => boundary.loadMergeCandidates(),
+  resetBoundarySelection: () => boundary.resetSelection(),
+  reload: () => load()
+})
+const {
+  filesOpen, diagnosticsOpen, appending, originalDownloadError,
+  toggleFiles, removeFile, filesStored, downloadOriginal, downloadIntakeOriginal
+} = files
+const booking = useInvoiceBooking(store, actions, {
+  saveHeaderBeforeConfirm,
+  headerDirty: () => headerDirty.value,
+  confirmLeaveLine: async () => !lineEditor.value || await lineEditor.value.confirmLeaveLine(),
+  nav: lineNav,
+  emitCompleted: (batchId) => emit('completed', batchId),
+  sourceBatchId,
+  clearSelectedLine: () => { selectedLineId.value = null }
+})
+const {
+  foodIntakeOpen, pageBusy, pageNote, closeoutOpen, checkedOriginal, completing, closeoutError,
+  canComplete, blockedReason, reconciliationNote,
+  acceptedMismatches, acceptMismatch, needsTypingLines, arithmeticLines, settledPendingCount,
+  goToNextLine, confirmWholePage, finishAfterFoodIntake, openCloseout, finishInvoice
+} = booking
+
+/**
+ * 识别结果一就位就自动填（2026-12-06）。
+ *
+ * 挂在 `extractionGate` 上而不是 `load()` 里：打开单据时提取可能还在跑，行还没
+ * 出来；gate 落回 `null` 才是「可以审核了」那一刻。`autoFillChecked` 自己按单据 id
+ * 记一次，所以重读多少次都只跑一回。
+ */
+watch([extractionGate, releasableCount, () => invoice.value?.id],
+  () => { void autoFillChecked() }, { immediate: true })
+
+/**
  * One line replaced by the server's stored version, including its new `version`.
  *
  * ⚠️ 换上来的这一版带着**重算过的** `amount_check`（服务端每次 PATCH 都算一遍），
@@ -348,15 +343,8 @@ function applyLine(stored: InvoiceLine) {
     previous!.quantity !== stored.quantity
     || previous!.unit_price !== stored.unit_price
     || previous!.line_amount !== stored.line_amount)
-  // ⚠️ 三个数一改，「原件上就是这个数」认的就不是这一版了（2026-12-07）。
-  // 那一下认的是**当时纸面上的那组数字**，不是「这一行以后怎么填都算核对过了」。
-  // 不撤掉的话，人把金额改成另一个也对不上的数，页面会说「已按纸面金额确认」，
-  // 而整页那一下就会带着 `accept_amount_mismatch` 把一个没人看过的数入了账。
-  if (numbersChanged && acceptedMismatches.value.has(stored.id)) {
-    const next = new Set(acceptedMismatches.value)
-    next.delete(stored.id)
-    acceptedMismatches.value = next
-  }
+  // ⚠️ 三个数一改，「原件上就是这个数」认的就不是这一版了（见 `forgetMismatch`）。
+  if (numbersChanged) booking.forgetMismatch(stored.id)
   invoice.value = {
     ...item,
     lines: item.lines.map((line) => (line.id === stored.id ? stored : line))
@@ -455,129 +443,6 @@ async function addLine() {
   } finally { addingLine.value = false }
 }
 
-/** Files added from the detail view: re-read so page order and counts are the server's. */
-async function filesStored() {
-  await load()
-  emit('saved')
-}
-
-// --- 拆分 / 合并：填表期的单据边界修正 --------------------------------------
-//
-// 单据边界只认纸面单号，读不出单号就一页一张（docs/multifiles.md 第 12 节）。
-// 那条规则宁可多拆：合错了两张发票的金额会相加，而「各行之和对不上单据总额」
-// 这个检查正好因此失效；拆错了在这里一眼看得见，并回去就是。
-// 没有这个入口，一张读不出单号的两页发票就再也合不回一张。
-
-/** 选中的整理内容（`intake_sources` 的 `item_id`）。 */
-const selectedSources = ref<number[]>([])
-const mergeTargetId = ref<number | null>(null)
-const mergeCandidates = ref<Invoice[]>([])
-const boundaryBusy = ref(false)
-const boundaryError = ref('')
-const boundaryNote = ref('')
-
-const intakeBatchId = computed(() => invoice.value?.intake_sources[0]?.batch_id ?? null)
-/** 已经入账的行不能靠挪页改归属，那条路是撤销确认。 */
-const canReassign = computed(() => !!invoice.value && canManage.value
-  && invoice.value.intake_sources.length > 0
-  && invoice.value.reconciliation.confirmed_count === 0)
-const canSplit = computed(() => canReassign.value && selectedSources.value.length > 0
-  && selectedSources.value.length < (invoice.value?.intake_sources.length ?? 0))
-
-function toggleSource(itemId: number) {
-  selectedSources.value = selectedSources.value.includes(itemId)
-    ? selectedSources.value.filter((value) => value !== itemId)
-    : [...selectedSources.value, itemId]
-}
-
-function sourceEntries(itemIds: number[]) {
-  return (invoice.value?.intake_sources ?? [])
-    .filter((source) => itemIds.includes(source.item_id))
-    .map((source) => ({ id: source.item_id, version: source.version }))
-}
-
-/**
- * 能并进去的其它草稿：同一批次、同一天、同一商家、还没入账过。
- *
- * 这四个条件是服务端自己的规则，先在界面上筛一遍，免得让人选中一个必然被拒的
- * 目标。真正的判定仍在服务端，被拒的理由原样显示出来。
- */
-async function loadMergeCandidates() {
-  const item = invoice.value
-  mergeCandidates.value = []
-  mergeTargetId.value = null
-  if (!item || !item.invoice_date || !item.source_name || intakeBatchId.value === null) return
-  const page = await getInvoices(`?completed=false&limit=50`
-    + `&date_from=${item.invoice_date}&date_to=${item.invoice_date}`
-    + `&source=${encodeURIComponent(item.source_name)}`)
-  mergeCandidates.value = page.items.filter((row) => row.id !== item.id
-    && row.entry_source === item.entry_source
-    && row.reconciliation.confirmed_count === 0
-    && row.intake_sources.some((source) => source.batch_id === intakeBatchId.value))
-}
-
-async function runReassign(itemIds: number[], targetInvoiceId?: number) {
-  const item = invoice.value
-  if (!item || intakeBatchId.value === null || boundaryBusy.value) return
-  boundaryBusy.value = true
-  boundaryError.value = ''
-  boundaryNote.value = ''
-  try {
-    const result = await reassignIntakeReviewContents(
-      intakeBatchId.value, item.id, sourceEntries(itemIds), targetInvoiceId
-    )
-    selectedSources.value = []
-    if (result.source_invoice_id === item.id && itemIds.length === item.intake_sources.length) {
-      // 整张并走之后这张草稿已经作废，留在这里只会显示一张空单据。
-      emit('saved')
-      emit('openExisting', result.target_invoice_id)
-      return
-    }
-    boundaryNote.value = result.created
-      ? `已拆出单据 #${result.target_invoice_id}。两张的单据总额都已清空，请各自照纸面填。`
-      : `已并入单据 #${result.target_invoice_id}。单据总额已清空，请照纸面填。`
-    emit('saved')
-    await refreshQuiet()
-    await loadMergeCandidates()
-  } catch (error) {
-    boundaryError.value = errorMessage(error)
-  } finally {
-    boundaryBusy.value = false
-  }
-}
-
-/** 展开原件清单时才去查可并入的草稿：收着的时候没人需要这份名单。 */
-function toggleFiles() {
-  filesOpen.value = !filesOpen.value
-  boundaryError.value = ''
-  boundaryNote.value = ''
-  selectedSources.value = []
-  if (filesOpen.value && canReassign.value) void loadMergeCandidates()
-}
-
-async function splitSelected() {
-  if (!canSplit.value) return
-  if (!await confirmAction('拆成另一张单据',
-    '选中的页会变成一张新的草稿。两张的单据总额都会清空，需要各自照纸面重新填。')) return
-  await runReassign(selectedSources.value)
-}
-
-async function mergeIntoTarget() {
-  const item = invoice.value
-  if (!item || mergeTargetId.value === null) return
-  if (!await confirmAction('并入另一张单据',
-    `这张草稿的 ${item.intake_sources.length} 页会全部并入单据 #${mergeTargetId.value}，`
-    + '本草稿随即作废。单据总额会清空，需要照纸面重新填。')) return
-  await runReassign(item.intake_sources.map((source) => source.item_id), mergeTargetId.value)
-}
-
-function confirmAction(title: string, content: string): Promise<boolean> {
-  return new Promise((resolve) => uni.showModal({
-    title, content, confirmText: '继续', cancelText: '取消', confirmColor: '#176b4d',
-    success: (result) => resolve(Boolean(result.confirm)), fail: () => resolve(false)
-  }))
-}
-
 /**
  * `allowArchived`：归档成「不是进货单」之后 `canManage` 是 false，于是这一页上
  * 几乎什么都按不动——**撤销归档除外**，否则归档就成了一条单程路。
@@ -600,66 +465,17 @@ async function syncAfterAction() {
   await extractionStatus.value?.refresh()
 }
 
-/** Keep the review DOM absent until the finished job's lines have been reread. */
-async function extractionFinished() {
-  if (props.invoiceId === null) return
-  extractionSettling.value = true
-  extractionSettleError.value = ''
-  const sequence = ++requestSequence
-  try {
-    const item = await getInvoice(props.invoiceId)
-    if (sequence !== requestSequence) return
-    invoice.value = item
-    keepSelection(item)
-    emit('saved')
-  } catch (error) {
-    if (sequence === requestSequence) extractionSettleError.value = errorMessage(error)
-  } finally {
-    if (sequence === requestSequence) extractionSettling.value = false
-  }
-}
-
-async function retryExtraction() {
-  if (!await prepareAction() || !invoice.value) return
-  const id = invoice.value.id
-  if (!await confirmAction('重新识别', '重新识别会更新尚未修改的内容。你已经修改的行会保留，但仍需核对；如果已有明细入账，请先处理这些明细。')) return
-  actionBusy.value = true
-  extractionSettling.value = true
-  originalOnly.value = false
-  manualAfterFailure.value = false
-  try {
-    await startExtraction(id)
-    actionNote.value = '已开始重新识别。识别完成后，请逐行核对。'
-  } catch (error) {
-    actionError.value = `${errorMessage(error)} 请按最新状态处理后再试。`
-  } finally {
-    await syncAfterAction()
-    extractionSettling.value = false
-    actionBusy.value = false
-  }
-}
-
-async function enterManualReview() {
-  manualAfterFailure.value = true
-  originalOnly.value = false
-  await addLine()
-}
-
-async function removeFile(fileId: number, name: string) {
-  if (!await prepareAction() || !invoice.value) return
-  const id = invoice.value.id
-  if (!await confirmAction('删除原件', `确定删除「${name}」？删除后无法查看这份文件，请先确认单据还有其他原件。`)) return
-  actionBusy.value = true
-  try {
-    invoice.value = await deleteInvoiceFile(id, fileId)
-    actionNote.value = '文件已删除；请核对引用该原件的草稿行。'
-    emit('saved')
-  } catch (error) {
-    actionError.value = `${errorMessage(error)} 请查看最新文件与任务状态。`
-  } finally {
-    await syncAfterAction()
-    actionBusy.value = false
-  }
+/**
+ * 把选中的那一行滚进视野。
+ *
+ * 用 DOM 的 `scrollIntoView` 而不是 `uni.pageScrollTo`：这一页上会滚的东西不止一个
+ * （窄屏是整页滚，宽屏是右边那一栏自己滚），`scrollIntoView` 不用关心是哪一个。
+ */
+async function revealSelectedLine() {
+  await nextTick()
+  if (typeof document === 'undefined') return
+  const node = document.querySelector('.line-wrap.active') as HTMLElement | null
+  node?.scrollIntoView({ block: 'start', behavior: 'smooth' })
 }
 
 /**
@@ -788,375 +604,19 @@ async function autoFillChecked() {
   } finally {
     if (invoice.value?.id === id) {
       await refreshQuiet()
-      void locateNeedsInput(invoice.value)
+      void booking.locateNeedsInput(invoice.value)
     }
   }
-}
-
-/**
- * 自动填完之后落到**人真正要自己填的那一行**。
- *
- * 判据与服务端 `_line_stage()` 的 `incomplete` 同源：必填值没齐，或者还有拦路的
- * 待核对问题——两者都会在 `_confirm_one` 里拦住入账。截图里那张 #48 自动填完数字
- * 之后剩的就是第 2 行的商品名称，落点正是它。
- */
-async function locateNeedsInput(item: Invoice) {
-  const target = item.lines.find(needsTyping)
-  if (!target) { locatePending(item); return }
-  if (selectedLineId.value !== target.id) {
-    if (lineEditor.value && !await lineEditor.value.confirmLeaveLine()) return
-    selectedLineId.value = target.id
-    pageOverride.value = null
-  }
-  if (narrow.value) panel.value = 'form'
-  await revealSelectedLine()
-  // ⚠️ 必须真的把光标放上去。那一行**可能本来就是展开的**（整页那一下就摆在页面
-  // 顶上，而人点它的时候第 1 行往往已经打开着），此时只改选中行等于什么都没发生：
-  // 页面不动、光标不动，按钮看起来是坏的。2026-12-06 实跑撞到的就是这一下。
-  await lineEditor.value?.focusFirstGap()
-}
-
-/**
- * 把选中的那一行滚进视野。
- *
- * 用 DOM 的 `scrollIntoView` 而不是 `uni.pageScrollTo`：这一页上会滚的东西不止一个
- * （窄屏是整页滚，宽屏是右边那一栏自己滚），`scrollIntoView` 不用关心是哪一个。
- */
-async function revealSelectedLine() {
-  await nextTick()
-  if (typeof document === 'undefined') return
-  const node = document.querySelector('.line-wrap.active') as HTMLElement | null
-  node?.scrollIntoView({ block: 'start', behavior: 'smooth' })
-}
-
-/**
- * 人点过「原件上就是这个数」的行（2026-12-07）。
- *
- * ⚠️ **只活在这一次打开期间，不落库。** 它是原来逐行「仍按纸面金额入账」那一下
- * 的同一个东西，只是入账挪到了整页，所以那一下也跟着挪了位置。刷新会再问一次——
- * 这是故意的：没有人点过的那一下，服务端的 `create_purchase` 就该继续拦着
- * （闸门仍然在服务端，不在这里）。
- */
-const acceptedMismatches = ref<Set<number>>(new Set())
-function acceptMismatch(lineId: number) {
-  acceptedMismatches.value = new Set(acceptedMismatches.value).add(lineId)
-}
-
-/**
- * 这一行还要**人自己看一眼**吗？判据与服务端 `_line_stage()` 的 `incomplete` 同源，
- * 外加一条 2026-12-07 加的：**行内算术对不上，而人还没说「纸面就是这个数」**。
- *
- * ⚠️ `food_item_id` **不算**：「这句描述是哪个食材」归入库前那一页（U03），
- * 它不是「这一格 AI 没读出来」。两件事混在一个判据里，整页就永远停在
- * 「还有 N 行要填」上，而人去填了也没有一格可填。
- *
- * ⚠️ 算术那一条**写在这里，不写进 `_line_stage()`**：服务端那个判据管的是
- * 「这一行能不能入账」（`create_purchase` 自己会拦对不上的行），而这里管的是
- * 「要不要先请人看一眼」——后者是界面的判断。写进服务端会让对不上的行连
- * `accept_amount_mismatch` 都走不到，因为 `_ready_options` 根本不会选它。
- * ⚠️ 乘法是**服务端算的**（`line.amount_check`）：前端不做乘除，那是 `lineDraft.ts`
- * 的契约。
- */
-function needsTyping(line: Invoice['lines'][number]): boolean {
-  return line.status === 'pending'
-    && (line.missing_fields.some((name) => name !== 'food_item_id')
-      || line.review_issues.length > 0
-      || (line.amount_check?.status === 'mismatch'
-        && !acceptedMismatches.value.has(line.id)))
-}
-const needsTypingLines = computed(() => (invoice.value?.lines ?? []).filter(needsTyping))
-/** 其中「算术对不上」的那几行，横幅上单独说一句——它和「有空格要填」不是一回事。 */
-const arithmeticLines = computed(() => needsTypingLines.value.filter(
-  (line) => line.amount_check?.status === 'mismatch'))
-/** 数据定稿、等着入账的行（含还差食材的——它们不进价格历史，但不拦别的行）。 */
-const settledPendingCount = computed(() => (invoice.value?.lines ?? [])
-  .filter((line) => line.status === 'pending' && !needsTyping(line)).length)
-
-const pageBusy = ref(false)
-const pageNote = ref('')
-
-/**
- * 「确认此行」之后去哪儿（2026-12-07）。
- *
- * 这一下**没有入账**——它只是「这条我填完了」。所以这里要做的就一件事：
- * 把人送到**下一条还要他看一眼的行**。一条都没有了就说一句「这一页填完了」，
- * 并指回页面底部「完成单据」那张卡上那个真正会入账的按钮。
- */
-async function goToNextLine(doneLineId: number) {
-  const item = invoice.value
-  if (!item) return
-  const rest = item.lines.filter((line) => needsTyping(line) && line.id !== doneLineId)
-  if (rest.length === 0) {
-    // ⚠️ 说「下面」：那一下在页面底部「完成单据」那张卡上（2026-12-07 搬过去的）。
-    pageNote.value = '这一页都填完了。到页面底部点「全部正确，入账并完成」把整张单据入账。'
-    selectedLineId.value = null
-    return
-  }
-  selectedLineId.value = rest[0].id
-  pageOverride.value = null
-  if (narrow.value) panel.value = 'form'
-  await revealSelectedLine()
-  await lineEditor.value?.focusFirstGap()
-}
-
-/**
- * **一次点完整页**（2026-12-06 用户要的效果）。
- *
- * 两模型一致的格子在提取那一刻就进了草稿，整页对平的数字格打开时已由
- * `autoFillChecked` 填好——所以到这里，人要做的只剩「最后点一下」。这一下按
- * 固定顺序做四件事：
- *
- * 1. 先存单据头上还没保存的修改（`saveHeaderBeforeConfirm`）；
- * 2. **先问食材，再入账**：读一次 `/food-item-intake`，这张单有初次入库的商品就
- *    把那一页整个打开，**一次把它们全问完**；没有就跳过这一步；
- * 3. 调 `/food-item-intake/book`：「数据定稿 + 食材已知」的行**一次全部入账**；
- * 4. 行都入完、单据能收口时**顺势收口**，不再要人去点第二个按钮。
- *
- * ⚠️ **第 2 步在第 3 步之前，这是 2026-12-07 改的那一下。** 原先是先入账、入不完
- * 的再弹食材页——结果食材页变成了「入账的失败回执」：一张单可能弹两次，而且
- * 没有新食材时它也照样弹出来给人看一句「没有要建的食材」。先问后账之后，
- * 那一页要么一次问完所有新商品，要么根本不出现。
- *
- * ⚠️ **服务端的闸门一个字没放宽**：`purchases.food_item_id` 对采购行仍然必须非空、
- * 收口仍然要求没有待核对行。这里省掉的是原本 2N+1 下里的那 2N 下，不是任何一道校验。
- */
-async function confirmWholePage() {
-  const item = invoice.value
-  if (!item || pageBusy.value || !canManage.value) return
-  if (needsTypingLines.value.length) { await locateNeedsInput(item); return }
-  pageBusy.value = true
-  pageNote.value = ''
-  actionError.value = ''
-  try {
-    if (!await saveHeaderBeforeConfirm()) {
-      actionError.value = '单据信息还有没保存的修改，请先在「单据信息」那张卡上处理。'
-      return
-    }
-    // 待确认与已在本页选定的描述都进食材页：重新打开时仍能取消选择。
-    // 历史精确命中的行不在这两组里，仍然直接入账。
-    if (settledPendingCount.value > 0) {
-      const intake = await getFoodItemIntake({ invoiceId: item.id })
-      const specChecks = await Promise.allSettled(intake.ready_lines.map(line =>
-        getPackSpecContext({ purchase_unit: line.purchase_unit || '',
-          food_item_id: line.food_item_id || undefined, base_unit: line.base_unit || undefined,
-          description: line.description || undefined, source_name: line.source_name || undefined })))
-      const needsSpec = specChecks.some(check => check.status === 'rejected'
-        || check.value.needs_confirmation)
-      if (intake.entries.length > 0 || (intake.selected_entries?.length ?? 0) > 0 || needsSpec) {
-        pageNote.value = intake.entries.length > 0
-          ? `这张单上还有 ${intake.entries.length} 个商品待确认。`
-          : ''
-        foodIntakeOpen.value = true
-        return
-      }
-    }
-    await bookAndComplete(item.id)
-  } catch (error) {
-    actionError.value = errorMessage(error)
-    if (error instanceof ApiError && error.status === 409) await refreshQuiet()
-  } finally {
-    pageBusy.value = false
-  }
-}
-
-/**
- * 入账 + 顺势收口。`confirmWholePage` 在没有新食材时直接走这里；食材页上点完
- * 「入库这 N 行」之后也回到这里，所以那一页不是终点，整张单在同一下里走完。
- */
-async function bookAndComplete(invoiceId: number) {
-  let waiting = 0
-  try {
-    // ⚠️ 只有人点过「原件上就是这个数」才带 true。闸门仍在服务端：
-    // `create_purchase` 不带它就是 400，这是行内算术唯一的那道闸。
-    const outcome = await bookFoodItemIntake(
-      { invoiceId }, acceptedMismatches.value.size > 0)
-    waiting = outcome.intake.needs_food_item_line_count
-    if (outcome.booked > 0) pageNote.value = `已入账 ${outcome.booked} 行。`
-    if (outcome.failed > 0) {
-      const first = outcome.results.find((row) => !row.ok)
-      actionError.value = `有 ${outcome.failed} 行没能入账：${first?.error?.message ?? '请逐行核对。'}`
-    }
-  } catch (error) {
-    // 409「没有可以入库的行」= 该入的都入过了，或者剩下的还差数字。不是错误。
-    if (!(error instanceof ApiError && error.status === 409)) throw error
-  }
-  await completeAfterBooking(invoiceId, waiting)
-}
-
-/** 入账那一步之后剩下的：重读、该收口就收口。食材页自己入过账，所以它走这一半。 */
-async function completeAfterBooking(invoiceId: number, waiting: number, autoComplete = true) {
-  const latest = await getInvoice(invoiceId)
-  invoice.value = latest
-  emit('saved')
-  if (waiting > 0) {
-    // 食材页上人可以只挂一部分就走；剩下的照 U03「不阻断」留在原地。
-    pageNote.value += ` 还有 ${waiting} 行在等食材，它们没有入账，也不进价格统计。`
-    return
-  }
-  if (needsTypingLines.value.length) { await locateNeedsInput(latest); return }
-  if (autoComplete && canComplete.value) {
-    const outcome = await completeInvoice(latest.id)
-    invoice.value = outcome.invoice
-    emit('completed', sourceBatchId(outcome.invoice))
-    return
-  }
-  if (blockedReason.value) pageNote.value += ` ${blockedReason.value}`
-}
-
-/**
- * 食材页点完「入库这 N 行」之后：关掉它，把单据走完。
- *
- * ⚠️ **这里不再 book 一次**——那一页自己已经入过账了，`waiting` 就是它入完之后
- * 还剩几行在等食材。再调一次只会拿到一个 409。
- */
-async function finishAfterFoodIntake(booked: number, waiting: number, priceSummary = '') {
-  const item = invoice.value
-  foodIntakeOpen.value = false
-  if (!item) return
-  pageBusy.value = true
-  try {
-    pageNote.value = `已入账 ${booked} 行。`
-    await completeAfterBooking(item.id, waiting, false)
-    if (priceSummary) pageNote.value = `${pageNote.value} ${priceSummary}`.trim()
-  } catch (error) {
-    actionError.value = errorMessage(error)
-    if (error instanceof ApiError && error.status === 409) await refreshQuiet()
-  } finally {
-    pageBusy.value = false
-  }
-}
-
-function locatePending(item: Invoice, numbers?: unknown) {
-  const pending = item.lines.find((line) => line.status === 'pending'
-    && (!Array.isArray(numbers) || numbers.includes(line.line_no)))
-  if (pending) {
-    selectedLineId.value = pending.id
-    pageOverride.value = null
-    if (narrow.value) panel.value = 'form'
-  }
-}
-
-function closeoutValues(item: Invoice): string {
-  return JSON.stringify({
-    files: [...item.files.map((file) => [file.id, file.page_order]),
-      ...item.intake_sources.map((source) => [source.item_id, source.page_no ?? source.row_no])],
-    lines: item.lines.map((line) => [line.id, line.status, line.version]),
-    header: [item.invoice_date, item.invoice_total, item.currency, item.header_reviewed_fields],
-    reconciliation: item.reconciliation
-  })
-}
-
-async function openCloseout() {
-  if (!invoice.value || closeoutOpen.value) return
-  closeoutError.value = ''
-  if (headerDirty.value) {
-    closeoutError.value = '单据头还有未保存的修改。请先保存或取消，再检查收口摘要。'
-    return
-  }
-  if (lineEditor.value && !await lineEditor.value.confirmLeaveLine()) return
-  try {
-    const item = await getInvoice(invoice.value.id)
-    invoice.value = item
-    keepSelection(item)
-    if (item.status === 'completed') { emit('completed', sourceBatchId(item)); return }
-    if (!canComplete.value) {
-      locatePending(item)
-      closeoutError.value = item.reconciliation.pending_count > 0
-        ? `还有 ${item.reconciliation.pending_count} 行待核对，请逐行确认或跳过。`
-        : !item.invoice_date ? '请先填写单据日期。' : '单据尚不能完成；请先添加并处理至少一行。'
-      return
-    }
-    checkedOriginal.value = false
-    closeoutSnapshot.value = closeoutValues(item)
-    closeoutOpen.value = true
-  } catch (error) { closeoutError.value = `读取最新对账结果失败：${errorMessage(error)}` }
-}
-
-async function finishInvoice() {
-  if (!invoice.value || !checkedOriginal.value || completing.value) return
-  completing.value = true
-  closeoutError.value = ''
-  try {
-    const latest = await getInvoice(invoice.value.id)
-    invoice.value = latest
-    if (latest.status === 'completed') { emit('completed', sourceBatchId(latest)); return }
-    if (!canComplete.value) {
-      closeoutOpen.value = false
-      checkedOriginal.value = false
-      locatePending(latest)
-      closeoutError.value = latest.invoice_date ? '单据状态已变化，请处理待核对行后重新检查收口摘要。' : '请先填写单据日期。'
-      return
-    }
-    if (closeoutValues(latest) !== closeoutSnapshot.value) {
-      closeoutOpen.value = false
-      checkedOriginal.value = false
-      closeoutError.value = '单据内容已变化，请重新检查最新的原件、行数和对账结果。'
-      return
-    }
-    const outcome = await completeInvoice(latest.id)
-    invoice.value = outcome.invoice
-    if (outcome.status !== 'completed' || outcome.invoice.status !== 'completed') {
-      throw new Error('暂时无法确认单据是否完成，请重新读取单据。')
-    }
-    emit('completed', sourceBatchId(outcome.invoice))
-  } catch (error) {
-    closeoutError.value = errorMessage(error)
-    if (error instanceof ApiError && error.status === 409) {
-      const numbers = error.details?.pending_line_nos
-      try {
-        const latest = await getInvoice(invoice.value.id)
-        invoice.value = latest
-        closeoutOpen.value = false
-        checkedOriginal.value = false
-        locatePending(latest, numbers)
-        if (Array.isArray(numbers) && numbers.length) {
-          closeoutError.value += ` 请处理第 ${numbers.join('、')} 行。已定位到第一条未处理行。`
-        }
-      } catch { closeoutError.value += ' 请重新读取详情。' }
-    } else {
-      // A lost response may follow a successful POST. Re-read before offering a retry.
-      try {
-        const latest = await getInvoice(invoice.value.id)
-        invoice.value = latest
-        if (latest.status === 'completed') emit('completed', sourceBatchId(latest))
-      } catch { closeoutError.value += ' 请重新读取详情确认是否已完成。' }
-    }
-  } finally { completing.value = false }
-}
-
-async function downloadOriginal(fileId: number, filename: string) {
-  if (!invoice.value) return
-  originalDownloadError.value = ''
-  try {
-    downloadAttachment(await getInvoiceFileContent(invoice.value.id, fileId), filename)
-  } catch (error) { originalDownloadError.value = errorMessage(error) }
-}
-
-async function downloadIntakeOriginal(batchId: number, itemId: number, filename: string) {
-  originalDownloadError.value = ''
-  try {
-    downloadAttachment(await getIntakeItemOriginal(batchId, itemId), filename)
-  } catch (error) { originalDownloadError.value = errorMessage(error) }
 }
 
 watch(() => props.invoiceId, () => {
-  extractionActivity.value = 'loading'
-  extractionJobs.value = []
-  extractionSettling.value = false
-  extractionSettleError.value = ''
-  waitingLong.value = false
-  originalOnly.value = false
-  manualAfterFailure.value = false
-  appending.value = false
+  extraction.resetForInvoice()
   autoFillNote.value = ''
   selectedLineId.value = null
   pageOverride.value = null
   panel.value = 'form'
-  closeoutOpen.value = false
-  filesOpen.value = false
-  diagnosticsOpen.value = false
-  checkedOriginal.value = false
-  closeoutError.value = ''
+  files.resetForInvoice()
+  booking.resetForInvoice()
   actionError.value = ''
   actionNote.value = ''
   void load()
