@@ -14,6 +14,7 @@ import { registerLeaveGuard } from '../../shared/platform/leaveGuard'
 import { uploadOne, type UploadHandle } from '../../shared/platform/upload'
 import { DEFAULT_MAX_BYTES, extensionOf } from './uploadQueue'
 import SpreadsheetImport from './SpreadsheetImport.vue'
+import CameraSession from './CameraSession.vue'
 
 const props = withDefaults(defineProps<{ batchId?: number | null; initialFiles?: PickedFile[] }>(), {
   batchId: null, initialFiles: () => []
@@ -31,6 +32,7 @@ const askRemove = ref<IntakeBatchFile | null>(null)
 const removing = ref(false)
 const removeFailed = ref('')
 const notice = ref('')
+const cameraOpen = ref(false)
 let nextKey = 0
 let stopped = false
 let active: UploadHandle<unknown> | null = null
@@ -68,19 +70,30 @@ function choose() {
 /**
  * 「再拍一张」与「继续选择文件」。
  *
- * U08：相机那个按钮**在 H5 上也渲染**（判据 `hasSeparateCameraEntry()`，与首页、
- * 单据库顶部同一个）。导师那句「拍完一张接着拍下一张」就是它：`shootPhoto()` 本来
- * 就落回批次页，相机按钮就在那儿，走的是同一条上传队列、同一个批次，没有第二套状态。
+ * H5 相机按钮与单据库共用设备判据和应用内连续拍照页。结束后把已确认照片交给
+ * 当前批次的上传队列；App 仍使用系统相机逐张补拍。
  *
  * App 仍然只有相机——它没有可用的混合文件选择器（`pickIntakeFiles` 在那里直接
  * reject），所以「继续选择文件」在那边收起来。
  */
 const canShoot = ref(false)
 const canChooseFiles = ref(true)
+function syncCameraEntry() { canShoot.value = hasSeparateCameraEntry() }
 function shoot() {
   notice.value = ''
+  // #ifdef H5
+  cameraOpen.value = true
+  // #endif
+  // #ifndef H5
   pickPhotos('camera', 1).then((files) => { add(files); if (batch.value && !running.value && tableKey.value === null) void run() })
     .catch((reason) => { if (!isCancelledPick(reason)) error.value = errorMessage(reason) })
+  // #endif
+}
+function cameraFinished(files: PickedFile[]) {
+  cameraOpen.value = false
+  if (!files.length) return
+  add(files)
+  if (batch.value && !running.value && tableKey.value === null) void run()
 }
 async function refresh() {
   if (!batch.value) return
@@ -205,7 +218,10 @@ const stopGuard = registerLeaveGuard(
   () => { stopped = true; active?.abort(); queue.value = []; tableKey.value = null }
 )
 onMounted(() => {
-  canShoot.value = hasSeparateCameraEntry()
+  syncCameraEntry()
+  // #ifdef H5
+  window.addEventListener('resize', syncCameraEntry, { passive: true })
+  // #endif
   // #ifndef H5
   // App：相机是唯一跑得通的入口（`hasSeparateCameraEntry()` 在那里返回 false，
   // 因为那边只有一个按钮可摆，不是两个并排）。
@@ -215,7 +231,12 @@ onMounted(() => {
   void boot()
   poll = setInterval(() => { if (batch.value && !processing.value) void refresh() }, 2500)
 })
-onUnmounted(() => { stopped = true; stopGuard(); active?.abort(); if (poll) clearInterval(poll) })
+onUnmounted(() => {
+  stopped = true; stopGuard(); active?.abort(); if (poll) clearInterval(poll)
+  // #ifdef H5
+  window.removeEventListener('resize', syncCameraEntry)
+  // #endif
+})
 </script>
 
 <template>
@@ -291,6 +312,7 @@ onUnmounted(() => { stopped = true; stopGuard(); active?.abort(); if (poll) clea
       </view>
     </view>
     </view>
+    <CameraSession v-if="cameraOpen" @finish="cameraFinished" />
   </view>
 </template>
 

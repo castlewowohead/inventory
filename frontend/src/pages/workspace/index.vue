@@ -4,6 +4,7 @@ import InvoiceList from '../../features/invoices/InvoiceList.vue'
 import InvoiceUpload from '../../features/invoices/InvoiceUpload.vue'
 import InvoiceDetail from '../../features/invoices/InvoiceDetail.vue'
 import IntakeBatchUpload from '../../features/invoices/IntakeBatchUpload.vue'
+import CameraSession from '../../features/invoices/CameraSession.vue'
 import IntakeOrganizer from '../../features/invoices/IntakeOrganizer.vue'
 import IngredientList from '../../features/ingredients/IngredientList.vue'
 import PriceWorkspace from '../../features/prices/PriceWorkspace.vue'
@@ -32,6 +33,7 @@ const currentBatchId = ref<number | null>(null)
 const organizeAutoRecognize = ref(0)
 const uploadPickError = ref('')
 const batchOpenError = ref('')
+const cameraOpen = ref(false)
 
 const { location, boardRoutePending, openBatchId, navigateTo, start, stop } = useWorkspaceRouting({
   list: () => invoiceList.value,
@@ -94,18 +96,20 @@ function chooseExistingFiles() {
 }
 
 /**
- * 现拍一张。App 没有可用的混合文件选择器，所以它的唯一入口就是这个；U08 起
- * **能拍照的 H5 设备**（首页与单据库顶部那个「拍照」）也直接走它。
+ * H5 从这里打开应用内连续拍照；App 仍调用系统相机拍一张。
  *
- * ⚠️ 必须由点击直接调用：`uni.chooseImage` 在 H5 下也是建一个隐藏 input 再 click，
- * 前面不能有 `await`。
+ * App 的 `uni.chooseImage` 仍在点击回调中直接调用。
  *
- * 拍完**一律进批次页**，不走「一份单据直接进填写页」那条捷径：下一张还在手上，
+ * 结束拍照后**一律进批次页**，不走「一份单据直接进填写页」那条捷径：下一张还在手上，
  * 把人丢进填表页就等于让他为每一张纸走一遍首页。只拍了一张也不多一步——批次页
  * 上「开始填表」就在那里，整理页处理一份文件没有问题（第 11 节 ①）。
  */
 function shootPhoto() {
   uploadPickError.value = ''
+  // #ifdef H5
+  cameraOpen.value = true
+  // #endif
+  // #ifndef H5
   pickPhotos('camera', 1).then(async (files) => {
     if (!files.length) return
     if (!await confirmLeave()) return
@@ -114,6 +118,14 @@ function shootPhoto() {
   }).catch((error) => {
     if (!isCancelledPick(error)) uploadPickError.value = errorMessage(error)
   })
+  // #endif
+}
+
+async function cameraFinished(files: PickedFile[]) {
+  cameraOpen.value = false
+  if (!files.length) return
+  batchFiles.value = files
+  await navigateTo({ view: 'batch', invoiceId: null, batchId: null }, { confirm: false })
 }
 
 async function isSingleDocument(files: PickedFile[]): Promise<boolean> {
@@ -300,6 +312,7 @@ onUnmounted(stop)
         </view>
       </view>
     </view>
+    <CameraSession v-if="cameraOpen && location.view === 'invoices'" @finish="cameraFinished" />
   </view>
 </template>
 

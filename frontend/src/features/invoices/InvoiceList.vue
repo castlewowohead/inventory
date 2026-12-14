@@ -31,6 +31,7 @@ const emit = defineEmits<{
  * 判据与首页、批次页共用 `hasSeparateCameraEntry()`——那几处必须长得一样。
  */
 const cameraEntry = ref(false)
+function syncCameraEntry() { cameraEntry.value = hasSeparateCameraEntry() }
 const selected = ref<'pending' | 'completed'>('pending')
 const items = ref<Invoice[]>([])
 /**
@@ -621,15 +622,17 @@ async function toggleImport() {
 }
 
 onMounted(() => {
-  cameraEntry.value = hasSeparateCameraEntry()
+  syncCameraEntry()
   void load()
   // #ifdef H5
   window.addEventListener('scroll', syncActiveMonth, { passive: true })
+  window.addEventListener('resize', syncCameraEntry, { passive: true })
   // #endif
 })
 onUnmounted(() => {
   // #ifdef H5
   window.removeEventListener('scroll', syncActiveMonth)
+  window.removeEventListener('resize', syncCameraEntry)
   // #endif
 })
 defineExpose({ refresh: load, showCompleted })
@@ -644,7 +647,7 @@ defineExpose({ refresh: load, showCompleted })
            都进同一个批次、同一张整理页；⚠️ 这不是恢复第 38 节撤掉的那个弹层。
            桌面只显示一个「上传单据」，不多摆一个按不动的相机。
            .upload-pair 在 540px 以下也保持一行，「并排」在手机上才算成立。 -->
-      <view class="heading-actions"><button class="ui-button secondary" :aria-expanded="importing" @click="toggleImport">{{ importing ? '收起表格' : '导入表格 / 导出清单' }}</button><view v-if="cameraEntry" class="upload-pair"><button class="upload-primary" @click="emit('shoot')"><text class="upload-primary-title">＋ 拍照</text><text class="upload-primary-hint">直接开相机，拍完接着拍</text></button><button class="ui-button secondary upload-files" @click="emit('upload')">选择文件</button></view><button v-else class="upload-primary" @click="emit('upload')"><text class="upload-primary-title">＋ 上传单据</text><text class="upload-primary-hint">拍照或选择文件</text></button></view>
+      <view class="heading-actions"><button class="ui-button secondary" :aria-expanded="importing" @click="toggleImport">{{ importing ? '收起表格' : '导入表格 / 导出清单' }}</button><view v-if="cameraEntry" class="upload-pair"><button class="upload-primary" @click="emit('shoot')"><text class="upload-primary-title">＋ 拍照</text><text class="upload-primary-hint">保留本张，继续拍下一张</text></button><button class="ui-button secondary upload-files" @click="emit('upload')">选择文件</button></view><button v-else class="upload-primary" @click="emit('upload')"><text class="upload-primary-title">＋ 上传单据</text><text class="upload-primary-hint">拍照或选择文件</text></button></view>
     </view>
 
     <SpreadsheetImport v-if="importing" @created="uploaded" @open-existing="uploaded" @select-export="beginExport" @close="importing = false" />

@@ -185,7 +185,8 @@ function nameGenericCameraShot(file: PickedFile): PickedFile {
 
 /**
  * Camera or gallery photos. Supported on H5 and App.
- * `sourceType: ['camera']` makes the mobile browser open the camera directly.
+ * `sourceType: ['camera']` requests the system camera. Its confirmation screen
+ * belongs to the browser/OS and cannot be controlled by this H5 call.
  */
 export function pickPhotos(from: 'camera' | 'album', count: number): Promise<PickedFile[]> {
   return new Promise<PickedFile[]>((resolve, reject) => {
