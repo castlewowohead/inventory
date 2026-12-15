@@ -845,10 +845,14 @@ onUnmounted(() => {
             <view v-for="group in board.undated" :key="group.sourceName ?? 'unknown'" class="group">
               <view class="group-head">
                 <!-- 2026-12-15：和 `BoardDateSection.vue` 的组头一样，「修改供应商」贴着标题，
-                     用「铅笔 + 文字」的带框小按钮。同一页上只能有一种「可以改」的样子。 -->
+                     用「铅笔 + 文字」的带框小按钮。同一页上只能有一种「可以改」的样子。
+                     ⚠️ 同样**只有这一组不止 1 张时才给**（同日用户拍板）：1 张时它和卡片上的
+                     「改供应商」做的是完全同一件事，两个名字只差一个字，员工分不清点哪个。
+                     判据与 `BoardDateSection.vue` 里那两处相同，改一处要三处一起看。 -->
                 <view class="title-line">
                   <text class="group-name">{{ group.sourceName }} · {{ group.itemCount }} 项</text>
-                  <button class="ui-button edit-chip" :disabled="loadingGroupEdit || moving || !canMove"
+                  <button v-if="group.itemCount > 1" class="ui-button edit-chip"
+                    :disabled="loadingGroupEdit || moving || !canMove"
                     :aria-label="`修改供应商：${group.sourceName}`"
                     @click="openGroupEdit('source', [group], group.sourceName ?? '', group.itemCount)">
                     <svg class="edit-chip-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"

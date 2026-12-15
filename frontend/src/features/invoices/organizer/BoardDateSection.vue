@@ -60,10 +60,19 @@ const isOpen = (sourceName: string | null): boolean =>
         <!-- 2026-12-15：「修改日期」从右上角搬到标题旁边，并换成「铅笔 + 文字」的带框小按钮。
              右上角离标题一千多像素，不在同一个注视点，用户找不到它；贴着标题才在视线路径上。
              边框是「这里能按」的信号（原来的 ghost 绿字混在说明文字里像链接），文字不能去掉——
-             图标负责一眼扫到，文字负责知道按下去干什么。 -->
+             图标负责一眼扫到，文字负责知道按下去干什么。
+
+             ⚠️ **只有这一天不止 1 项时才给这个按钮**（2026-12-15 用户拍板，同日的后续反馈
+             「按钮还是让人疑惑」）。整组改和卡片上的「改日期」是两个作用域，但这个区别
+             **屏幕上一个字都没写**，只能靠人记。而当这一天只有 1 项时，两者做的是完全同一件
+             事——不是容易混淆，是真的重复，员工在找一个根本不存在的区别。不止 1 项时它才
+             有独立的用处，这时它紧跟在标题下面那句「· N 项」后面，作用域是读出来的。
+             ⚠️ 判的是 `itemCount`（这一天一共几项），不是组数：一天下面三家供应商各 1 项，
+             整组改日期一次顶三次，仍然该给。 -->
         <view class="title-line">
           <text class="date-label">{{ monthDayLabel(props.section.purchaseDate) }}</text>
-          <button class="ui-button edit-chip" :disabled="props.loadingGroupEdit || props.moving || !props.canMove"
+          <button v-if="props.section.itemCount > 1" class="ui-button edit-chip"
+            :disabled="props.loadingGroupEdit || props.moving || !props.canMove"
             :aria-label="`修改日期：${monthDayLabel(props.section.purchaseDate)}`"
             @click="emit('editDate', props.section.groups, props.section.purchaseDate, props.section.itemCount)">
             <svg class="edit-chip-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
@@ -91,12 +100,14 @@ const isOpen = (sourceName: string | null): boolean =>
       :data-drop-key="dropKey(groupZone(group.sourceName))">
       <view class="group-head">
         <!-- 2026-12-15：「修改供应商」和上面的「修改日期」同样处理，样式逐字相同，
-             用户在这一页只需要认一种「可以改」的样子。 -->
+             用户在这一页只需要认一种「可以改」的样子；**只有这一组不止 1 张时才给**，
+             理由同上面那段。1 张时它和卡片上的「改供应商」是同一件事。 -->
         <view class="title-line">
           <text class="group-name" :class="{ unknown: group.sourceName === null }">
             {{ group.sourceName ?? '供应商待填' }} · {{ group.itemCount }} 项
           </text>
-          <button class="ui-button edit-chip" :disabled="props.loadingGroupEdit || props.moving || !props.canMove"
+          <button v-if="group.itemCount > 1" class="ui-button edit-chip"
+            :disabled="props.loadingGroupEdit || props.moving || !props.canMove"
             :aria-label="`修改供应商：${group.sourceName ?? '供应商待填'}`"
             @click="emit('editSource', groupTarget(group.sourceName), group.sourceName ?? '', group.itemCount)">
             <svg class="edit-chip-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
