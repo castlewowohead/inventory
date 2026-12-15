@@ -90,7 +90,7 @@ export function useExtractionGate(store: InvoiceStore, actions: ActionBus, deps:
   async function retryExtraction() {
     if (!await actions.prepare() || !store.invoice.value) return
     const id = store.invoice.value.id
-    if (!await confirmAction('重新识别', '重新识别会更新尚未修改的内容。你已经修改的行会保留，但仍需核对；如果已有明细入账，请先处理这些明细。')) return
+    if (!await confirmAction('重新识别', '重新识别会更新尚未修改的内容。你已经修改的行会保留，但仍需核对；如果已有明细入库，请先处理这些明细。')) return
     actions.busy.value = true
     extractionSettling.value = true
     originalOnly.value = false

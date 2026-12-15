@@ -42,11 +42,11 @@ export function useInvoiceFiles(store: InvoiceStore, actions: ActionBus, deps: F
   async function removeFile(fileId: number, name: string) {
     if (!await actions.prepare() || !store.invoice.value) return
     const id = store.invoice.value.id
-    if (!await confirmAction('删除原件', `确定删除「${name}」？删除后无法查看这份文件，请先确认单据还有其他原件。`)) return
+    if (!await confirmAction('删除原件', `确定删除「${name}」？删除后无法查看这份文件，请先确认单据还有其他原件。`, { confirmText: '删除原件', danger: true })) return
     actions.busy.value = true
     try {
       store.invoice.value = await deleteInvoiceFile(id, fileId)
-      actions.note.value = '文件已删除；请核对引用该原件的草稿行。'
+      actions.note.value = '文件已删除；请核对之前使用这份原件的单据行。'
       store.emitSaved()
     } catch (error) {
       actions.error.value = `${errorMessage(error)} 请查看最新文件与任务状态。`

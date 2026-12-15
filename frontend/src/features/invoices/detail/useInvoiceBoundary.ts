@@ -100,7 +100,7 @@ export function useInvoiceBoundary(store: InvoiceStore, deps: BoundaryDeps) {
   async function splitSelected() {
     if (!canSplit.value) return
     if (!await confirmAction('拆成另一张单据',
-      '选中的页会变成一张新的草稿。两张的单据总额都会清空，需要各自照纸面重新填。')) return
+      '选中的页会变成一张新的单据。两张的单据总额都会清空，需要各自照纸面重新填。')) return
     await runReassign(selectedSources.value)
   }
 
@@ -108,8 +108,8 @@ export function useInvoiceBoundary(store: InvoiceStore, deps: BoundaryDeps) {
     const item = store.invoice.value
     if (!item || mergeTargetId.value === null) return
     if (!await confirmAction('并入另一张单据',
-      `这张草稿的 ${item.intake_sources.length} 页会全部并入单据 #${mergeTargetId.value}，`
-      + '本草稿随即作废。单据总额会清空，需要照纸面重新填。')) return
+      `这张单据的 ${item.intake_sources.length} 页会全部并入单据 #${mergeTargetId.value}，`
+      + '当前单据随即作废。单据总额会清空，需要照纸面重新填。')) return
     await runReassign(item.intake_sources.map((source) => source.item_id), mergeTargetId.value)
   }
 

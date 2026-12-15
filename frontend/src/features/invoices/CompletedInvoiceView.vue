@@ -233,7 +233,12 @@ async function reopenForEditing() {
 
       <view v-if="skipped.length" class="skipped-section">
         <text class="skipped-title">未入账 · 已跳过 {{ skipped.length }} 行</text>
-        <view v-for="line in skipped" :key="line.id" class="skipped-row"><text>{{ line.description || `第 ${line.line_no} 行` }}</text><text>{{ line.skip_reason || '未填写原因' }}</text></view>
+        <!--
+          原因只在**真有**的时候摆（2026-12-15）。跳过不再要求写原因，
+          原来那句「未填写原因」于是会挂在**每一行**上，把一个正常结果
+          说成一件没做完的事。旧单据里存过的原因照旧显示。
+        -->
+        <view v-for="line in skipped" :key="line.id" class="skipped-row"><text>{{ line.description || `第 ${line.line_no} 行` }}</text><text v-if="line.skip_reason">{{ line.skip_reason }}</text></view>
       </view>
 
       <view class="receipt-footer">

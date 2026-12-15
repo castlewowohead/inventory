@@ -5,9 +5,9 @@
  * ⚠️ 文案参数照旧由调用方给，这里一个字都不加：每一句都是对着那一个动作写的。
  * `fail` 返回 false——对话框打不开不能变成一次静默的「确认」。
  */
-export function confirmAction(title: string, content: string): Promise<boolean> {
+export function confirmAction(title: string, content: string, options: { confirmText?: string; danger?: boolean } = {}): Promise<boolean> {
   return new Promise((resolve) => uni.showModal({
-    title, content, confirmText: '继续', cancelText: '取消', confirmColor: '#176b4d',
+    title, content, confirmText: options.confirmText ?? '继续', cancelText: '取消', confirmColor: options.danger ? '#9a3b2f' : '#176b4d',
     success: (result) => resolve(Boolean(result.confirm)), fail: () => resolve(false)
   }))
 }

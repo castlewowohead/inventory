@@ -21,7 +21,7 @@
  * - `useExtractionGate`：识别门禁与轮询（这一页现在该给人看什么）；
  * - `useInvoiceBoundary`：拆出 / 并入另一张单据；
  * - `useInvoiceFiles`：原件管理与「补传文件」；
- * - `useInvoiceBooking`：入库流程（整页那一下 → 食材页 → 入账 → 收口）。
+ * - `useInvoiceBooking`：入库流程（整页那一下 → 食材页 → 入库 → 收口）。
  *
  * 留在这里的是「这张单据」本身：读取与重读、选中哪一行、单据头、自动填好那一下，
  * 以及右上角那两个不对着原件做的动作（归档 / 删除整张单据）。
@@ -62,6 +62,11 @@ import OriginalDocumentViewer from './OriginalDocumentViewer.vue'
 const props = defineProps<{ invoiceId: number | null; returnBatchId?: number | null }>()
 const emit = defineEmits<{ back: [batchId: number | null]; saved: []; completed: [batchId: number | null]; openExisting: [id: number] }>()
 const invoice = ref<Invoice | null>(null)
+const invoiceHeading = computed(() => {
+  if (!invoice.value) return '单据'
+  const parts = [invoice.value.source_name, invoice.value.invoice_date].filter(Boolean)
+  return parts.length ? parts.join(' · ') : `单据 #${invoice.value.id}`
+})
 const returnBatchId = computed(() => props.returnBatchId ?? null)
 function returnFromInvoice() { emit('back', returnBatchId.value) }
 const state = ref<'loading' | 'ready' | 'error'>('loading')
@@ -92,6 +97,7 @@ const addLineError = ref('')
 const actionBusy = ref(false)
 const actionError = ref('')
 const actionNote = ref('')
+const showHelp = ref(true)
 let requestSequence = 0
 let stopViewport = () => {}
 
@@ -157,7 +163,7 @@ onMounted(() => { stopViewport = watchViewport((value) => { narrow.value = value
 function keepSelection(item: Invoice) {
   if (item.lines.some((line) => line.id === selectedLineId.value)) return
   const pending = item.lines.find((line) => line.status === 'pending')
-  selectedLineId.value = (pending ?? item.lines[0])?.id ?? null
+  selectedLineId.value = pending?.id ?? null
   pageOverride.value = null
 }
 
@@ -408,13 +414,6 @@ async function selectLine(line: InvoiceLine) {
   await revealSelectedLine()
 }
 
-/** U02：跳到服务端定位出来的那一格所在的行。没有定位到就什么也不做。 */
-async function selectLocatedLine() {
-  const located = pageCheck.value?.located
-  const line = invoice.value?.lines.find((row) => row.id === located?.line_id)
-  if (line) await selectLine(line)
-}
-
 /** Add an empty line and select it, so the user can start filling cells at once. */
 async function addLine() {
   if (addingLine.value || !invoice.value) return
@@ -444,7 +443,7 @@ async function prepareAction(allowArchived = false): Promise<boolean> {
   actionError.value = ''
   actionNote.value = ''
   if (headerDirty.value) {
-    actionError.value = '单据头有未保存的修改，请先保存或取消。'
+    actionError.value = '「单据信息」里有还没保存的修改，请先保存或取消。'
     return false
   }
   return !lineEditor.value || await lineEditor.value.confirmLeaveLine()
@@ -465,7 +464,12 @@ async function revealSelectedLine() {
   await nextTick()
   if (typeof document === 'undefined') return
   const node = document.querySelector('.line-wrap.active') as HTMLElement | null
-  node?.scrollIntoView({ block: 'start', behavior: 'smooth' })
+  const pane = node?.closest('.form-pane') as HTMLElement | null
+  if (node && pane && !narrow.value) {
+    pane.scrollTo({ top: pane.scrollTop + node.getBoundingClientRect().top - pane.getBoundingClientRect().top, behavior: 'smooth' })
+  } else {
+    node?.scrollIntoView({ block: 'nearest', behavior: 'smooth' })
+  }
 }
 
 /**
@@ -482,11 +486,13 @@ async function cancelInvoice() {
   const onBoard = invoice.value.intake_sources.length
   if (!await confirmAction('删除本张单据', onBoard
     ? `是否清空数据，并彻底移除本张单据？这张单据填过的内容会清空，它在整理页上的 ${onBoard} 项内容也会一并移除；重新上传同一份文件会当作全新的一份。`
-    : '是否清空数据，并彻底移除本张单据？这张单据和它的原件都会删掉，同一个文件之后可以重新上传。')) return
+    : '是否清空数据，并彻底移除本张单据？这张单据和它的原件都会删掉，同一个文件之后可以重新上传。',
+    { confirmText: '删除这张单据', danger: true })) return
   const bookedIds = invoice.value.lines.filter((line) => line.status === 'confirmed').map((line) => line.id)
   if (bookedIds.length && !await confirmAction(
-    '确认移除已入账数据',
-    `这张单据有 ${bookedIds.length} 行已经入账。确认删除后，这些采购记录会作废，不再计入价格统计；原件也会删除。是否确认移除？`
+    '确认移除已入库数据',
+    `这张单据有 ${bookedIds.length} 行已经入库。确认删除后，这些采购记录会作废，不再计入价格统计；原件也会删除。是否确认删除？`,
+    { confirmText: '确认删除', danger: true }
   )) return
   actionBusy.value = true
   let removed = false
@@ -515,14 +521,14 @@ async function cancelInvoice() {
  * 原件和整理页上的那几页一起清掉，归档一个字都不删——废油回收单与外卖平台出餐单
  * 是真实收到的纸，只是不该变成采购。
  *
- * 已经入账的行由服务端 409 挡住，消息里说得出先去撤销哪几行。
+ * 已经入库的行由服务端 409 挡住，消息里说得出先去撤销哪几行。
  */
 async function toggleNotPurchase(archive: boolean) {
   if (!await prepareAction(!archive) || !invoice.value) return
   const id = invoice.value.id
   if (archive && !await confirmAction(
     '这不是进货单',
-    '把这张单据归档为「不是进货单」？它不会变成采购记录，也不用逐行写跳过原因；'
+    '把这张单据归档为「不是进货单」？它不会变成采购记录，也不用一行行去跳过；'
     + '原件和已经填过的内容都留着，随时可以撤销。'
   )) return
   actionBusy.value = true
@@ -548,7 +554,7 @@ async function toggleNotPurchase(archive: boolean) {
  * 填好，页面落到**人真正要自己填的那一格**上，人只核对与补那些。
  *
  * 闸门在服务端：算术依据要求整页对平，双模型一致的五个行内字段与对账结果无关。
- * 这里读到什么填什么，界面不自己判断依据。填的只是**草稿值**，入账仍要人点整页按钮。
+ * 这里读到什么填什么，界面不自己判断依据。填的只是**草稿值**，入库仍要人点整页按钮。
  *
  * ⚠️ **每张单据只自动跑一次**（`autoFilled`）。不记这一笔的话，人手动清空一个被
  * 填错的格子，`released` 立刻又非空，下一次重读就把它填回去——那个格子会变成删不掉的。
@@ -594,7 +600,8 @@ async function autoFillChecked() {
   } finally {
     if (invoice.value?.id === id) {
       await refreshQuiet()
-      void booking.locateNeedsInput(invoice.value)
+      const firstGap = booking.needsTypingLines.value[0]
+      selectedLineId.value = firstGap?.id ?? null
     }
   }
 }
@@ -617,7 +624,7 @@ watch(() => props.invoiceId, () => {
   <CompletedInvoiceView v-if="invoice && state === 'ready' && invoice.status === 'completed'" :invoice="invoice" :return-to-board="returnBatchId !== null" @back="returnFromInvoice" @open-existing="emit('openExisting', $event)" @currency-changed="applyStoredInvoice($event, false)" @reopened="applyStoredInvoice($event, false)" />
   <view v-else class="detail-layout" :class="{ narrow }">
     <view class="detail-heading">
-      <view class="heading-primary"><button class="back-link" @click="returnFromInvoice">← {{ returnBatchId !== null ? '返回整理' : '返回单据库' }}</button><text class="page-title">单据{{ invoice ? ` #${invoice.id}` : '' }}</text></view>
+      <view class="heading-primary"><button class="back-link" @click="returnFromInvoice">← {{ returnBatchId !== null ? '返回整理' : '返回单据库' }}</button><h1 class="page-title">{{ invoiceHeading }}</h1></view>
       <!-- 右上角只有这一个动作（第 17 节 ④）。原来是一个「单据更多操作」菜单，
            里面混着重新提取、识别记录和删除拍坏文件——那三样都是对着原件做的事，
            已经搬到原件查看器的「管理原件」入口里。 -->
@@ -627,12 +634,13 @@ watch(() => props.invoiceId, () => {
              而且只在真有初次入库的商品时才出现。留一个常驻入口等于告诉人
              「填到一半可以去那边建食材」——那正是 U03 要搬走的那件事，
              只是换了个地方问。 -->
-        <!-- U01a：导师第 8 条。废油回收单、外卖平台出餐单一下归档，不用一行行写
-             跳过原因。⚠️ 它不是红的——红留给「真的会清空已经填的东西」。 -->
+        <!-- U01a：导师第 8 条。废油回收单、外卖平台出餐单一下归档，不用一行行
+             去点「跳过此行」。⚠️ 它不是红的——红留给「真的会清空已经填的东西」。 -->
         <button class="ui-button secondary" :disabled="actionBusy" @click="toggleNotPurchase(true)">这不是进货单</button>
         <button class="ui-button ghost delete-invoice" :disabled="actionBusy" @click="cancelInvoice">删除本张单据</button>
       </view>
     </view>
+    <view v-if="invoice && state === 'ready' && showHelp" class="page-help"><text>对照原件补齐空格，确认数字；都核对好后，用填写区顶部的按钮入库。</text><button class="ui-button ghost" aria-label="关闭填写说明" @click="showHelp = false">关闭</button></view>
     <view v-if="state === 'loading'" class="state-card" role="status" aria-live="polite">正在读取单据详情…</view>
     <view v-else-if="state === 'error'" class="state-card" role="alert"><text>单据详情读取失败：{{ failure }}</text><button v-if="invoiceId !== null" class="ui-button secondary" @click="load">重试读取</button></view>
     <template v-else-if="invoice">
@@ -667,7 +675,7 @@ watch(() => props.invoiceId, () => {
         <view v-else-if="extractionGate === 'busy'" class="extraction-wait" role="status" aria-live="polite">
           <view class="wait-indicator" aria-hidden="true" />
           <text class="wait-title">{{ waitingText }}</text>
-          <text class="muted">{{ invoice.source_name || '来源待填' }} · {{ invoice.files.length + invoice.intake_sources.length }} 个原件内容</text>
+          <text class="muted">{{ invoice.source_name || '供应商待填' }} · {{ invoice.files.length + invoice.intake_sources.length }} 个原件内容</text>
           <view v-if="waitingLong" class="wait-escape">
             <text>先去忙别的，识别完会留在待办里。</text>
             <view class="escape-actions">
@@ -680,7 +688,7 @@ watch(() => props.invoiceId, () => {
         <view v-else-if="extractionGate === 'failed'" class="extraction-wait failed-screen" role="alert">
           <text class="wait-title">原件识别失败</text>
           <text>请重试识别；如果仍然失败，可以对照原件手工录入。</text>
-          <text class="muted">{{ invoice.source_name || '来源待填' }} · {{ invoice.files.length + invoice.intake_sources.length }} 个原件内容</text>
+          <text class="muted">{{ invoice.source_name || '供应商待填' }} · {{ invoice.files.length + invoice.intake_sources.length }} 个原件内容</text>
           <view class="escape-actions">
             <button class="ui-button secondary" @click="originalOnly = true">查看原件</button>
             <button class="ui-button secondary" @click="enterManualReview">加一行</button>
@@ -718,40 +726,20 @@ watch(() => props.invoiceId, () => {
       <view v-if="pageCheck && pageCheckLine" class="ui-card section page-check" :class="pageCheck.status" role="status">
         <text class="page-check-line">{{ pageCheckLine }}</text>
         <text v-if="autoFillNote" class="auto-filled">{{ autoFillNote }}</text>
-        <text v-if="pageCheck.located" class="check-located">{{ pageCheck.located.message }}</text>
-        <text v-for="(note, index) in pageCheck.notes" :key="index" class="muted small">{{ note }}</text>
-        <view v-if="pageCheck.located && canManage" class="form-actions">
-          <button class="ui-button secondary" @click="selectLocatedLine()">去看第 {{ pageCheck.located.line_no }} 行</button>
-        </view>
       </view>
       <!--
         2026-12-06：**最后那一下**。两模型一致的格子在提取时就进了草稿，整页对平的
         数字格打开就填好了，所以这一页上人该做的只剩两件事之一：要么去看模型没读成
-        同一个值（或者算不平）的那几行，要么点一下把整页入账并完成。
+        同一个值（或者算不平）的那几行，要么点一下把整页入库并完成。
 
         ⚠️ **2026-12-07：那一下搬到了页面底部「完成单据」那张卡上。** 这里原来也有
         一个绿按钮，于是一页上有两个看起来都像「完成」的主按钮：上面这个能用，
-        底下那个因为「还有 N 行待核对」**永远是灰的**——而入账已经不在逐行那一下了，
+        底下那个因为「还有 N 行待核对」**永远是灰的**——而入库已经不在逐行那一下了，
         人在任何一行上都没有办法把那句话消掉。实跑撞到的就是这个死胡同。
         现在这张卡只负责**说现在卡在哪、把人送过去**，不再提供第二个「完成」。
       -->
-      <view v-if="canManage && !extractionGate && invoice.reconciliation.line_count > 0
-        && needsTypingLines.length > 0"
-        class="ui-card section page-confirm" role="region" aria-label="还要看的行">
-        <!-- ⚠️ 两种原因，说清是哪一种：模型没读成同一个值（要人打字），
-             或者这一行的 数量 × 单价 和金额对不上（要人对着原件看一眼）。
-             合成一句「要你自己填」会让人打开那一行后找不到空格子。 -->
-        <text class="page-confirm-line">
-          还有 {{ needsTypingLines.length }} 行要你自己看一眼<template v-if="arithmeticLines.length">，其中 {{ arithmeticLines.length }} 行的 数量 × 单价 和金额对不上</template>。
-        </text>
-        <!-- ⚠️ `secondary`：整页只有**一个**绿按钮，它在页面底部那张「完成单据」卡上。
-             这里是「现在卡在哪、点一下送你过去」的指路牌，不是第二个主动作。 -->
-        <button class="ui-button secondary" :disabled="pageBusy" @click="confirmWholePage">
-          去看第 {{ needsTypingLines[0].line_no }} 行
-        </button>
-      </view>
       <view v-if="invoice.possible_duplicate_invoice_ids.length" class="ui-card section" role="status">
-        <text class="history-note">这张单据的来源、单号和总额与以下单据相同；请核对是否重复上传。</text>
+        <text class="history-note">这张单据的供应商、单号和总额与以下单据相同；请核对是否重复上传。</text>
         <view class="form-actions"><button v-for="id in invoice.possible_duplicate_invoice_ids" :key="id" class="ui-button secondary" @click="emit('openExisting', id)">打开可能重复的单据 #{{ id }}</button></view>
       </view>
       <text v-if="actionError" class="field-error" role="alert">{{ actionError }}</text>
@@ -792,36 +780,6 @@ watch(() => props.invoiceId, () => {
         </view>
 
         <view v-show="formVisible && !(narrow && foodIntakeOpen)" class="form-pane" :aria-hidden="foodIntakeOpen ? 'true' : undefined">
-          <!-- 主角：识别出来的东西。 -->
-          <LineTable
-            :invoice="invoice"
-            :selected-line-id="selectedLineId"
-            :narrow="narrow"
-            :can-manage="canManage"
-            :adding-line="addingLine"
-            @select="selectLine"
-            @add-line="addLine">
-            <!-- 草稿表单长在它自己那一行里：改第 4 行不用滚到页面下半部分再滚回来。 -->
-            <template #editor="{ line }">
-              <LineEditor
-                ref="lineEditor"
-                :key="line.id"
-                :invoice="invoice"
-                :line="line"
-                :mismatch-accepted="acceptedMismatches.has(line.id)"
-                @applied="applyLine"
-                @stored="applyStoredInvoice"
-                @reload="refreshQuiet"
-                @accept-mismatch="acceptMismatch"
-                @line-done="goToNextLine"
-              />
-            </template>
-          </LineTable>
-          <text v-if="addLineError" class="field-error" role="alert">{{ addLineError }}</text>
-
-          <!-- 收口：对账数字只在真要完成时出现，平时不占地方。 -->
-          <InvoiceHeaderEditor ref="headerEditor" :invoice="invoice" :can-manage="canManage" @stored="applyStoredInvoice($event, false)" />
-
           <view v-if="invoice.reconciliation.line_count > 0" class="ui-card section page-finish" role="region" aria-label="完成单据">
             <text v-if="invoice.status === 'completed'" class="muted">单据已完成。</text>
             <text v-else-if="invoice.status === 'voided'" class="muted">单据已作废。</text>
@@ -831,13 +789,13 @@ watch(() => props.invoiceId, () => {
                 按得动的：
 
                 1. 还有行要人看一眼 → 「去看第 N 行」（送过去，不是灰着）；
-                2. 数据都齐了、还没入账 → 「全部正确，入账并完成（N 行）」；
-                3. 已经入账完、只差收口 → 「检查原件并完成单据」，照旧要勾那一下。
+                2. 数据都齐了、还没入库 → 「全部正确，入库并完成（N 行）」；
+                3. 已经入库完、只差收口 → 「检查原件并完成单据」，照旧要勾那一下。
 
-                ⚠️ 之前这里只有第 3 种，判据是 `canComplete`（所有行都已入账）。
-                而入账已经收口到整张单据那一下，于是人填完两行、滚到页面底部，
+                ⚠️ 之前这里只有第 3 种，判据是 `canComplete`（所有行都已入库）。
+                而入库已经收口到整张单据那一下，于是人填完两行、滚到页面底部，
                 看到的是一个灰按钮加一句「还有 2 行待核对」——**而他在任何一行上
-                都没有办法把那句话消掉**，入账的按钮在页面另一头。实跑撞到的就是
+                都没有办法把那句话消掉**，入库的按钮在页面另一头。实跑撞到的就是
                 这个死胡同，所以把那一下搬到了这里。
               -->
               <template v-if="!closeoutOpen && canManage && !extractionGate && needsTypingLines.length">
@@ -850,7 +808,7 @@ watch(() => props.invoiceId, () => {
               </template>
               <template v-else-if="!closeoutOpen && canManage && !extractionGate && settledPendingCount > 0">
                 <button class="ui-button" :disabled="pageBusy" @click="confirmWholePage">
-                  {{ pageBusy ? '处理中…' : `全部正确，入账并完成（${settledPendingCount} 行）` }}
+                  {{ pageBusy ? '处理中…' : `全部正确，入库并完成（${settledPendingCount} 行）` }}
                 </button>
                 <text class="muted blocked-reason">还没建过的食材会在下一页一次问完，同一句描述只问一次。</text>
               </template>
@@ -864,9 +822,9 @@ watch(() => props.invoiceId, () => {
                 <text class="section-title">最后核对</text>
                 <view class="summary-grid">
                   <view><text class="label">原件内容</text><text>{{ invoice.files.length + invoice.intake_sources.length }} 个</text></view>
-                  <view><text class="label">已入账 / 已跳过</text><text>{{ invoice.reconciliation.confirmed_count }} / {{ invoice.reconciliation.skipped_count }} 行</text></view>
+                  <view><text class="label">已入库 / 已跳过</text><text>{{ invoice.reconciliation.confirmed_count }} / {{ invoice.reconciliation.skipped_count }} 行</text></view>
                   <view><text class="label">单据总额</text><text>{{ invoice.reconciliation.invoice_total ?? '未知' }}</text></view>
-                  <view><text class="label">已入账金额</text><text>{{ invoice.reconciliation.confirmed_amount ?? '无法汇总' }}</text></view>
+                  <view><text class="label">已入库金额</text><text>{{ invoice.reconciliation.confirmed_amount ?? '无法汇总' }}</text></view>
                   <view><text class="label">差额</text><text>{{ invoice.reconciliation.difference ?? '无法计算' }}</text></view>
                 </view>
                 <view v-if="invoice.reconciliation.status === 'mixed_currencies' || invoice.reconciliation.by_category.length || invoice.reconciliation.adjustment_total || invoice.reconciliation.notes.length" class="category-breakdown" aria-label="这张单花在哪">
@@ -908,6 +866,38 @@ watch(() => props.invoiceId, () => {
             <text v-if="closeoutError" class="field-error" role="alert">{{ closeoutError }}</text>
           </view>
 
+          <!-- 主角：识别出来的东西。 -->
+          <LineTable
+            :invoice="invoice"
+            :selected-line-id="selectedLineId"
+            :narrow="narrow"
+            :can-manage="canManage"
+            :adding-line="addingLine"
+            :needs-attention-count="needsTypingLines.length"
+            @select="selectLine"
+            @add-line="addLine">
+            <!-- 草稿表单长在它自己那一行里：改第 4 行不用滚到页面下半部分再滚回来。 -->
+            <template #editor="{ line }">
+              <LineEditor
+                ref="lineEditor"
+                :key="line.id"
+                :invoice="invoice"
+                :line="line"
+                :mismatch-accepted="acceptedMismatches.has(line.id)"
+                @applied="applyLine"
+                @stored="applyStoredInvoice"
+                @reload="refreshQuiet"
+                @accept-mismatch="acceptMismatch"
+                @line-done="goToNextLine"
+                @collapse="selectLine(line)"
+              />
+            </template>
+          </LineTable>
+          <text v-if="addLineError" class="field-error" role="alert">{{ addLineError }}</text>
+
+          <!-- 收口：对账数字只在真要完成时出现，平时不占地方。 -->
+          <InvoiceHeaderEditor ref="headerEditor" :invoice="invoice" :can-manage="canManage" @stored="applyStoredInvoice($event, false)" />
+
           <!-- 原件操作从左侧查看器的工具条打开；页面底部不再有「原件文件」卡片。 -->
           <view v-if="filesOpen" class="overlay" @click.self="filesOpen = false">
             <view class="ui-card files-sheet" role="dialog" aria-modal="true" aria-label="管理原件">
@@ -941,11 +931,12 @@ watch(() => props.invoiceId, () => {
                 所以「这两页其实是一张」必须有一条合回去的路。
               -->
               <view v-if="canReassign" class="boundary">
-                <text class="muted boundary-note">这张单据包含上面这些页。它们不是一张发票时，在这里拆开或并到另一张。</text>
+                <text class="muted boundary-note">这张单据包含上面这些页。它们不属于同一张单据时，在这里拆开或并到另一张。</text>
                 <view class="boundary-actions">
                   <button class="ui-button secondary" :disabled="!canSplit || boundaryBusy" @click="splitSelected">
-                    拆出选中的 {{ selectedSources.length }} 页
+                    {{ selectedSources.length ? `拆出选中的 ${selectedSources.length} 项` : '拆出选中的内容' }}
                   </button>
+                  <text v-if="!selectedSources.length" class="muted boundary-note">先在上方勾选要拆出的原件内容。</text>
                   <picker
                     v-if="mergeCandidates.length"
                     :range="mergeCandidates.map((row) => `单据 #${row.id}${row.invoice_number ? ' · 单号 ' + row.invoice_number : ' · 无单号'}`)"
@@ -958,7 +949,7 @@ watch(() => props.invoiceId, () => {
                     整张并过去
                   </button>
                 </view>
-                <text v-if="!mergeCandidates.length" class="muted boundary-note">同一天、同一商家没有别的待填草稿，所以只能拆、不能并。</text>
+                <text v-if="!mergeCandidates.length" class="muted boundary-note">同一天、同一供应商没有别的没填完的单据，所以只能拆、不能并。</text>
                 <text v-if="boundaryNote" class="muted boundary-note">{{ boundaryNote }}</text>
                 <text v-if="boundaryError" class="field-error" role="alert">{{ boundaryError }}</text>
               </view>
@@ -997,11 +988,13 @@ watch(() => props.invoiceId, () => {
 .files-sheet { width: min(760px, 100%); max-height: 86vh; display: flex; flex-direction: column; gap: 14px; overflow: auto; padding: 20px; }
 .files-sheet-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .detail-layout { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.page-help { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 6px 12px; border: 1px solid var(--line); border-radius: 8px; background: #fff; color: var(--muted); font-size: 14px; }
+.page-help .ui-button { min-height: 44px; flex: none; }
 .detail-heading { position: relative; display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 48px; }
-.heading-primary { display: flex; align-items: center; gap: 12px; min-width: 0; }
-.back-link { min-height: 44px; margin: 0; padding: 8px 10px; border: 0; background: transparent; color: var(--green); text-align: left; }
+.heading-primary { display: flex; flex: 1; flex-direction: column; align-items: flex-start; gap: 2px; min-width: 0; }
+.back-link { min-height: 44px; margin: 0; padding: 8px 10px; border: 0; background: transparent; color: var(--green); text-align: left; white-space: nowrap; }
 .back-link::after { border: 0; }
-.page-title { display: block; font-size: 23px; font-weight: 700; white-space: nowrap; }
+.page-title { display: block; min-width: 0; margin: 0; font-size: 23px; font-weight: 700; overflow-wrap: anywhere; }
 .state-card { min-height: 140px; display: flex; align-items: center; justify-content: center; flex-direction: column; gap: 12px; padding: 24px; border: 1px dashed var(--line); border-radius: 9px; text-align: center; }
 .extraction-screen { min-width: 0; }
 .extraction-wait { min-height: min(70vh, 560px); display: flex; align-items: center; justify-content: center; flex-direction: column; gap: 16px; padding: 24px; text-align: center; overflow-wrap: anywhere; }
@@ -1022,75 +1015,62 @@ watch(() => props.invoiceId, () => {
 .panel-tabs button.active { background: #fff; color: var(--ink); font-weight: 700; }
 /* Desktop: original and form side by side, each with its own scroll, so
    switching lines never scrolls the original back to the top. */
-.review-grid { min-width: 0; height: max(520px, calc(100vh - 104px)); display: grid; grid-template-columns: minmax(0, 45fr) minmax(0, 55fr); grid-template-rows: minmax(0, 1fr); align-items: start; gap: 20px; }
-.document-pane { grid-column: 1; grid-row: 1; min-width: 0; height: 100%; overflow: hidden; padding: 0; }
+.review-grid { min-width: 0; height: max(480px, calc(100dvh - 280px)); display: grid; grid-template-columns: minmax(0, 45fr) minmax(0, 55fr); grid-template-rows: minmax(0, 1fr); align-items: start; gap: 20px; }
+.document-pane { grid-column: 1; grid-row: 1; min-width: 0; height: 100%; overflow: clip; padding: 0; }
 .form-pane { grid-column: 2; grid-row: 1; min-width: 0; height: 100%; display: flex; flex-direction: column; gap: 16px; overflow-y: auto; }
+.page-finish { position: sticky; top: 0; z-index: 5; flex: none; max-height: 50vh; overflow-y: auto; border-color: var(--green); }
 .food-intake-overlay { grid-column: 2; grid-row: 1; z-index: 20; display: flex; align-items: stretch; min-width: 0; min-height: 0; height: 100%; padding: 10px; overflow: hidden; background: rgba(17, 24, 20, 0.45); }
 .food-intake-sheet { width: 100%; height: 100%; min-width: 0; min-height: 0; overflow: auto; padding: 0; }
-.intake-mobile-hint { display: block; padding: 12px 16px 0; color: var(--muted); font-size: 13px; }
+.intake-mobile-hint { display: block; padding: 12px 16px 0; color: var(--muted); font-size: 14px; }
 .section { display: flex; flex-direction: column; gap: 16px; padding: 22px; min-width: 0; }
 .section-heading { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
 .section-title { font-size: 18px; font-weight: 650; }
-.status-tag { color: var(--warning); font-size: 13px; font-weight: 700; }
-.header-grid { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 18px 24px; }
-.header-grid > view { display: flex; flex-direction: column; gap: 6px; min-width: 0; overflow-wrap: anywhere; }
-.label { color: var(--muted); font-size: 13px; }
-.edit-form { display: flex; flex-direction: column; gap: 16px; }
-.picker-text { display: flex; align-items: center; }
-.field-error { color: var(--error); font-size: 13px; }
+.label { color: var(--muted); font-size: 14px; }
+.field-error { color: var(--error); font-size: 14px; }
 .source-pick { min-width: 0; min-height: 44px; margin: 0; padding: 4px 0; display: flex; align-items: center; gap: 10px; border: 0; background: transparent; color: inherit; font-size: 14px; text-align: left; cursor: pointer; }
 .source-pick::after { border: 0; }
 .tick { flex: none; width: 22px; height: 22px; display: flex; align-items: center; justify-content: center; border: 1px solid var(--line); border-radius: 5px; color: var(--green); font-size: 14px; font-weight: 700; }
 .source-pick[aria-pressed="true"] .tick { border-color: var(--green); background: #eef5ef; }
 .boundary { display: flex; flex-direction: column; gap: 10px; margin-top: 14px; padding-top: 14px; border-top: 1px solid var(--line); }
 .boundary-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
-.boundary-note { font-size: 13px; line-height: 1.6; }
+.boundary-note { font-size: 14px; line-height: 1.6; }
 .picker-face { min-height: 44px; display: flex; align-items: center; padding: 8px 14px; border: 1px solid var(--line); border-radius: 8px; font-size: 14px; }
-.history-note { padding: 12px; border-radius: 6px; background: #fff5e9; color: #704007; font-size: 13px; line-height: 1.5; }
+.history-note { padding: 12px; border-radius: 6px; background: #fff5e9; color: #704007; font-size: 16px; line-height: 1.5; }
 /* U01b 的提示与 U01a 的归档说明：同一种信息卡，琥珀色，不是错误红——
    它们都不阻断任何操作。 */
-.hint-card, .archived-card { gap: 8px; border-left: 4px solid #d79a3c; }
+.hint-card, .archived-card { gap: 8px; border-color: #d79a3c; }
 /* 整屏弹层只留给管理原件；食材确认占右栏，左栏原件可继续操作。 */
 .overlay { position: fixed; inset: 0; z-index: 40; display: flex; align-items: center; justify-content: center; padding: 16px; background: rgba(17, 24, 20, 0.45); }
 .hint-title { font-size: 15px; font-weight: 600; color: #704007; }
 /* U02 的整页对账。对平是绿的（这一页可以一下放行），对不平是琥珀色。 */
-.page-check { gap: 8px; border-left: 4px solid var(--line); }
-.page-check.balanced { border-left-color: var(--green); }
-.page-check.mismatch { border-left-color: #d79a3c; }
-.page-check-line { font-size: 15px; font-weight: 600; }
-.check-located { font-size: 14px; line-height: 1.6; color: #704007; }
+.page-check { gap: 8px; border-color: var(--line); }
+.page-check.balanced { border-color: var(--green); }
+.page-check.mismatch { border-color: #d79a3c; }
+.page-check-line { font-size: 16px; font-weight: 600; }
 .auto-filled { font-size: 14px; line-height: 1.6; }
 /* 「最后那一下」：整页唯一的主动作，所以它比逐行按钮更显眼，且在第一屏。 */
-.page-confirm { gap: 10px; border-left: 4px solid var(--green); }
-.page-confirm-line { font-size: 15px; font-weight: 600; }
 .form-actions { display: flex; gap: 10px; flex-wrap: wrap; }
 .check-line:focus-visible { outline: 3px solid var(--focus); outline-offset: 2px; }
-.evidence-toggle { align-self: flex-start; padding-left: 0; }
-.header-evidence { display: flex; flex-direction: column; gap: 10px; padding-top: 4px; }
 .rows { border-top: 1px solid var(--line); }
 .counts-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
 .row { display: flex; justify-content: space-between; gap: 16px; padding: 12px 0; border-bottom: 1px solid var(--line); font-size: 14px; }
 .row text:first-child { min-width: 0; overflow-wrap: anywhere; }
 .row text:last-child { flex: none; color: var(--muted); }
 .more-actions { display: flex; flex-direction: column; align-items: flex-start; gap: 8px; }
+.more-actions .ui-button { white-space: nowrap; }
 /* 红字、不是红底：它真的会清空这张单据（第 13 节 ② 的口径），但它独自待在标题行
    右上角，一整块红在那里比按钮本身更吵。确认仍在对话框里问一次。 */
 .delete-invoice { color: var(--error); }
 .file-delete-list { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; }
 .file-delete-list .ui-button { max-width: 100%; overflow-wrap: anywhere; text-align: left; }
-.line-row { display: flex; justify-content: space-between; align-items: center; gap: 16px; width: 100%; min-height: 48px; margin: 0; padding: 12px 8px; border: 0; border-bottom: 1px solid var(--line); border-radius: 0; background: transparent; font-size: 14px; text-align: left; cursor: pointer; }
-.line-row::after { border: 0; }
-.line-row.active { background: #eef4ec; font-weight: 650; }
-.line-row text:first-child { min-width: 0; overflow-wrap: anywhere; }
-.line-row text:last-child { flex: none; color: var(--muted); font-weight: 400; }
-.hint { font-size: 13px; }
+.hint { font-size: 14px; }
 .summary-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px 22px; }
 .summary-grid > view { display: flex; flex-direction: column; gap: 5px; min-width: 0; overflow-wrap: anywhere; }
 .category-breakdown { display: flex; flex-direction: column; gap: 10px; min-width: 0; padding-top: 14px; border-top: 1px solid var(--line); }
 .category-list { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
 .category-row, .adjustment-row { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; align-items: baseline; gap: 8px 14px; min-width: 0; padding: 9px 12px; border-radius: 6px; background: var(--surface); }
 .category-name { min-width: 0; overflow-wrap: anywhere; font-weight: 650; }
-.category-name-en, .category-count, .category-note { color: var(--muted); font-size: 13px; font-weight: 400; }
+.category-name-en, .category-count, .category-note { color: var(--muted); font-size: 14px; font-weight: 400; }
 .category-amount { text-align: right; font-weight: 700; font-variant-numeric: tabular-nums; }
 .adjustment-row { border: 1px dashed var(--line); background: transparent; }
 .category-note { line-height: 1.5; overflow-wrap: anywhere; }
@@ -1112,13 +1092,13 @@ watch(() => props.invoiceId, () => {
    had scrolled to, losing the spot on the paper they were reading. */
 .detail-layout.narrow .document-pane { height: max(340px, calc(100vh - 250px)); }
 .detail-layout.narrow .form-pane { height: auto; overflow: visible; gap: 12px; }
+.detail-layout.narrow .page-finish { position: static; max-height: none; overflow: visible; }
 @media (max-width: 899px) {
   .detail-layout.narrow .back-link { display: none; }
   .detail-heading { align-items: start; }
-  .detail-heading .ui-button { max-width: 135px; padding: 8px; font-size: 12px; }
+  .detail-heading .ui-button { max-width: 135px; padding: 8px; font-size: 14px; }
   .page-title { font-size: 23px; }
   .section { padding: 16px; }
-  .header-grid { grid-template-columns: 1fr; gap: 14px; }
   .summary-grid { grid-template-columns: 1fr; }
   .category-row, .adjustment-row { grid-template-columns: minmax(0, 1fr) auto; }
   .category-amount { grid-column: 2; }

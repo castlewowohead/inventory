@@ -5,11 +5,12 @@ import type { Invoice, InvoiceHeaderInput } from '../../shared/api'
 import { registerLeaveGuard } from '../../shared/platform/leaveGuard'
 import { readDocumentEvidence } from './evidence'
 import { plainAmount } from './lineDraft'
+import DateFieldInput from './DateFieldInput.vue'
 
 type HeaderKey = keyof InvoiceHeaderInput
 const fields: { key: HeaderKey; label: string }[] = [
-  { key: 'source_name', label: '来源' },
-  { key: 'invoice_date', label: '日期 *' },
+  { key: 'source_name', label: '供应商' },
+  { key: 'invoice_date', label: '日期（必填）' },
   { key: 'invoice_number', label: '单号' },
   { key: 'currency', label: '币种' },
   { key: 'invoice_total', label: '总额' }
@@ -121,7 +122,7 @@ async function saveOnce(keys?: HeaderKey[]): Promise<boolean> {
   const classificationChanged = props.invoice.intake_sources.length > 0 &&
     (patch.invoice_date !== undefined || patch.source_name !== undefined)
   if (classificationChanged && (!form.value.invoice_date.trim() || !form.value.source_name.trim())) {
-    fieldError.value = { invoice_date: '批次送审草稿必须保留已确认的日期和来源。' }
+    fieldError.value = { invoice_date: '这张单据必须保留已确认的日期和供应商。' }
     return false
   }
   saving.value = true
@@ -177,7 +178,8 @@ function accept(key: HeaderKey) {
   })
 }
 function edit(key: HeaderKey) {
-  form.value[key] = ''
+  const value = suggestion(key)
+  if (value) form.value[key] = key === 'invoice_total' ? plainAmount(value) : value
   editingSuggestions.value = new Set([...editingSuggestions.value, key])
   if (key === 'source_name') sourceCheckedName.value = null
 }
@@ -227,6 +229,10 @@ function changeCurrency(value: string | number) {
   form.value.currency = ['USD', 'CNY'][Number(value)] ?? 'USD'
   void save(['currency'])
 }
+function changeDate(value: string) {
+  form.value.invoice_date = value
+  if (value) void save(['invoice_date'])
+}
 const stopGuard = registerLeaveGuard(
   () => dirty.value ? '单据信息有未保存的修改。离开会丢掉这些修改。' : null,
   () => reset(props.invoice)
@@ -239,7 +245,8 @@ onUnmounted(stopGuard)
   <view class="ui-card header-card" role="region" aria-label="单据信息">
     <text class="section-title">单据信息</text>
     <text v-if="invoice.recognition.is_fake" class="muted">演示识别结果，请对照原件核对。</text>
-    <text v-if="invoice.intake_sources.length" class="muted">修改日期或来源会同步这张草稿关联的 {{ invoice.intake_sources.length }} 个整理内容，以及未设置行级覆盖的已入账采购记录。</text>
+    <text class="muted">系统已填入有把握的单据信息。请核对供应商和日期；这两项会用于食材价格记录。</text>
+    <text v-if="invoice.intake_sources.length" class="muted">修改日期或供应商会同步这张单据关联的 {{ invoice.intake_sources.length }} 个整理内容，以及沿用整张单据信息的已入库采购记录。</text>
     <view class="header-grid">
       <view v-for="field in fields" :key="field.key" class="field">
         <view class="field-heading"><text class="label">{{ field.label }}</text><text v-if="suggestion(field.key)" class="ai-badge">AI 识别 · 待核对</text></view>
@@ -247,14 +254,15 @@ onUnmounted(stopGuard)
           <view v-if="field.key === 'currency' && !suggestion(field.key)">
             <picker :range="['USD', 'CNY']" :value="['USD', 'CNY'].indexOf(form.currency)" @change="changeCurrency($event.detail.value)"><view class="ui-input picker-text">{{ form.currency }}</view></picker>
           </view>
-          <input v-else-if="suggestion(field.key)" class="ui-input suggested" :value="''" :placeholder="suggestion(field.key) || ''" :aria-label="field.label" readonly />
+          <DateFieldInput v-else-if="field.key === 'invoice_date' && !suggestion(field.key)" :model-value="form.invoice_date" label="日期" @update:model-value="changeDate" />
+          <view v-else-if="suggestion(field.key)" class="suggestion-chip">系统建议：{{ suggestion(field.key) }}</view>
           <input v-else v-model="form[field.key]" class="ui-input" :inputmode="field.key === 'invoice_total' ? 'decimal' : 'text'" :aria-label="field.label" :placeholder="field.key === 'invoice_date' ? 'YYYY-MM-DD' : '待填'" @blur="save([field.key])" />
-          <view v-if="suggestion(field.key)" class="ai-review"><text>请对照原件核对</text><view class="ai-actions"><button class="accept" :disabled="saving" @click="accept(field.key)">{{ field.key === 'source_name' ? '此来源正确' : '此数据正确' }}</button><button class="edit" :disabled="saving" @click="edit(field.key)">修改</button></view></view>
+          <view v-if="suggestion(field.key)" class="ai-review"><text>请对照原件核对</text><view class="ai-actions"><button class="accept" :disabled="saving" @click="accept(field.key)">{{ field.key === 'source_name' ? '这个供应商对' : '此数据正确' }}</button><button class="edit" :disabled="saving" @click="edit(field.key)">修改</button></view></view>
           <!-- 已经确认过的来源：同一对按钮，没有「待核对」那个假标签（第 17 节 ⑤）。 -->
           <view v-else-if="field.key === 'source_name' && sourceReview" class="ai-review">
-            <text>{{ sourceMismatch ? `纸面读出：${sourceMismatch}` : '请对照原件核对来源' }}</text>
+            <text>{{ sourceMismatch ? `纸面读出：${sourceMismatch}` : '请对照原件核对供应商' }}</text>
             <view class="ai-actions">
-              <button class="accept" :disabled="saving" @click="confirmSource">此来源正确</button>
+              <button class="accept" :disabled="saving" @click="confirmSource">这个供应商对</button>
               <button class="edit" :disabled="saving" @click="edit('source_name')">修改</button>
             </view>
           </view>
@@ -264,7 +272,7 @@ onUnmounted(stopGuard)
       </view>
     </view>
     <text v-if="errorText" class="field-error" role="alert">{{ errorText }}</text>
-    <view v-if="dirty && canManage" class="form-actions"><button class="ui-button" :disabled="saving" @click="save()">{{ saving ? '保存中…' : '保存单据信息' }}</button><button class="ui-button secondary" :disabled="saving" @click="reset(invoice)">取消修改</button></view>
+    <view v-if="dirty && canManage" class="form-actions"><button class="ui-button secondary" :disabled="saving" @click="save()">{{ saving ? '保存中…' : '保存单据信息' }}</button><button class="ui-button ghost" :disabled="saving" @click="reset(invoice)">取消修改</button></view>
   </view>
 </template>
 
@@ -274,16 +282,17 @@ onUnmounted(stopGuard)
 .header-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:18px 24px; }
 .field { display:flex; flex-direction:column; gap:7px; min-width:0; }
 .field-heading { display:flex; justify-content:space-between; gap:8px; }
-.label, .muted { color:var(--muted); font-size:13px; }
-.ai-badge { color:var(--muted); font-size:12px; }
+.label, .muted { color:var(--muted); font-size: 14px; }
+.ai-badge { color:var(--muted); font-size: 14px; }
 .suggested::placeholder { color:#8b9790; opacity:1; }
-.ai-review { display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap; color:var(--muted); font-size:13px; }
+.ai-review { display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap; color:var(--muted); font-size: 14px; }
 .ai-actions, .form-actions { display:flex; gap:8px; flex-wrap:wrap; }
-.ai-actions button { width:auto; min-height:42px; margin:0; padding:8px 12px; color:#fff; border:0; font-size:13px; }
+.ai-actions button { width:auto; min-height:44px; margin:0; padding:8px 12px; border:1px solid var(--line); font-size: 14px; }
 .ai-actions button::after { border:0; }
-.accept { background:var(--green); }
-.edit { background:#a23f32; }
+.accept { background:var(--green); border-color:var(--green); color:#fff; }
+.edit { background:#fff; color:var(--ink); }
+.suggestion-chip { width:fit-content; max-width:100%; padding:8px 10px; border:1px dashed var(--green); border-radius:7px; color:var(--ink); overflow-wrap:anywhere; }
 .picker-text { display:flex; align-items:center; }
-.field-error { color:var(--error); font-size:13px; }
+.field-error { color:var(--error); font-size: 14px; }
 @media (max-width:899px) { .header-card { padding:16px; } .header-grid { grid-template-columns:1fr; gap:14px; } }
 </style>

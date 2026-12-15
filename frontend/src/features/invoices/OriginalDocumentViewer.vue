@@ -15,7 +15,7 @@
  * 原件 / 填写, and a pane that forgot its page would send the user back to
  * hunting for the row they were reading.
  */
-import { computed, onUnmounted, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { errorMessage, getIntakeItemOriginal, getInvoiceFileContent, type IntakeSource, type InvoiceFile } from '../../shared/api'
 import {
   classifyDocument, isHeic, openPdf, renderImage,
@@ -92,6 +92,8 @@ const canPreviousPage = computed(() => reviewPages.value
 const canNextPage = computed(() => reviewPages.value
   ? reviewPages.value.some((value) => value > page.value) : page.value < pageCount.value)
 const zoomIndex = ref(0)
+const fitPage = ref(false)
+const rotation = ref(0)
 const zoom = computed(() => ZOOM_STEPS[zoomIndex.value])
 const rendered = ref<RenderedPage | null>(null)
 const state = ref<'empty' | 'loading' | 'ready' | 'unavailable' | 'error'>('empty')
@@ -99,6 +101,8 @@ const failure = ref('')
 /** Restore target for the scroll container; see `restoreScroll`. */
 const scrollTop = ref(0)
 const scrollLeft = ref(0)
+const canvasRef = ref<HTMLElement | { $el?: HTMLElement } | null>(null)
+let canvasNode: HTMLElement | null = null
 
 const bytesCache = new Map<number, ArrayBuffer>()
 let pdf: PdfDocument | null = null
@@ -106,6 +110,7 @@ let pdfFileId: number | null = null
 let renderSequence = 0
 let lastTop = 0
 let lastLeft = 0
+let drag: { x: number; y: number; top: number; left: number; pointerId: number } | null = null
 
 function releaseRendered() {
   rendered.value?.release()
@@ -193,6 +198,40 @@ function rememberScroll(event: { detail: { scrollTop: number; scrollLeft: number
   lastLeft = event.detail.scrollLeft
 }
 
+function startDrag(event: PointerEvent) {
+  if (event.pointerType !== 'mouse' || event.button !== 0 || zoom.value === 1
+    || fitPage.value || props.fitContent || !rendered.value) return
+  drag = { x: event.clientX, y: event.clientY, top: lastTop, left: lastLeft, pointerId: event.pointerId }
+  const canvas = event.currentTarget as HTMLElement
+  canvas.setPointerCapture(event.pointerId)
+  event.preventDefault()
+}
+
+function moveDrag(event: PointerEvent) {
+  if (!drag || drag.pointerId !== event.pointerId) return
+  scrollTop.value = Math.max(0, drag.top - (event.clientY - drag.y))
+  scrollLeft.value = Math.max(0, drag.left - (event.clientX - drag.x))
+}
+
+function endDrag(event: PointerEvent) {
+  if (drag?.pointerId === event.pointerId) drag = null
+}
+
+// uni-app's scroll-view forwards scroll but not pointer events from the template.
+// Bind the mouse gesture to its rendered H5 element after mount.
+onMounted(async () => {
+  if (typeof HTMLElement === 'undefined') return
+  await nextTick()
+  const target = canvasRef.value
+  const node = target instanceof HTMLElement ? target : target?.$el
+  if (!node) return
+  canvasNode = node
+  node.addEventListener('pointerdown', startDrag)
+  node.addEventListener('pointermove', moveDrag)
+  node.addEventListener('pointerup', endDrag)
+  node.addEventListener('pointercancel', endDrag)
+})
+
 /**
  * Puts the scroll container back where the user left it.
  *
@@ -241,8 +280,15 @@ function changeZoom(delta: number) {
   const next = zoomIndex.value + delta
   if (next < 0 || next >= ZOOM_STEPS.length) return
   zoomIndex.value = next
+  fitPage.value = false
   // An image is scaled by CSS, so only a PDF needs re-rendering to stay sharp.
   if (kind.value === 'pdf') void render()
+}
+
+function rotatePage() {
+  rotation.value = (rotation.value + 90) % 360
+  fitPage.value = false
+  resetScroll()
 }
 
 async function downloadCurrent() {
@@ -291,6 +337,10 @@ watch(() => props.focus, (focus) => {
 watch(() => props.visible, (visible) => { if (visible) void restoreScroll() })
 
 onUnmounted(() => {
+  canvasNode?.removeEventListener('pointerdown', startDrag)
+  canvasNode?.removeEventListener('pointermove', moveDrag)
+  canvasNode?.removeEventListener('pointerup', endDrag)
+  canvasNode?.removeEventListener('pointercancel', endDrag)
   renderSequence += 1
   releaseRendered()
   closePdf()
@@ -307,7 +357,7 @@ defineExpose({ reload: render })
         <text class="eyebrow">{{ eyebrow }}</text>
         <text class="viewer-title">{{ current ? current.original_name : '还没有可看的原件' }}</text>
         <text v-if="current" class="muted meta">
-          <template v-if="current.intake">批次原件 · {{ current.intake.kind === 'page' ? `第 ${current.intake.page_no} 页` : `第 ${current.intake.row_no} 行` }}</template>
+          <template v-if="current.intake">整理页上传的原件 · {{ current.intake.kind === 'page' ? `第 ${current.intake.page_no} 页` : `第 ${current.intake.row_no} 行` }}</template>
           <template v-else>第 {{ current.page_order }} 个文件 · {{ formatBytes(current.size) }}</template>
           <template v-if="kind === 'pdf'"> · {{ reviewPages ? `本次选中 ${reviewPages.length} 页` : `PDF 共 ${pageCount} 页` }}</template>
         </text>
@@ -331,15 +381,17 @@ defineExpose({ reload: render })
         <button class="ui-button secondary small" :disabled="!canNextPage" @click="changePage(1)">下一页</button>
       </view>
       <view class="toolbar-group">
-        <button class="ui-button secondary small" :disabled="zoomIndex === 0" @click="changeZoom(-1)">缩小</button>
-        <text class="toolbar-text">{{ zoom === 1 ? '适应宽度' : `${zoom}×` }}</text>
+        <button class="ui-button secondary small" :disabled="zoomIndex === 0 && !fitPage" @click="changeZoom(-1)">缩小</button>
+        <text class="toolbar-text">{{ fitPage ? '整页' : zoom === 1 ? '适应宽度' : `${zoom}×` }}</text>
         <button class="ui-button secondary small" :disabled="zoomIndex >= ZOOM_STEPS.length - 1" @click="changeZoom(1)">放大</button>
+        <button v-if="!fitContent" class="ui-button secondary small" :aria-label="fitPage ? '按宽度显示原件' : '整页显示原件'" :aria-pressed="fitPage" @click="fitPage = !fitPage">{{ fitPage ? '按宽度' : '整页' }}</button>
+        <button v-if="!fitContent && kind === 'image'" class="ui-button secondary small" @click="rotatePage">旋转</button>
       </view>
       <button v-if="current && (!reviewPages || reviewPages.length === pageCount)" class="ui-button secondary small" @click="downloadCurrent">下载原件</button>
       <slot name="actions" />
     </view>
 
-    <scroll-view class="canvas" :class="{ fit: fitContent }" scroll-x :scroll-y="!fitContent"
+    <scroll-view ref="canvasRef" class="canvas" :class="{ fit: fitContent, 'fit-page': fitPage, draggable: zoom > 1 && !fitPage && !fitContent }" scroll-x :scroll-y="!fitContent && !fitPage" tabindex="-1"
       :scroll-top="scrollTop" :scroll-left="scrollLeft"
       :scroll-with-animation="false" @scroll="rememberScroll">
       <view v-if="state === 'loading'" class="canvas-state" role="status" aria-live="polite">正在读取原件…</view>
@@ -356,9 +408,17 @@ defineExpose({ reload: render })
         <text class="placeholder">{{ failure }}</text>
         <button class="ui-button secondary" @click="render">重试读取</button>
       </view>
-      <image v-else-if="rendered" class="paper" :src="rendered.url" mode="widthFix"
-        :style="{ width: `${zoom * 100}%` }"
+      <image v-else-if="rendered && fitPage" class="paper-fit" :src="rendered.url" mode="aspectFit"
         :aria-label="`${current?.original_name ?? '原件'} 第 ${page} 页`" />
+      <view v-else-if="rendered" class="paper-frame" :style="{
+        width: `${zoom * 100}%`,
+        aspectRatio: rotation % 180 === 0 ? `${rendered.width} / ${rendered.height}` : `${rendered.height} / ${rendered.width}`
+      }">
+        <image class="paper" :src="rendered.url" mode="widthFix" :style="{
+          width: rotation % 180 === 0 ? '100%' : `${rendered.width / rendered.height * 100}%`,
+          transform: `translate(-50%, -50%) rotate(${rotation}deg)`
+        }" :aria-label="`${current?.original_name ?? '原件'} 第 ${page} 页`" />
+      </view>
     </scroll-view>
   </view>
 </template>
@@ -367,20 +427,23 @@ defineExpose({ reload: render })
 .viewer { min-width: 0; height: 100%; display: flex; flex-direction: column; }
 .viewer-head { display: flex; align-items: start; justify-content: space-between; gap: 12px; padding: 18px 20px 12px; }
 .head-text { min-width: 0; }
-.viewer-title { display: block; margin-top: 6px; font-size: 17px; font-weight: 650; overflow-wrap: anywhere; }
-.meta { display: block; margin-top: 4px; font-size: 12px; }
-.demo-tag { flex: none; padding: 4px 8px; border-radius: 5px; background: #fff5e9; color: #704007; font-size: 12px; font-weight: 700; }
+.viewer-title { display: block; margin-top: 6px; color: var(--muted); font-size: 14px; font-weight: 400; overflow-wrap: anywhere; }
+.meta { display: block; margin-top: 4px; font-size: 14px; }
+.demo-tag { flex: none; padding: 4px 8px; border-radius: 5px; background: #fff5e9; color: #704007; font-size: 14px; font-weight: 700; }
 .file-tabs { display: flex; flex-wrap: wrap; gap: 8px; padding: 0 20px 12px; }
-.file-tab { max-width: 100%; min-height: 44px; margin: 0; padding: 7px 10px; border: 1px solid var(--line); border-radius: 7px; background: #fff; color: var(--muted); font-size: 12px; text-align: left; cursor: pointer; overflow-wrap: anywhere; }
+.file-tab { max-width: 100%; min-height: 44px; margin: 0; padding: 7px 10px; border: 1px solid var(--line); border-radius: 7px; background: #fff; color: var(--muted); font-size: 14px; text-align: left; cursor: pointer; overflow-wrap: anywhere; }
 .file-tab::after { border: 0; }
 .file-tab.active { border-color: var(--green); background: #eef4ec; color: var(--ink); font-weight: 700; }
 .toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 20px; padding: 0 20px 12px; }
-.toolbar-group { display: flex; align-items: center; gap: 8px; }
-.toolbar-text { color: var(--muted); font-size: 13px; min-width: 72px; text-align: center; }
+.toolbar-group { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; max-width: 100%; }
+.toolbar-text { color: var(--muted); font-size: 14px; min-width: 58px; text-align: center; }
 /* Still 44px tall: the toolbar lives next to the original on a phone, where the
    plan sets 44×44 as the tap-target goal. Only the type and padding shrink. */
-.ui-button.small { min-height: 44px; min-width: 64px; padding: 6px 10px; font-size: 13px; font-weight: 500; }
+.ui-button.small { min-height: 44px; min-width: 64px; padding: 6px 10px; font-size: 14px; font-weight: 500; }
 .canvas { flex: 1; min-height: 320px; background: #eaece6; border-top: 1px solid var(--line); }
+.canvas.draggable { cursor: grab; }
+.canvas.draggable:active { cursor: grabbing; }
+.canvas.fit-page { height: 100%; }
 /* 整张铺开：自己不再是一个定高的滚动格子，由它撑开外面那一块。
    `height` 盖掉 uni-scroll-view 自带的 `height: 100%`——父级没有确定高度时，
    那条规则会让它塌成 0。 */
@@ -388,7 +451,9 @@ defineExpose({ reload: render })
 .canvas.fit { flex: none; height: auto; min-height: 0; }
 .canvas-state { min-height: 320px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px; padding: 28px; text-align: center; }
 .unavailable-title { font-size: 15px; font-weight: 650; }
-.paper { display: block; }
+.paper-frame { position: relative; }
+.paper { position: absolute; top: 50%; left: 50%; display: block; transform-origin: center; user-select: none; -webkit-user-drag: none; }
+.paper-fit { display: block; width: 100%; height: 100%; }
 @media (max-width: 899px) {
   .viewer-head { padding: 14px 16px 10px; }
   .file-tabs, .toolbar { padding-left: 16px; padding-right: 16px; }

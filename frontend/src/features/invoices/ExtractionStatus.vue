@@ -232,7 +232,7 @@ defineExpose({ refresh: () => load(false) })
     </template>
     <template v-else>
       <text v-if="jobs.length === 0" class="muted">
-        {{ readOnly ? '单据已完成，可回看原件与已入账行。' : recognizableFiles.length ? '可以开始识别，也可以对着原件手工录入。' : '请先上传可识别的单据文件。' }}
+        {{ readOnly ? '单据已完成，可回看原件与已入库行。' : recognizableFiles.length ? '可以开始识别，也可以对着原件手工录入。' : '请先上传可识别的单据文件。' }}
       </text>
 
       <view v-for="job in visibleJobs" :key="job.id" class="job" :class="job.status">
@@ -278,22 +278,22 @@ defineExpose({ refresh: () => load(false) })
 
 <style scoped>
 /* 识别器自己标的 ⚠️：和错误一样显眼，但它不是失败，是「这里请你看一眼」。 */
-.alerts { display: flex; flex-direction: column; gap: 6px; padding: 10px 12px; border-left: 3px solid var(--warning); background: #fdf5ea; border-radius: 0 8px 8px 0; }
+.alerts { display: flex; flex-direction: column; gap: 6px; padding: 10px 12px; border: 1px solid var(--warning); background: #fdf5ea; border-radius: 8px; }
 .alert-lead { color: var(--warning); font-size: 15px; font-weight: 700; line-height: 1.5; }
 .section { display: flex; flex-direction: column; gap: 14px; padding: 22px; min-width: 0; }
 .section-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .section-title { font-size: 18px; font-weight: 650; }
-.demo-tag { flex: none; padding: 4px 8px; border-radius: 5px; background: #fff5e9; color: #704007; font-size: 12px; font-weight: 700; }
+.demo-tag { flex: none; padding: 4px 8px; border-radius: 5px; background: #fff5e9; color: #704007; font-size: 14px; font-weight: 700; }
 .job { display: flex; flex-direction: column; gap: 8px; padding: 14px; border: 1px solid var(--line); border-radius: 8px; }
 .job.failed { border-color: var(--error); }
 .job.succeeded { border-color: var(--green); }
 .job-head { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; }
 .job-status { font-size: 15px; font-weight: 650; }
-.diagnostics { display: flex; flex-direction: column; gap: 4px; padding-top: 8px; border-top: 1px solid var(--line); color: var(--muted); font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; }
+.diagnostics { display: flex; flex-direction: column; gap: 4px; padding-top: 8px; border-top: 1px solid var(--line); color: var(--muted); font-size: 14px; line-height: 1.5; overflow-wrap: anywhere; }
 .diagnostics .warning { color: var(--muted); }
-.field-error { color: var(--error); font-size: 13px; line-height: 1.5; }
-.history-note { padding: 12px; border-radius: 6px; background: #fff5e9; color: #704007; font-size: 13px; line-height: 1.5; }
-.hint { font-size: 13px; }
+.field-error { color: var(--error); font-size: 14px; line-height: 1.5; }
+.history-note { padding: 12px; border-radius: 6px; background: #fff5e9; color: #704007; font-size: 14px; line-height: 1.5; }
+.hint { font-size: 14px; }
 .actions { display: flex; flex-wrap: wrap; gap: 10px; }
 @media (max-width: 899px) { .section { padding: 16px; } }
 </style>

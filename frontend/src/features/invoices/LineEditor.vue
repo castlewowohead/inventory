@@ -38,14 +38,15 @@
  * its numbers are in the purchase history, and editing the draft in place would
  * leave the two telling different stories.
  */
-import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, nextTick, onUnmounted, ref, watch } from 'vue'
 import {
-  addInvoiceLine, ApiError, deleteInvoiceLine, errorMessage,
+  ApiError, deleteInvoiceLine, errorMessage,
   getInvoice, unconfirmInvoiceLine, updateInvoiceLine, userMessage,
   type Invoice, type InvoiceLine
 } from '../../shared/api'
 import { registerLeaveGuard } from '../../shared/platform/leaveGuard'
 import { suggestedValue } from './evidence'
+import DateFieldInput from './DateFieldInput.vue'
 import {
   changedFields, draftOf, FIELD_LABEL, ISSUE_FIELDS, issuesByField, missingLabel,
   patchBody, plainAmount, validateDraft,
@@ -66,14 +67,15 @@ const emit = defineEmits<{
   /** Re-read the whole invoice (line added or deleted changes the counts). */
   reload: []
   /**
-   * 「确认此行」：这一行存好了，**没有入账**，请把人送到下一条还要填的行。
-   * 入账是整张单据最后那一下的事（2026-12-07）。
+   * 「确认此行」：这一行存好了，**没有入库**，请把人送到下一条还要填的行。
+   * 入库是整张单据最后那一下的事（2026-12-07）。
    */
   lineDone: [lineId: number]
+  collapse: [lineId: number]
   /**
    * 人点了「原件上就是这个数」：这一行的 数量 × 单价 和金额对不上，但纸面如此。
-   * ⚠️ 只记在页面上，**不落库**——它与原来逐行「仍按纸面金额入账」是同一个东西，
-   * 只是那一下挪到了整页入账。刷新页面会再问一次，这是故意的：没有人点过的
+   * ⚠️ 只记在页面上，**不落库**——它与原来逐行「仍按纸面金额入库」是同一个东西，
+   * 只是那一下挪到了整页入库。刷新页面会再问一次，这是故意的：没有人点过的
    * 那一下，服务端的 `create_purchase` 就该继续拦着。
    */
   acceptMismatch: [lineId: number]
@@ -87,23 +89,21 @@ const fieldErrors = ref<Partial<Record<DraftField, string>>>({})
 const saving = ref(false)
 const saveError = ref('')
 const savedNote = ref('')
+const undoDraft = ref<LineDraft | null>(null)
+let undoing = false
 const showOverrides = ref(false)
 const deleting = ref(false)
-const addingLine = ref(false)
 const actionBusy = ref(false)
 const actionError = ref('')
 const actionNote = ref('')
-const skipReason = ref('')
-const skipError = ref('')
-const showSkip = ref(false)
 /** The draft as it stood when a 409 came back, kept for the comparison panel. */
 const conflict = ref<{ mine: LineDraft } | null>(null)
 
 /**
  * 这一行的 `数量 × 单价 ≈ 金额` 对不对得上——**服务端算的**（`RowAmountCheck`）。
  *
- * ⚠️ 2026-12-07 之前这块面板只在**点了入账被服务端拒绝之后**才出现，于是
- * 「这一行算错了」要等到最后才说；入账收口到整张单据之后更糟——一张单填完了
+ * ⚠️ 2026-12-07 之前这块面板只在**点了入库被服务端拒绝之后**才出现，于是
+ * 「这一行算错了」要等到最后才说；入库收口到整张单据之后更糟——一张单填完了
  * 才告诉你第 3 行有问题。现在它是**填的时候就在那儿**的一句话，算术每次读
  * 单据本来就算过（`_released_cells` 用的是同一个乘法）。
  * ⚠️ `unknown` 是「还有格子空着，算不了」，**不说它对**。
@@ -201,7 +201,22 @@ async function focusFirstGap(): Promise<boolean> {
   return true
 }
 
-onMounted(() => { if (!dirty.value) void focusFirstGap() })
+async function focusNextField(current: DraftField) {
+  const index = AUTO_FOCUS_FIELDS.indexOf(current as typeof AUTO_FOCUS_FIELDS[number])
+  const next = AUTO_FOCUS_FIELDS[index + 1]
+  if (!next) { await confirmLine(); return }
+  focusField.value = null
+  await nextTick()
+  focusField.value = next
+  if (hasCandidate(next)) activeCandidate.value = next
+  await nextTick()
+  if (typeof document !== 'undefined') {
+    const inputs = document.querySelectorAll<HTMLInputElement>('.line-wrap.active .fields input')
+    inputs[index + 1]?.focus()
+  }
+}
+
+// Explicit line navigation focuses the gap; initial mount leaves the page heading visible.
 
 function suggestion(name: DraftField): string | null {
   if (!(name in cropField) || draft.value[name].trim() || dismissed.value.has(name) || readOnly.value) return null
@@ -258,8 +273,9 @@ function acceptSuggestion(name: DraftField) {
 }
 
 async function editSuggestion(name: DraftField) {
+  const value = suggestion(name) ?? derivedPrice(name)
   dismissed.value = new Set([...dismissed.value, name])
-  draft.value[name] = ''
+  draft.value[name] = value ? (MONEY_FIELDS as readonly string[]).includes(name) ? plainAmount(value) : value : ''
   activeCandidate.value = candidateFields.find(hasCandidate) ?? null
   focusField.value = null
   await nextTick()
@@ -271,6 +287,10 @@ function inheritedNote(name: 'purchase_date' | 'source_name' | 'currency'): stri
   const header = name === 'purchase_date' ? props.invoice.invoice_date
     : name === 'source_name' ? props.invoice.source_name : props.invoice.currency || 'USD'
   return header ? `不填就按单据上的 ${header} 记` : '单据上这一项也是空的'
+}
+function changeDate(value: string) {
+  draft.value.purchase_date = value
+  if (value) saveCell()
 }
 
 // Leaving the page with unsaved cell edits asks first (plan section 6).
@@ -381,6 +401,7 @@ async function patch(note = '已保存这一行。'): Promise<InvoiceLine | null
     return null
   }
   const body = patchBody(draft.value, props.line) ?? { version: props.line.version }
+  const previousDraft = draftOf(props.line)
   const submitted = { ...draft.value }
   saving.value = true
   try {
@@ -396,6 +417,7 @@ async function patch(note = '已保存这一行。'): Promise<InvoiceLine | null
       if (current[key] === submitted[key]) current[key] = normalized[key]
     }
     draft.value = current
+    if (!undoing) undoDraft.value = previousDraft
     savedNote.value = note
     return stored
   } catch (error) {
@@ -411,6 +433,17 @@ async function patch(note = '已保存这一行。'): Promise<InvoiceLine | null
   return null
 }
 
+async function undoLastEdit() {
+  if (!undoDraft.value || dirty.value || saving.value || readOnly.value) return
+  const previous = undoDraft.value
+  undoing = true
+  draft.value = { ...previous }
+  await nextTick()
+  const restored = await queueSave('已撤回刚才的修改。')
+  if (restored) undoDraft.value = null
+  undoing = false
+}
+
 function showActionFailure(code: string, message: string, details?: Record<string, unknown>) {
   const missing = details?.missing_fields
   actionError.value = userMessage(message)
@@ -423,10 +456,10 @@ function showActionFailure(code: string, message: string, details?: Record<strin
 }
 
 /**
- * 「确认此行」——**存下这一行，然后去下一条。一分钱都不入账**（2026-12-07）。
+ * 「确认此行」——**存下这一行，然后去下一条。一分钱都不入库**（2026-12-07）。
  *
- * 这个按钮原来叫「确认此行并入账」，点一下就写一条 `purchases`。用户的要求是
- * **整张单据填完才统一入账**，所以这里只剩两件事：把没保存的格子存下来，
+ * 这个按钮原来叫「确认此行并入库」，点一下就写一条 `purchases`。用户的要求是
+ * **整张单据填完才统一入库**，所以这里只剩两件事：把没保存的格子存下来，
  * 再请父组件把人送到下一条还要填的行。
  *
  * ⚠️ **它不再调 `confirmInvoiceLine`**，所以这一页上没有任何一条路会写采购记录。
@@ -460,11 +493,6 @@ async function confirmLine() {
 /** Skipping is a versioned state change and never creates a purchase. */
 async function skipLine() {
   if (actionBusy.value || props.line.status !== 'pending') return
-  skipError.value = ''
-  if (!skipReason.value.trim()) {
-    skipError.value = '请先写明跳过原因。'
-    return
-  }
   // ⚠️ 要拿**自动保存之后**那一版的 `version`：先存再改状态，用旧版本号必然 409。
   const saved = await saveBeforeLeaving()
   if (!saved) return
@@ -472,13 +500,13 @@ async function skipLine() {
   actionError.value = ''
   let changedOnServer = false
   try {
+    // 原因留空：界面不再替人编一句理由（后端允许 `skip_reason` 为空）。
     await updateInvoiceLine(props.invoice.id, props.line.id, {
-      version: saved.version, status: 'skipped', skip_reason: skipReason.value.trim()
+      version: saved.version, status: 'skipped'
     })
     changedOnServer = true
     emit('stored', await getInvoice(props.invoice.id), true)
-    showSkip.value = false
-    actionNote.value = '这一行已移除，没有生成采购记录。'
+    actionNote.value = '这一行已跳过，没有生成采购记录。'
   } catch (error) {
     actionError.value = changedOnServer
       ? `跳过请求已成功，但详情回读失败：${errorMessage(error)}。请点「重新读取详情」核对当前状态。`
@@ -526,7 +554,7 @@ async function unconfirmLine() {
     await unconfirmInvoiceLine(props.invoice.id, props.line.id, props.line.version)
     changedOnServer = true
     emit('stored', await getInvoice(props.invoice.id), false)
-    actionNote.value = '这一行已退回待核对。改完之后，它会在整张单据入账时一起入账。'
+    actionNote.value = '这一行已退回待核对。改完之后，它会在整张单据入库时一起入库。'
   } catch (error) {
     actionError.value = changedOnServer
       ? `撤销请求已成功，但详情回读失败：${errorMessage(error)}。请点「重新读取详情」核对当前状态。`
@@ -565,19 +593,6 @@ function resolveWithMine() {
   void queueSave('已重新保存你的输入。')
 }
 
-async function addBlankLine() {
-  if (addingLine.value) return
-  if (!await confirmLeaveLine()) return
-  addingLine.value = true
-  saveError.value = ''
-  try {
-    await addInvoiceLine(props.invoice.id, { line_kind: 'purchase' })
-    emit('reload')
-  } catch (error) {
-    saveError.value = errorMessage(error)
-  } finally { addingLine.value = false }
-}
-
 async function removeLine() {
   if (deleting.value) return
   const ok = await new Promise<boolean>((resolve) => {
@@ -601,20 +616,25 @@ async function removeLine() {
   } finally { deleting.value = false }
 }
 
-async function removeRecognizedLine() {
+/**
+ * 行首的「跳过此行」——**这一页上唯一一条跳过路径**（2026-12-15）。
+ * 它曾经叫「跳过多余行」并替人写死一句「原件没有对应的采购行（多余识别行）」：
+ * 人跳过一行的理由很多（认不出、不是食材、重复……），替他填的那一句会原样进到
+ * 采购回执上，成为一句没人说过的话。现在原因留空，只保留确认框。
+ */
+async function skipLineWithConfirm() {
   if (readOnly.value || actionBusy.value || props.line.status !== 'pending' || handAdded.value) return
   const ok = await new Promise<boolean>((resolve) => {
     uni.showModal({
-      title: '移除多余行？',
-      content: `确定移除第 ${props.line.line_no} 行？`,
-      confirmText: '移除这一行', cancelText: '保留',
-      confirmColor: '#9a3b2f',
+      title: '跳过这一行？',
+      content: `第 ${props.line.line_no} 行会保留在单据中，可随时恢复。`,
+      confirmText: '跳过这一行', cancelText: '保留',
+      confirmColor: '#176b4d',
       success: (result) => resolve(Boolean(result.confirm)),
       fail: () => resolve(false)
     })
   })
   if (!ok) return
-  skipReason.value = '原件没有对应的采购行（多余识别行）'
   await skipLine()
 }
 
@@ -629,35 +649,34 @@ watch(() => props.line.id, () => {
   fieldErrors.value = {}
   saveError.value = ''
   savedNote.value = ''
+  undoDraft.value = null
   conflict.value = null
   actionError.value = ''
   actionNote.value = ''
-  skipReason.value = ''
-  showSkip.value = false
   showOverrides.value = Boolean(props.line.purchase_date || props.line.source_name || props.line.currency)
 }, { immediate: true })
 </script>
 
 <template>
-  <view class="editor">
+  <view class="editor" @keydown.esc.stop.prevent="emit('collapse', line.id)">
     <view v-if="line.status === 'pending' && !readOnly" class="editor-head">
       <view v-if="handAdded" class="head-tags"><text class="tag">手工加的行</text></view>
       <button v-if="handAdded" class="ui-button secondary remove-row" :disabled="deleting" @click="removeLine">
         {{ deleting ? '删除中…' : '删掉这一行' }}
       </button>
       <!-- ⚠️ 不挂 `saving`：blur 先于 click，按钮会在这一下点到之前灰掉（见 `confirmLine`）。 -->
-      <button v-else class="ui-button secondary remove-row" :disabled="actionBusy" @click="removeRecognizedLine">移除多余行</button>
+      <button v-else class="ui-button secondary remove-row" :disabled="actionBusy" @click="skipLineWithConfirm">跳过此行</button>
     </view>
 
     <view v-if="readOnly" class="note" role="status">
       <text v-if="invoice.status === 'completed'">这张单据已完成。如需更改，请点右上角“修改”。</text>
       <text v-else-if="line.status === 'confirmed'">
-        这一行已经入账。如需更改，请点下方“修改此行”；改完之后，它会在整张单据入账时一起入账。
+        这一行已经入库。如需更改，请点下方“修改此行”；改完之后，它会在整张单据入库时一起入库。
       </text>
       <text v-else>这张单据已作废，不能再改。</text>
     </view>
     <view v-else-if="line.status === 'skipped'" class="note" role="status">
-      这一行已移除{{ line.skip_reason ? `（原因：${line.skip_reason}）` : '' }}。恢复后可以继续核对。
+      这一行已跳过{{ line.skip_reason ? `（原因：${line.skip_reason}）` : '' }}。恢复后可以继续核对。
     </view>
 
     <view v-if="conflict" class="conflict" role="alert">
@@ -681,8 +700,8 @@ watch(() => props.line.id, () => {
     <view v-if="hasConsensusPrefill && !readOnly" class="note" role="status">
       可识别信息已自动填好
     </view>
-    <view v-if="missing.length" class="note" role="status">
-      还缺 <text class="emphasis">{{ missing.map(missingLabel).join('、') }}</text>，填上才能入账；也可以写明原因跳过这一行。
+    <view v-if="missing.length && !saveError" class="note" role="status">
+      还缺 <text class="emphasis">{{ missing.map(missingLabel).join('、') }}</text>，填上才能入库；也可以在行首跳过这一行。
     </view>
     <view v-if="generalIssues.length" class="issue-block" role="status">
       <text v-for="(issue, index) in generalIssues" :key="`general-${index}`" class="issue-text">
@@ -695,8 +714,9 @@ watch(() => props.line.id, () => {
         <view class="field-label-row"><text class="field-label">{{ FIELD_LABEL.description }}</text><text v-if="suggestion('description')" class="ai-badge">AI 识别 · 待核对</text></view>
         <!-- 改了就存，离开这一格那一刻（2026-12-07）。`saveCell()` 没改动时什么都不发。 -->
         <input v-model="draft.description" class="ui-input" :disabled="readOnly || actionBusy"
-          :focus="focusField === 'description'" @focus="activeCandidate = 'description'" @blur="saveCell()"
-          :aria-label="FIELD_LABEL.description" :placeholder="suggestion('description') || ''" />
+          :focus="focusField === 'description'" @focus="activeCandidate = 'description'" @blur="saveCell()" @confirm="focusNextField('description')"
+          :aria-label="FIELD_LABEL.description" placeholder="待填" />
+        <text v-if="suggestion('description')" class="suggestion-chip">系统建议：{{ suggestion('description') }}</text>
         <view v-if="suggestion('description') && activeCandidate === 'description'" class="ai-review">
           <text>请对照原件核对</text>
           <view class="ai-actions"><button class="accept" @click="acceptSuggestion('description')">此数据正确</button><button class="edit" @click="editSuggestion('description')">修改</button></view>
@@ -714,8 +734,9 @@ watch(() => props.line.id, () => {
             <text v-else-if="derivedPrice(name)" class="ai-badge">按金额算出 · 待确认</text>
           </view>
           <input v-model="draft[name]" class="ui-input" :disabled="readOnly || actionBusy" inputmode="decimal"
-            :focus="focusField === name" @focus="activeCandidate = name" @blur="saveCell()"
-            :aria-label="FIELD_LABEL[name]" :placeholder="suggestion(name) || derivedPrice(name) || ''" />
+            :focus="focusField === name" @focus="activeCandidate = name" @blur="saveCell()" @confirm="focusNextField(name)"
+            :aria-label="FIELD_LABEL[name]" placeholder="待填" />
+          <text v-if="suggestion(name) || derivedPrice(name)" class="suggestion-chip">系统建议：{{ suggestion(name) || derivedPrice(name) }}</text>
           <view v-if="suggestion(name) && activeCandidate === name && !releasedFields.has(name)" class="ai-review">
             <text>请对照原件核对</text>
             <view class="ai-actions"><button class="accept" @click="acceptSuggestion(name)">此数据正确</button><button class="edit" @click="editSuggestion(name)">修改</button></view>
@@ -737,8 +758,9 @@ watch(() => props.line.id, () => {
         <view class="field">
           <view class="field-label-row"><text class="field-label">{{ FIELD_LABEL.purchase_unit }}</text><text v-if="suggestion('purchase_unit')" class="ai-badge">AI 识别 · 待核对</text></view>
         <input v-model="draft.purchase_unit" class="ui-input" :disabled="readOnly || actionBusy"
-            :focus="focusField === 'purchase_unit'" @focus="activeCandidate = 'purchase_unit'" @blur="saveCell()"
-            :aria-label="FIELD_LABEL.purchase_unit" :placeholder="suggestion('purchase_unit') || '例如：lb'" />
+            :focus="focusField === 'purchase_unit'" @focus="activeCandidate = 'purchase_unit'" @blur="saveCell()" @confirm="focusNextField('purchase_unit')"
+            :aria-label="FIELD_LABEL.purchase_unit" placeholder="例如：lb" />
+          <text v-if="suggestion('purchase_unit')" class="suggestion-chip">系统建议：{{ suggestion('purchase_unit') }}</text>
           <view v-if="suggestion('purchase_unit') && activeCandidate === 'purchase_unit'" class="ai-review">
             <text>请对照原件核对</text>
             <view class="ai-actions"><button class="accept" @click="acceptSuggestion('purchase_unit')">此数据正确</button><button class="edit" @click="editSuggestion('purchase_unit')">修改</button></view>
@@ -748,13 +770,18 @@ watch(() => props.line.id, () => {
         </view>
       </view>
 
-      <!-- U02：差额定位。⚠️ 服务端只在**单格可解释**时才给这一条；多格同时错时
-           它是 null，这里什么也不显示，整页的提示留在上方。 -->
-      <view v-if="locatedCell" class="issue-block located-cell" role="status">
-        <text class="issue-text">{{ locatedCell.message }}</text>
-        <view v-if="locatedCell.suggested && !readOnly" class="ai-actions">
-          <button class="accept" @click="draft.line_amount = locatedCell.suggested as string; saveCell()">用 {{ locatedCell.suggested }}</button>
-        </view>
+      <view v-if="line.status === 'pending' && (amountMismatch || locatedCell)" class="mismatch" role="alert">
+        <text class="emphasis">这一行的数字对不上</text>
+        <text v-if="recheckingAmount">你刚改了数字，正在按新的数重新核对这三格。</text>
+        <template v-else>
+          <text v-if="locatedCell">{{ locatedCell.message }}</text>
+          <text v-else-if="amountMismatch">数量 × 单价 = {{ amountCheck.expected ?? '未提供' }}，金额是 {{ line.line_amount ?? '未填' }}，差 {{ amountCheck.difference ?? '未提供' }}。</text>
+          <text v-if="mismatchAccepted">已按纸面金额确认。</text>
+          <view v-else class="mismatch-actions">
+            <button v-if="locatedCell?.suggested" class="ui-button secondary" @click="draft.line_amount = locatedCell.suggested as string; saveCell()">用 {{ locatedCell.suggested }}</button>
+            <button class="ui-button secondary" :disabled="actionBusy" @click="emit('acceptMismatch', line.id)">原件上就是这个数</button>
+          </view>
+        </template>
       </view>
 
       <button class="ui-button ghost override-toggle" :aria-pressed="showOverrides" @click="showOverrides = !showOverrides">
@@ -763,8 +790,7 @@ watch(() => props.line.id, () => {
       <view v-if="showOverrides" class="field-grid">
         <view class="field">
           <text class="field-label">{{ FIELD_LABEL.purchase_date }}</text>
-          <input v-model="draft.purchase_date" class="ui-input" :disabled="readOnly || actionBusy" @blur="saveCell()"
-            :aria-label="FIELD_LABEL.purchase_date" placeholder="YYYY-MM-DD；不填跟单据" />
+          <DateFieldInput :model-value="draft.purchase_date" label="这一行的日期" :disabled="readOnly || actionBusy" @update:model-value="changeDate" />
           <text class="muted small">{{ inheritedNote('purchase_date') }}</text>
           <text v-if="fieldErrors.purchase_date" class="error-text" role="alert">{{ fieldErrors.purchase_date }}</text>
         </view>
@@ -819,39 +845,22 @@ watch(() => props.line.id, () => {
     -->
     <text v-if="saving" class="saved-note" role="status" aria-live="polite">正在保存…</text>
     <text v-else-if="savedNote && !dirty" class="saved-note" role="status" aria-live="polite">{{ savedNote }}</text>
-    <text v-if="saveError" class="error-text" role="alert">{{ saveError }}</text>
+    <view v-if="saveError && !conflict" class="save-failure" role="alert"><text class="error-text">{{ saveError }} 你填的内容还在。</text><button class="ui-button secondary" :disabled="saving" @click="queueSave('已保存这一行。')">再存一次</button></view>
+    <button v-if="undoDraft && !dirty && !saving && !readOnly" class="ui-button ghost undo-edit" @click="undoLastEdit">撤回刚才的修改</button>
 
-    <view v-if="!readOnly" class="editor-actions">
-      <view class="secondary-actions">
-        <!--
-          ⚠️ **「放弃修改」撤掉了**（2026-12-07，改成逐格保存那一下）。
-
-          它原来是「人改错一格之后唯一一条回到服务端那一版的路」，靠的是改动会在
-          页面上停留到换行为止。逐格保存之后那段停留没有了：这个按钮只在
-          `dirty` 时出现，而 `dirty` 只在光标还在那一格里的时候才成立——人去点它，
-          mousedown 就先把那一格 blur 掉、把改动存了，点下去只会撤回到**刚刚存下的
-          那一版**，什么都没撤掉。一个点了不做事的按钮比没有这个按钮糟。
-          ⚠️ 代价要说清楚：**改错一格之后没有「撤回」了**，只能照原件再填一遍。
-          这是「离开那一格就存」换来的，不是漏掉的。
-        -->
-        <button class="ui-button secondary" :disabled="addingLine" @click="addBlankLine">
-          {{ addingLine ? '正在加…' : '加一行' }}
-        </button>
-        <button v-if="handAdded && line.status === 'skipped'" class="ui-button ghost danger" :disabled="deleting" @click="removeLine">
-          {{ deleting ? '删除中…' : '删掉这一行' }}
-        </button>
-      </view>
-    </view>
+    <button v-if="!readOnly && handAdded && line.status === 'skipped'" class="ui-button ghost danger" :disabled="deleting" @click="removeLine">
+      {{ deleting ? '删除中…' : '删掉这一行' }}
+    </button>
     <view v-if="invoice.status !== 'voided' && invoice.status !== 'completed'" class="status-actions">
       <text v-if="actionNote" class="saved-note" role="status" aria-live="polite">{{ actionNote }}</text>
       <text v-if="actionError" class="error-text" role="alert">{{ actionError }}</text>
       <!--
-        ⚠️ **填的时候就说，不等到入账**（2026-12-07）。这块面板原来只在「点了入账
-        被服务端拒绝」之后才出现；入账收口到整张单据之后，那意味着一张单填完了
+        ⚠️ **填的时候就说，不等到入库**（2026-12-07）。这块面板原来只在「点了入库
+        被服务端拒绝」之后才出现；入库收口到整张单据之后，那意味着一张单填完了
         才告诉你第 3 行算错了。现在它靠服务端每次读单据算的 `amount_check`，
         人在这一行上就看得见。
         两条出路都在这里：**改数字**（面板自己消失，没有状态要清），
-        或者**「原件上就是这个数」**——那一下只记在页面上，整页入账时才带给服务端。
+        或者**「原件上就是这个数」**——那一下只记在页面上，整页入库时才带给服务端。
 
         ⚠️ **人一改这三格，这块面板就不许再摆旧结论**（2026-12-07）。`amount_check`
         算的是服务端那一版，人把 40 改成 8 之后它还在拿 40 跟他说话，而「原件上就是
@@ -859,45 +868,22 @@ watch(() => props.line.id, () => {
         里只说一句「正在重新核对」，连那个按钮一起收起来。离开那一格就有新结论
         （`saveCell()` → PATCH → 重算过的 `amount_check`）。
       -->
-      <view v-if="amountMismatch && line.status === 'pending' && !readOnly" class="mismatch" role="alert">
-        <text class="emphasis">这一行的数字对不上</text>
-        <text v-if="recheckingAmount">你刚改了数字，正在按新的数重新核对这三格。</text>
-        <template v-else>
-          <text>数量 × 单价 = {{ amountCheck.expected ?? '未提供' }}，而金额填的是 {{ line.line_amount ?? '未填' }}</text>
-          <text>差 {{ amountCheck.difference ?? '未提供' }}（允许误差 {{ amountCheck.tolerance }}）</text>
-          <text v-if="mismatchAccepted">已按纸面金额确认，这一行会在整张单据入账时一起入账。</text>
-          <text v-else>请对照左边的原件核对这三格。改掉填错的那一个，这句话就没了；如果原件上写的确实是这个数，点下面那一下。</text>
-          <view v-if="!mismatchAccepted" class="primary-actions">
-            <button class="ui-button secondary" :disabled="actionBusy" @click="emit('acceptMismatch', line.id)">
-              原件上就是这个数
-            </button>
-          </view>
-        </template>
-      </view>
       <template v-if="line.status === 'pending'">
         <view class="status-buttons">
           <!--
-            ⚠️ **这一下不入账**（2026-12-07 用户定）。它原来叫「确认此行并入账」，
+            ⚠️ **这一下不入库**（2026-12-07 用户定）。它原来叫「确认此行并入库」，
             点一下就写一条 `purchases`。现在它只做两件事：存下这一行、去下一条。
             采购记录统一在整张单据那一下写——所以这一页上没有任何一条路会
             悄悄产生一条采购记录。
           -->
-          <button class="ui-button" :disabled="actionBusy" @click="confirmLine()">
-            {{ actionBusy ? '处理中…' : '确认此行' }}
+          <button class="ui-button secondary" :disabled="actionBusy" @click="confirmLine()">
+            {{ actionBusy ? '处理中…' : '这行好了，下一行 →' }}
           </button>
-          <button class="ui-button secondary" :disabled="actionBusy" :aria-expanded="showSkip" @click="showSkip = !showSkip">跳过此行</button>
-        </view>
-        <text class="muted small">「确认此行」只存下这一行并跳到下一条，不入账；整张单据填完后，在页面底部「完成单据」那一下一起入账。</text>
-        <view v-if="showSkip" class="skip-form">
-          <text class="field-label">跳过原因（必填）</text>
-          <textarea v-model="skipReason" class="ui-input skip-input" aria-label="跳过原因" placeholder="例如：原件这一行不是采购，或无法辨认" />
-          <text v-if="skipError" class="error-text" role="alert">{{ skipError }}</text>
-          <button class="ui-button secondary" :disabled="actionBusy" @click="skipLine">保存跳过原因</button>
         </view>
       </template>
       <button v-else-if="line.status === 'skipped'" class="ui-button secondary" :disabled="actionBusy" @click="restoreLine">恢复这一行</button>
       <view v-else-if="line.status === 'confirmed'" class="confirmed-actions">
-        <text class="muted small">如需更改，先退回这一行；改完之后，它会在整张单据入账时一起入账。</text>
+        <text class="muted small">如需更改，先退回这一行；改完之后，它会在整张单据入库时一起入库。</text>
         <button class="ui-button secondary" :disabled="actionBusy" @click="unconfirmLine">修改此行</button>
       </view>
     </view>
@@ -911,56 +897,55 @@ watch(() => props.line.id, () => {
 .editor-head { display: flex; align-items: start; justify-content: space-between; gap: 12px; }
 .editor-title { display: block; margin-top: 6px; font-size: 17px; font-weight: 650; }
 .head-tags { flex: none; display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px; }
-.tag { padding: 3px 8px; border-radius: 5px; background: #f1f3ee; color: var(--muted); font-size: 11px; }
+.tag { padding: 3px 8px; border-radius: 5px; background: #f1f3ee; color: var(--muted); font-size: 14px; }
 .tag.confirmed { background: #e8f1e9; color: #155c3f; }
 .tag.skipped { background: #fff5e9; color: #704007; }
-.note { padding: 10px 12px; border-radius: 6px; background: #fff5e9; color: #704007; font-size: 13px; line-height: 1.55; }
+.note { padding: 10px 12px; border-radius: 6px; background: #fff5e9; color: #704007; font-size: 16px; line-height: 1.55; }
 .emphasis { font-weight: 700; }
 .issue-block { display: flex; flex-direction: column; gap: 6px; }
-.issue-text { color: #704007; font-size: 12px; line-height: 1.5; }
+.issue-text { color: #704007; font-size: 14px; line-height: 1.5; }
 .fields { display: flex; flex-direction: column; gap: 16px; }
 .field-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px 18px; }
 .field { min-width: 0; display: flex; flex-direction: column; gap: 6px; }
-.field-label { font-size: 13px; font-weight: 650; }
+.field-label { font-size: 14px; font-weight: 650; }
 .field-label-row { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
-.ai-badge { color: var(--muted); font-size: 11px; white-space: nowrap; }
+.ai-badge { color: var(--muted); font-size: 14px; white-space: nowrap; }
 /* U02：放行过的格子不再是「待核对」——整页对账已经验过它了。 */
 .ai-badge.released { color: var(--green); }
-.located-cell { border-left: 3px solid #d79a3c; padding-left: 10px; }
 .ui-input::placeholder { color: #78867d; opacity: 1; }
-.ai-review { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 30px; color: var(--muted); font-size: 12px; }
+.ai-review { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 30px; color: var(--muted); font-size: 14px; }
 .ai-actions { display: flex; flex-wrap: wrap; gap: 4px; }
-.ai-actions button { min-height: 44px; margin: 0; padding: 7px 9px; border: 1px solid transparent; border-radius: 5px; color: #fff; font-size: 12px; cursor: pointer; }
+.ai-actions button { min-height: 44px; margin: 0; padding: 7px 9px; border: 1px solid transparent; border-radius: 5px; color: #fff; font-size: 14px; cursor: pointer; }
 .ai-actions button::after { border: 0; }
-.ai-actions .accept { background: var(--green); }
-.ai-actions .edit { background: var(--error); }
-.error-text { color: var(--error); font-size: 13px; line-height: 1.5; }
-.small { font-size: 12px; line-height: 1.5; }
+.ai-actions .accept { background: var(--green); border-color: var(--green); color: #fff; }
+.ai-actions .edit { background: #fff; border-color: var(--line); color: var(--ink); }
+.suggestion-chip { width: fit-content; max-width: 100%; padding: 6px 8px; border: 1px dashed var(--green); border-radius: 6px; color: var(--ink); font-size: 14px; overflow-wrap: anywhere; }
+.mismatch-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.save-failure { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; }
+.undo-edit { align-self: flex-start; }
+.error-text { color: var(--error); font-size: 14px; line-height: 1.5; }
+.small { font-size: 14px; line-height: 1.5; }
 .picker-text { display: flex; align-items: center; }
 .override-toggle { align-self: flex-start; padding-left: 0; text-align: left; }
 .chosen-readonly { display: flex; flex-direction: column; gap: 6px; padding: 12px; border: 1px solid var(--line); border-radius: 7px; background: #f9faf7; font-size: 14px; }
-.saved-note { color: #155c3f; font-size: 13px; }
-.editor-actions { display: flex; flex-direction: column; gap: 10px; padding-top: 12px; border-top: 1px solid var(--line); }
+.saved-note { color: #155c3f; font-size: 14px; }
 .status-actions { display: flex; flex-direction: column; gap: 10px; padding-top: 14px; border-top: 1px solid var(--line); }
-.status-buttons, .confirmed-actions, .skip-form, .mismatch { display: flex; flex-direction: column; gap: 10px; }
+.status-buttons, .confirmed-actions, .mismatch { display: flex; flex-direction: column; gap: 10px; }
 .status-buttons { flex-direction: row; flex-wrap: wrap; }
-.skip-input { min-height: 88px; width: 100%; box-sizing: border-box; }
-.mismatch { padding: 14px; border: 1px solid #d6a66f; border-radius: 8px; background: #fff5e9; color: #704007; font-size: 13px; }
+.mismatch { padding: 14px; border: 1px solid #d6a66f; border-radius: 8px; background: #fff5e9; color: #704007; font-size: 16px; }
 .confirmed-actions { align-items: flex-start; }
-.primary-actions, .secondary-actions { display: flex; flex-wrap: wrap; gap: 10px; }
 .danger { color: var(--error); }
 .conflict { display: flex; flex-direction: column; gap: 10px; padding: 14px; border: 1px solid #d9a9a0; border-radius: 8px; background: #fdf1ef; }
 .conflict-title { font-size: 14px; font-weight: 700; color: var(--error); }
-.conflict-message { font-size: 13px; line-height: 1.55; }
+.conflict-message { font-size: 14px; line-height: 1.55; }
 .conflict-table { display: flex; flex-direction: column; }
-.conflict-row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(0, 1fr); gap: 10px; padding: 8px 0; border-bottom: 1px solid #e8cfca; font-size: 13px; }
+.conflict-row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(0, 1fr); gap: 10px; padding: 8px 0; border-bottom: 1px solid #e8cfca; font-size: 14px; }
 .conflict-row text { min-width: 0; overflow-wrap: anywhere; }
-.conflict-row.heading { color: var(--muted); font-size: 12px; font-weight: 650; }
+.conflict-row.heading { color: var(--muted); font-size: 14px; font-weight: 650; }
 .conflict-actions { display: flex; flex-wrap: wrap; gap: 10px; }
 @media (max-width: 899px) {
   .editor { padding: 16px; }
   .field-grid { grid-template-columns: 1fr; }
-  .primary-actions .ui-button, .secondary-actions .ui-button { flex: 1 1 auto; }
   .status-actions { position: sticky; bottom: 0; z-index: 2; background: var(--surface, #fff); padding-bottom: 12px; }
   .status-buttons .ui-button { flex: 1 1 auto; }
 }

@@ -21,16 +21,17 @@ const props = defineProps<{
   narrow: boolean
   canManage: boolean
   addingLine: boolean
+  needsAttentionCount: number
 }>()
 const emit = defineEmits<{ select: [line: InvoiceLine]; addLine: [] }>()
-const order = ref<'food' | 'original'>('food')
+const order = ref<'food' | 'original'>('original')
 const showRemoved = ref(false)
 watch(() => props.invoice.reconciliation.skipped_count, (next, previous) => {
   if (next > previous) showRemoved.value = false
 })
 
 const statusLabel: Record<InvoiceLine['status'], string> = {
-  pending: '待核对', confirmed: '已入账', skipped: '已移除'
+  pending: '待核对', confirmed: '已入库', skipped: '已跳过'
 }
 
 /** 一个格子：显示什么、是不是还空着。 */
@@ -159,10 +160,10 @@ function automaticReason(line: InvoiceLine): string {
 
     <view class="counts-row">
       <text class="counts" role="status" aria-live="polite">
-        共 {{ counts.pending_count + counts.confirmed_count }} 行 · 待核对 {{ counts.pending_count }} · 已入账 {{ counts.confirmed_count }}
+        共 {{ counts.line_count }} 行 · 还要看 {{ needsAttentionCount }} 行 · 已入库 {{ counts.confirmed_count }} 行
       </text>
       <button v-if="counts.skipped_count" class="removed-toggle" :aria-expanded="showRemoved" @click="showRemoved = !showRemoved">
-        {{ showRemoved ? '收起已移除行' : `查看已移除 ${counts.skipped_count} 行` }}
+        {{ showRemoved ? '收起已跳过的行' : `查看已跳过的 ${counts.skipped_count} 行` }}
       </button>
     </view>
 
@@ -190,7 +191,7 @@ function automaticReason(line: InvoiceLine): string {
             class="line-figures">
             <template v-if="entry.row.showCalculation">
               <text>{{ entry.row.quantity.text }}</text>
-              <text>{{ entry.row.unit.text }}</text>
+              <text class="unit">· {{ entry.row.unit.text }}</text>
               <text class="sep">×</text>
               <text>{{ entry.row.unitPrice.text }}</text>
               <text class="sep">=</text>
@@ -198,7 +199,7 @@ function automaticReason(line: InvoiceLine): string {
             </template>
             <text v-if="!entry.row.foodItem.empty" class="food">{{ entry.row.showCalculation ? '· ' : '' }}{{ entry.row.line.line_kind === 'adjustment' ? '调整项' : `食材 ${entry.row.foodItem.text}` }}</text>
             <!-- ⚠️ 算术对不上要在**合着的那一行上**就看得见（2026-12-07）：
-                 入账是整张单据最后那一下，没人会为了找问题把每一行都展开一遍。 -->
+                 入库是整张单据最后那一下，没人会为了找问题把每一行都展开一遍。 -->
             <text v-if="entry.row.line.status === 'pending' && entry.row.line.amount_check?.status === 'mismatch'"
               class="review-badge">数字对不上</text>
             <text v-if="automaticReason(entry.row.line)" class="source-badge">{{ automaticReason(entry.row.line) }}</text>
@@ -226,12 +227,12 @@ function automaticReason(line: InvoiceLine): string {
 .section-title { font-size: 17px; font-weight: 700; }
 .counts { color: var(--muted); font-size: 14px; }
 .counts-row { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px 12px; }
-.removed-toggle { width: auto; min-height: 36px; margin: 0; padding: 4px 0; border: 0; background: transparent; color: var(--green); font-size: 13px; cursor: pointer; }
+.removed-toggle { width: auto; min-height: 44px; margin: 0; padding: 4px 0; border: 0; background: transparent; color: var(--green); font-size: 14px; cursor: pointer; }
 .removed-toggle::after { border: 0; }
 .group-heading { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; padding: 13px 12px 7px; color: var(--ink); font-weight: 700; }
 .group-heading.category { margin-top: 8px; border-radius: 6px; background: #f1f6f1; font-size: 16px; }
 .group-heading.food { margin-left: 18px; padding-top: 10px; border-bottom: 1px solid var(--line); color: var(--green); font-size: 14px; }
-.group-count { flex: none; color: var(--muted); font-size: 12px; font-weight: 400; }
+.group-count { flex: none; color: var(--muted); font-size: 14px; font-weight: 400; }
 /* 一行 = 可点的摘要头 + 展开后的草稿表单，边框画在外层，于是展开的表单看起来
    就长在这一行里，而不是飘在下面的另一张卡。 */
 .line-wrap { border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
@@ -240,7 +241,7 @@ function automaticReason(line: InvoiceLine): string {
 .line-wrap.active { border-color: var(--green); }
 .line-wrap.skipped { opacity: .7; }
 .line {
-  display: flex; flex-direction: column; gap: 4px; width: 100%; margin: 0; padding: 10px 12px;
+  display: flex; flex-direction: column; gap: 4px; width: 100%; min-height: 48px; margin: 0; padding: 10px 12px;
   border: 0; border-radius: 0; background: transparent;
   font-size: 15px; text-align: left; line-height: 1.4; cursor: pointer;
 }
@@ -253,19 +254,20 @@ function automaticReason(line: InvoiceLine): string {
   color: var(--green); font-size: 14px; cursor: pointer;
 }
 .collapse::after { border: 0; }
-.chevron { flex: none; color: var(--muted); font-size: 11px; }
+.chevron { flex: none; color: var(--muted); font-size: 14px; }
 .line-top { display: flex; align-items: baseline; gap: 8px; width: 100%; }
-.no { flex: none; min-width: 16px; color: var(--muted); font-size: 13px; }
+.no { flex: none; min-width: 16px; color: var(--muted); font-size: 14px; }
 .desc { flex: 1 1 auto; min-width: 0; font-weight: 600; overflow-wrap: break-word; }
-.state { flex: none; color: var(--muted); font-size: 13px; }
+.state { flex: none; color: var(--muted); font-size: 14px; }
 .line-wrap.confirmed .state { color: var(--green); font-weight: 600; }
 .line-figures {
   display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px;
   padding-left: 24px; color: var(--ink); font-size: 14px;
 }
 .amount { font-weight: 600; }
+.unit { color: var(--muted); }
 .food { color: var(--muted); }
-.source-badge, .review-badge { padding: 2px 6px; border-radius: 4px; background: #edf3eb; color: #155c3f; font-size: 12px; }
+.source-badge, .review-badge { padding: 2px 6px; border-radius: 4px; background: #edf3eb; color: #155c3f; font-size: 14px; }
 .review-badge { background: #fff0d9; color: #704007; font-weight: 700; }
 .sep { color: var(--muted); }
 .empty { color: var(--warning); font-style: italic; }

@@ -3,7 +3,7 @@
  * `bookAndComplete` → 收口。
  *
  * ⚠️ 这一摊是整张单据唯一会动钱的路，所以搬家时**调用次序与文案一个字没改**：
- * 先存单据头、再问食材、然后入账、最后顺势收口，顺序就是 `confirmWholePage` 上
+ * 先存单据头、再问食材、然后入库、最后顺势收口，顺序就是 `confirmWholePage` 上
  * 那段注释写的四步。服务端那几道闸也一个字没放宽。
  */
 import { computed, ref } from 'vue'
@@ -38,12 +38,12 @@ export function useInvoiceBooking(store: InvoiceStore, actions: ActionBus, deps:
    * U03：入库前的食材页，单张单据版。
    *
    * ⚠️ **它只有一个入口，而且是整张单据的最后那一下**（2026-12-07 用户定）。
-   * 第一版有三个入口：右上角一个常驻按钮、逐行「确认此行并入账」被拦下时弹一次、
-   * 整页入账剩下待建食材时再弹一次。于是同一张单上它会弹好几回，每回只问一个
+   * 第一版有三个入口：右上角一个常驻按钮、逐行「确认此行并入库」被拦下时弹一次、
+   * 整页入库剩下待建食材时再弹一次。于是同一张单上它会弹好几回，每回只问一个
    * 商品——而这一页存在的全部理由就是「同一句描述只问一次、整张单一起问」。
    *
    * 现在：`confirmWholePage()` 先问服务端这张单有没有初次入库的商品，
-   * **有才打开、没有就直接入账**（原先连「没有要建的食材」也会弹出来给人看一眼）。
+   * **有才打开、没有就直接入库**（原先连「没有要建的食材」也会弹出来给人看一眼）。
    * 批次来的单据另有整批一页在整理页上，那条路不变。
    */
   const foodIntakeOpen = ref(false)
@@ -86,7 +86,7 @@ export function useInvoiceBooking(store: InvoiceStore, actions: ActionBus, deps:
       case 'mixed_currencies': return '这张单里有多种币种，金额不能直接相加。'
       case 'currency_required': return '还没填币种，算不了差额。'
       case 'currency_mismatch': return '行的币种和单据上的不一样，算不了差额。'
-      case 'mismatch': return `入账金额和单据总额差 ${result.difference ?? '未知'}，可能漏了行或者哪一行金额填错了。`
+      case 'mismatch': return `入库金额和单据总额差 ${result.difference ?? '未知'}，可能漏了行或者哪一行金额填错了。`
       default: return ''
     }
   })
@@ -94,8 +94,8 @@ export function useInvoiceBooking(store: InvoiceStore, actions: ActionBus, deps:
   /**
    * 人点过「原件上就是这个数」的行（2026-12-07）。
    *
-   * ⚠️ **只活在这一次打开期间，不落库。** 它是原来逐行「仍按纸面金额入账」那一下
-   * 的同一个东西，只是入账挪到了整页，所以那一下也跟着挪了位置。刷新会再问一次——
+   * ⚠️ **只活在这一次打开期间，不落库。** 它是原来逐行「仍按纸面金额入库」那一下
+   * 的同一个东西，只是入库挪到了整页，所以那一下也跟着挪了位置。刷新会再问一次——
    * 这是故意的：没有人点过的那一下，服务端的 `create_purchase` 就该继续拦着
    * （闸门仍然在服务端，不在这里）。
    */
@@ -125,7 +125,7 @@ export function useInvoiceBooking(store: InvoiceStore, actions: ActionBus, deps:
    * 「还有 N 行要填」上，而人去填了也没有一格可填。
    *
    * ⚠️ 算术那一条**写在这里，不写进 `_line_stage()`**：服务端那个判据管的是
-   * 「这一行能不能入账」（`create_purchase` 自己会拦对不上的行），而这里管的是
+   * 「这一行能不能入库」（`create_purchase` 自己会拦对不上的行），而这里管的是
    * 「要不要先请人看一眼」——后者是界面的判断。写进服务端会让对不上的行连
    * `accept_amount_mismatch` 都走不到，因为 `_ready_options` 根本不会选它。
    * ⚠️ 乘法是**服务端算的**（`line.amount_check`）：前端不做乘除，那是 `lineDraft.ts`
@@ -142,7 +142,7 @@ export function useInvoiceBooking(store: InvoiceStore, actions: ActionBus, deps:
   /** 其中「算术对不上」的那几行，横幅上单独说一句——它和「有空格要填」不是一回事。 */
   const arithmeticLines = computed(() => needsTypingLines.value.filter(
     (line) => line.amount_check?.status === 'mismatch'))
-  /** 数据定稿、等着入账的行（含还差食材的——它们不进价格历史，但不拦别的行）。 */
+  /** 数据定稿、等着入库的行（含还差食材的——它们不进价格历史，但不拦别的行）。 */
   const settledPendingCount = computed(() => (store.invoice.value?.lines ?? [])
     .filter((line) => line.status === 'pending' && !needsTyping(line)).length)
 
@@ -150,7 +150,7 @@ export function useInvoiceBooking(store: InvoiceStore, actions: ActionBus, deps:
    * 自动填完之后落到**人真正要自己填的那一行**。
    *
    * 判据与服务端 `_line_stage()` 的 `incomplete` 同源：必填值没齐，或者还有拦路的
-   * 待核对问题——两者都会在 `_confirm_one` 里拦住入账。截图里那张 #48 自动填完数字
+   * 待核对问题——两者都会在 `_confirm_one` 里拦住入库。截图里那张 #48 自动填完数字
    * 之后剩的就是第 2 行的商品名称，落点正是它。
    */
   async function locateNeedsInput(item: Invoice) {
@@ -168,9 +168,9 @@ export function useInvoiceBooking(store: InvoiceStore, actions: ActionBus, deps:
   /**
    * 「确认此行」之后去哪儿（2026-12-07）。
    *
-   * 这一下**没有入账**——它只是「这条我填完了」。所以这里要做的就一件事：
+   * 这一下**没有入库**——它只是「这条我填完了」。所以这里要做的就一件事：
    * 把人送到**下一条还要他看一眼的行**。一条都没有了就说一句「这一页填完了」，
-   * 并指回页面底部「完成单据」那张卡上那个真正会入账的按钮。
+   * 并指回页面底部「完成单据」那张卡上那个真正会入库的按钮。
    */
   async function goToNextLine(doneLineId: number) {
     const item = store.invoice.value
@@ -178,7 +178,7 @@ export function useInvoiceBooking(store: InvoiceStore, actions: ActionBus, deps:
     const rest = item.lines.filter((line) => needsTyping(line) && line.id !== doneLineId)
     if (rest.length === 0) {
       // ⚠️ 说「下面」：那一下在页面底部「完成单据」那张卡上（2026-12-07 搬过去的）。
-      pageNote.value = '这一页都填完了。到页面底部点「全部正确，入账并完成」把整张单据入账。'
+      pageNote.value = '这一页都填完了。到页面底部点「全部正确，入库并完成」把整张单据入库。'
       deps.clearSelectedLine()
       return
     }
@@ -193,13 +193,13 @@ export function useInvoiceBooking(store: InvoiceStore, actions: ActionBus, deps:
    * 固定顺序做四件事：
    *
    * 1. 先存单据头上还没保存的修改（`saveHeaderBeforeConfirm`）；
-   * 2. **先问食材，再入账**：读一次 `/food-item-intake`，这张单有初次入库的商品就
+   * 2. **先问食材，再入库**：读一次 `/food-item-intake`，这张单有初次入库的商品就
    *    把那一页整个打开，**一次把它们全问完**；没有就跳过这一步；
-   * 3. 调 `/food-item-intake/book`：「数据定稿 + 食材已知」的行**一次全部入账**；
+   * 3. 调 `/food-item-intake/book`：「数据定稿 + 食材已知」的行**一次全部入库**；
    * 4. 行都入完、单据能收口时**顺势收口**，不再要人去点第二个按钮。
    *
-   * ⚠️ **第 2 步在第 3 步之前，这是 2026-12-07 改的那一下。** 原先是先入账、入不完
-   * 的再弹食材页——结果食材页变成了「入账的失败回执」：一张单可能弹两次，而且
+   * ⚠️ **第 2 步在第 3 步之前，这是 2026-12-07 改的那一下。** 原先是先入库、入不完
+   * 的再弹食材页——结果食材页变成了「入库的失败回执」：一张单可能弹两次，而且
    * 没有新食材时它也照样弹出来给人看一句「没有要建的食材」。先问后账之后，
    * 那一页要么一次问完所有新商品，要么根本不出现。
    *
@@ -219,7 +219,7 @@ export function useInvoiceBooking(store: InvoiceStore, actions: ActionBus, deps:
         return
       }
       // 待确认与已在本页选定的描述都进食材页：重新打开时仍能取消选择。
-      // 历史精确命中的行不在这两组里，仍然直接入账。
+      // 历史精确命中的行不在这两组里，仍然直接入库。
       if (settledPendingCount.value > 0) {
         const intake = await getFoodItemIntake({ invoiceId: item.id })
         const specChecks = await Promise.allSettled(intake.ready_lines.map(line =>
@@ -246,7 +246,7 @@ export function useInvoiceBooking(store: InvoiceStore, actions: ActionBus, deps:
   }
 
   /**
-   * 入账 + 顺势收口。`confirmWholePage` 在没有新食材时直接走这里；食材页上点完
+   * 入库 + 顺势收口。`confirmWholePage` 在没有新食材时直接走这里；食材页上点完
    * 「入库这 N 行」之后也回到这里，所以那一页不是终点，整张单在同一下里走完。
    */
   async function bookAndComplete(invoiceId: number) {
@@ -257,10 +257,10 @@ export function useInvoiceBooking(store: InvoiceStore, actions: ActionBus, deps:
       const outcome = await bookFoodItemIntake(
         { invoiceId }, acceptedMismatches.value.size > 0)
       waiting = outcome.intake.needs_food_item_line_count
-      if (outcome.booked > 0) pageNote.value = `已入账 ${outcome.booked} 行。`
+      if (outcome.booked > 0) pageNote.value = `已入库 ${outcome.booked} 行。`
       if (outcome.failed > 0) {
         const first = outcome.results.find((row) => !row.ok)
-        actions.error.value = `有 ${outcome.failed} 行没能入账：${first?.error?.message ?? '请逐行核对。'}`
+        actions.error.value = `有 ${outcome.failed} 行没能入库：${first?.error?.message ?? '请逐行核对。'}`
       }
     } catch (error) {
       // 409「没有可以入库的行」= 该入的都入过了，或者剩下的还差数字。不是错误。
@@ -269,14 +269,14 @@ export function useInvoiceBooking(store: InvoiceStore, actions: ActionBus, deps:
     await completeAfterBooking(invoiceId, waiting)
   }
 
-  /** 入账那一步之后剩下的：重读、该收口就收口。食材页自己入过账，所以它走这一半。 */
+  /** 入库那一步之后剩下的：重读、该收口就收口。食材页自己入过账，所以它走这一半。 */
   async function completeAfterBooking(invoiceId: number, waiting: number, autoComplete = true) {
     const latest = await getInvoice(invoiceId)
     store.invoice.value = latest
     store.emitSaved()
     if (waiting > 0) {
       // 食材页上人可以只挂一部分就走；剩下的照 U03「不阻断」留在原地。
-      pageNote.value += ` 还有 ${waiting} 行在等食材，它们没有入账，也不进价格统计。`
+      pageNote.value += ` 还有 ${waiting} 行在等食材，它们没有入库，也不进价格统计。`
       return
     }
     if (needsTypingLines.value.length) { await locateNeedsInput(latest); return }
@@ -301,7 +301,7 @@ export function useInvoiceBooking(store: InvoiceStore, actions: ActionBus, deps:
     if (!item) return
     pageBusy.value = true
     try {
-      pageNote.value = `已入账 ${booked} 行。`
+      pageNote.value = `已入库 ${booked} 行。`
       await completeAfterBooking(item.id, waiting, false)
       if (priceSummary) pageNote.value = `${pageNote.value} ${priceSummary}`.trim()
     } catch (error) {
@@ -326,7 +326,7 @@ export function useInvoiceBooking(store: InvoiceStore, actions: ActionBus, deps:
     if (!store.invoice.value || closeoutOpen.value) return
     closeoutError.value = ''
     if (deps.headerDirty()) {
-      closeoutError.value = '单据头还有未保存的修改。请先保存或取消，再检查收口摘要。'
+      closeoutError.value = '「单据信息」里有还没保存的修改。请先保存或取消，再检查完成前的汇总。'
       return
     }
     if (!await deps.confirmLeaveLine()) return
@@ -359,7 +359,7 @@ export function useInvoiceBooking(store: InvoiceStore, actions: ActionBus, deps:
         closeoutOpen.value = false
         checkedOriginal.value = false
         locatePending(latest)
-        closeoutError.value = latest.invoice_date ? '单据状态已变化，请处理待核对行后重新检查收口摘要。' : '请先填写单据日期。'
+        closeoutError.value = latest.invoice_date ? '单据状态已变化，请处理待核对行后重新检查完成前的汇总。' : '请先填写单据日期。'
         return
       }
       if (closeoutValues(latest) !== closeoutSnapshot.value) {
