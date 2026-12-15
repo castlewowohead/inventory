@@ -88,7 +88,7 @@ function quantity(purchase: Purchase): string {
 const reconciliationMessage = computed(() => {
   switch (props.invoice.reconciliation.status) {
     case 'balanced': return ''
-    case 'mismatch': return '单据总额与完成时入账金额不一致，请核对原件。'
+    case 'mismatch': return '单据总额与完成时入库金额不一致，请核对原件。'
     case 'no_total': return '单据未填写总额，无法计算差额。'
     case 'mixed_currencies': return '明细含多种币种，无法合计金额。'
     case 'currency_required': return '这张旧单据完成时未记录币种，无法计算差额；此处金额按默认美元展示。'
@@ -170,7 +170,7 @@ async function reopenForEditing() {
           <text class="grand-total">{{ money(invoice.invoice_total, receiptCurrency) }}</text>
           <button v-if="!editingCurrency" class="currency-edit" @click="beginCurrencyEdit">币种 {{ receiptCurrency }} · 修改</button>
           <view v-else class="currency-form">
-            <text>只改单据总额的币种标记，已入账明细不会自动换算或改币种。</text>
+            <text>只改单据总额的币种标记，已入库明细不会自动换算或改币种。</text>
             <picker :range="['USD', 'CNY']" :value="currencyChoice === 'CNY' ? 1 : 0" @change="currencyChoice = Number($event.detail.value) === 1 ? 'CNY' : 'USD'">
               <view class="ui-input currency-picker">{{ currencyChoice }} ▾</view>
             </picker>
@@ -181,7 +181,7 @@ async function reopenForEditing() {
       </view>
 
       <view class="summary-bar">
-        <text>已入账 <strong>{{ invoice.reconciliation.confirmed_count }}</strong> 行</text>
+        <text>已入库 <strong>{{ invoice.reconciliation.confirmed_count }}</strong> 行</text>
         <text>已跳过 <strong>{{ invoice.reconciliation.skipped_count }}</strong> 行</text>
         <text>原件 <strong>{{ fileCount }}</strong> 份</text>
         <button v-if="fileCount" class="original-button" :aria-expanded="originalExpanded" @click="originalExpanded = !originalExpanded">{{ originalExpanded ? '收起原件 ↑' : '展开原件 ↓' }}</button>
@@ -203,12 +203,12 @@ async function reopenForEditing() {
       </view>
 
       <view v-if="reconciliationMessage" class="reconciliation-alert" role="status">{{ reconciliationMessage }}</view>
-      <view v-if="hasRevisions" class="revision-note" role="status">下方明细显示当前采购记录；完成时的入账金额保留在回执底部。</view>
+      <view v-if="hasRevisions" class="revision-note" role="status">下方明细显示当前采购记录；完成时的入库金额保留在回执底部。</view>
 
       <view class="items-heading"><text>采购明细</text><text class="item-count">{{ confirmed.length }} 项</text></view>
       <view class="table-head" aria-hidden="true"><text>商品 / 记录描述</text><text>数量</text><text>单价</text><text>金额</text></view>
       <view v-if="loading" class="loading-row" role="status">正在读取当前采购记录…</view>
-      <view v-else-if="confirmed.length === 0" class="loading-row">这张单据没有已入账明细。</view>
+      <view v-else-if="confirmed.length === 0" class="loading-row">这张单据没有已入库明细。</view>
       <view v-else class="item-list">
         <view v-for="line in confirmed" :key="line.id" class="item-row" :class="{ voided: purchaseFor(line)?.voided_at }">
           <template v-if="purchaseFor(line)">
@@ -217,7 +217,7 @@ async function reopenForEditing() {
               <text v-if="description(purchaseFor(line)!)" class="description">记录描述 · {{ description(purchaseFor(line)!) }}</text>
               <text v-if="purchaseFor(line)!.line_kind === 'adjustment'" class="row-note">调整项</text>
               <text v-if="purchaseFor(line)!.voided_at" class="row-note">这条采购记录已作废</text>
-              <text v-else-if="purchaseFor(line)!.amount_mismatch" class="row-note">已确认按纸面金额入账</text>
+              <text v-else-if="purchaseFor(line)!.amount_mismatch" class="row-note">已确认按纸面金额入库</text>
             </view>
             <text class="item-quantity">{{ quantity(purchaseFor(line)!) }}</text>
             <text class="item-price">{{ money(purchaseFor(line)!.unit_price, purchaseFor(line)!.currency) }}<text v-if="purchaseFor(line)!.purchase_unit" class="per-unit"> / {{ purchaseFor(line)!.purchase_unit }}</text></text>
@@ -232,7 +232,7 @@ async function reopenForEditing() {
       <view v-if="failedIds.length" class="load-error" role="alert">{{ failedIds.length }} 条采购记录未能读取。<button class="retry-button" @click="loadPurchases">重试</button></view>
 
       <view v-if="skipped.length" class="skipped-section">
-        <text class="skipped-title">未入账 · 已跳过 {{ skipped.length }} 行</text>
+        <text class="skipped-title">未入库 · 已跳过 {{ skipped.length }} 行</text>
         <!--
           原因只在**真有**的时候摆（2026-12-15）。跳过不再要求写原因，
           原来那句「未填写原因」于是会挂在**每一行**上，把一个正常结果
@@ -242,7 +242,7 @@ async function reopenForEditing() {
       </view>
 
       <view class="receipt-footer">
-        <view><text class="footer-label">完成时入账金额</text><text class="footer-value">{{ money(invoice.reconciliation.confirmed_amount, receiptCurrency) }}</text></view>
+        <view><text class="footer-label">完成时入库金额</text><text class="footer-value">{{ money(invoice.reconciliation.confirmed_amount, receiptCurrency) }}</text></view>
         <view v-if="invoice.reconciliation.difference !== null"><text class="footer-label">完成时差额</text><text class="footer-value">{{ money(invoice.reconciliation.difference, receiptCurrency) }}</text></view>
         <text v-if="invoice.completed_at" class="completed-date">完成于 {{ invoice.completed_at.slice(0, 10) }}</text>
       </view>

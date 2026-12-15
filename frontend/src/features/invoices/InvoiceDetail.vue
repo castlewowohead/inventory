@@ -732,7 +732,7 @@ watch(() => props.invoiceId, () => {
         数字格打开就填好了，所以这一页上人该做的只剩两件事之一：要么去看模型没读成
         同一个值（或者算不平）的那几行，要么点一下把整页入库并完成。
 
-        ⚠️ **2026-12-07：那一下搬到了页面底部「完成单据」那张卡上。** 这里原来也有
+        ⚠️ **2026-12-07：那一下搬到了页面底部「确认入库」那张卡上。** 这里原来也有
         一个绿按钮，于是一页上有两个看起来都像「完成」的主按钮：上面这个能用，
         底下那个因为「还有 N 行待核对」**永远是灰的**——而入库已经不在逐行那一下了，
         人在任何一行上都没有办法把那句话消掉。实跑撞到的就是这个死胡同。
@@ -780,7 +780,7 @@ watch(() => props.invoiceId, () => {
         </view>
 
         <view v-show="formVisible && !(narrow && foodIntakeOpen)" class="form-pane" :aria-hidden="foodIntakeOpen ? 'true' : undefined">
-          <view v-if="invoice.reconciliation.line_count > 0" class="ui-card section page-finish" role="region" aria-label="完成单据">
+          <view v-if="invoice.reconciliation.line_count > 0" class="ui-card section page-finish" role="region" aria-label="确认入库">
             <text v-if="invoice.status === 'completed'" class="muted">单据已完成。</text>
             <text v-else-if="invoice.status === 'voided'" class="muted">单据已作废。</text>
             <template v-else>
@@ -790,7 +790,7 @@ watch(() => props.invoiceId, () => {
 
                 1. 还有行要人看一眼 → 「去看第 N 行」（送过去，不是灰着）；
                 2. 数据都齐了、还没入库 → 「全部正确，入库并完成（N 行）」；
-                3. 已经入库完、只差收口 → 「检查原件并完成单据」，照旧要勾那一下。
+                3. 已经入库完、只差最后一步 → 「检查原件并确认入库」，照旧要勾那一下。
 
                 ⚠️ 之前这里只有第 3 种，判据是 `canComplete`（所有行都已入库）。
                 而入库已经收口到整张单据那一下，于是人填完两行、滚到页面底部，
@@ -814,7 +814,7 @@ watch(() => props.invoiceId, () => {
               </template>
               <template v-else-if="!closeoutOpen">
                 <button class="ui-button" :disabled="!canComplete"
-                  :aria-disabled="!canComplete" @click="openCloseout">检查原件并完成单据</button>
+                  :aria-disabled="!canComplete" @click="openCloseout">检查原件并确认入库</button>
                 <text v-if="blockedReason" class="muted blocked-reason">{{ blockedReason }}</text>
               </template>
               <text v-if="pageNote" class="auto-filled" role="status">{{ pageNote }}</text>
@@ -852,7 +852,7 @@ watch(() => props.invoiceId, () => {
                   （2026-11-24 反馈，第 20 节 ①）：uni-app 的 `label` 在点击目标不是
                   勾选框本身时，直接调勾选框组件内部的 `_onClick`，**不派发 DOM click**。
                   于是点这行文字＝勾看上去打上了（组件自己的内部状态）、`checkedOriginal`
-                  仍是 false、「完成单据」继续灰着，而且没有任何解释。
+                  仍是 false、「确认入库」继续灰着，而且没有任何解释。
                   现在整行就是一个按钮，勾的样子由 `checkedOriginal` 一处决定，没有第二
                   份状态可以和它打架。方框的尺寸沿用整理页那一个（第 13 节 ④）。
                 -->
@@ -860,7 +860,7 @@ watch(() => props.invoiceId, () => {
                   @click="checkedOriginal = !checkedOriginal">
                   <text class="check-box">{{ checkedOriginal ? '✓' : '' }}</text><text>我已检查原件有无漏行</text>
                 </button>
-                <view class="form-actions"><button class="ui-button" :disabled="!checkedOriginal || completing" @click="finishInvoice">{{ completing ? '正在完成…' : '完成单据' }}</button><button class="ui-button secondary" :disabled="completing" @click="closeoutOpen = false; checkedOriginal = false">取消</button></view>
+                <view class="form-actions"><button class="ui-button" :disabled="!checkedOriginal || completing" @click="finishInvoice">{{ completing ? '正在入库…' : '确认入库' }}</button><button class="ui-button secondary" :disabled="completing" @click="closeoutOpen = false; checkedOriginal = false">取消</button></view>
               </view>
             </template>
             <text v-if="closeoutError" class="field-error" role="alert">{{ closeoutError }}</text>

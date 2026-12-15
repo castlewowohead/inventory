@@ -24,7 +24,6 @@ const props = defineProps<{
   needsAttentionCount: number
 }>()
 const emit = defineEmits<{ select: [line: InvoiceLine]; addLine: [] }>()
-const order = ref<'food' | 'original'>('original')
 const showRemoved = ref(false)
 watch(() => props.invoice.reconciliation.skipped_count, (next, previous) => {
   if (next > previous) showRemoved.value = false
@@ -49,7 +48,6 @@ interface Row {
   unit: Cell
   unitPrice: Cell
   amount: Cell
-  foodItem: Cell
   showCalculation: boolean
 }
 
@@ -60,76 +58,24 @@ const rows = computed<Row[]>(() => props.invoice.lines.filter((line) => showRemo
   unit: cell(line.purchase_unit),
   unitPrice: cell(line.unit_price),
   amount: cell(line.line_amount),
-  showCalculation: Boolean(line.quantity && line.purchase_unit && line.unit_price && line.line_amount),
-  // Extraction may have selected a food item; the expanded row explains why.
-  foodItem: line.food_item
-    ? { text: line.food_item.name, empty: false }
-    : line.line_kind === 'adjustment'
-      ? { text: '调整项', empty: false }
-      : { text: '待选', empty: true }
+  showCalculation: Boolean(line.quantity && line.purchase_unit && line.unit_price && line.line_amount)
 })))
 
-type DisplayEntry =
-  | { kind: 'heading'; key: string; title: string; count: number; level: 'category' | 'food' }
-  | { kind: 'row'; key: string; row: Row }
+interface DisplayEntry { key: string; row: Row }
 
-const nameOrder = new Intl.Collator('zh-CN', { numeric: true })
 const byOriginal = (a: Row, b: Row) => a.line.line_no - b.line.line_no
 
-/** Only the display order changes; each row keeps its original number and editor. */
-const displayEntries = computed<DisplayEntry[]>(() => {
-  if (order.value === 'original') {
-    return [...rows.value].sort(byOriginal).map((row) => ({ kind: 'row', key: `line-${row.line.id}`, row }))
-  }
-
-  const categories = new Map<number, {
-    title: string
-    items: Map<number, { title: string; rows: Row[] }>
-  }>()
-  const adjustments: Row[] = []
-  const unassigned: Row[] = []
-  for (const row of rows.value) {
-    const item = row.line.food_item
-    if (!item) {
-      if (row.line.line_kind === 'adjustment') adjustments.push(row)
-      else unassigned.push(row)
-      continue
-    }
-    let category = categories.get(item.category.id)
-    if (!category) {
-      category = { title: item.category.name_zh || item.category.name, items: new Map() }
-      categories.set(item.category.id, category)
-    }
-    let group = category.items.get(item.id)
-    if (!group) {
-      group = { title: item.name_zh || item.name, rows: [] }
-      category.items.set(item.id, group)
-    }
-    group.rows.push(row)
-  }
-
-  const entries: DisplayEntry[] = []
-  const addRows = (group: Row[]) => {
-    for (const row of group.sort(byOriginal)) entries.push({ kind: 'row', key: `line-${row.line.id}`, row })
-  }
-  for (const [categoryId, category] of [...categories.entries()].sort((a, b) => nameOrder.compare(a[1].title, b[1].title))) {
-    const count = [...category.items.values()].reduce((total, item) => total + item.rows.length, 0)
-    entries.push({ kind: 'heading', key: `category-${categoryId}`, title: category.title, count, level: 'category' })
-    for (const [itemId, item] of [...category.items.entries()].sort((a, b) => nameOrder.compare(a[1].title, b[1].title))) {
-      entries.push({ kind: 'heading', key: `food-${itemId}`, title: item.title, count: item.rows.length, level: 'food' })
-      addRows(item.rows)
-    }
-  }
-  if (adjustments.length) {
-    entries.push({ kind: 'heading', key: 'adjustments', title: '其他费用与折让', count: adjustments.length, level: 'category' })
-    addRows(adjustments)
-  }
-  if (unassigned.length) {
-    entries.push({ kind: 'heading', key: 'unassigned', title: '未选择食材', count: unassigned.length, level: 'category' })
-    addRows(unassigned)
-  }
-  return entries
-})
+/**
+ * 行永远按**原件上的顺序**排，这一页没有第二种排法（2026-12-15）。
+ *
+ * 这里原来还有一套「按食材类型排序」：一个 `order` 状态、一个切换按钮，以及
+ * 把行按「类别 → 食材」两层分组、加标题、缩进 36px 的整套渲染。整块删掉的理由是
+ * **这一页上不出现食材**（2026-12-06，U13）——给描述挑食材已经搬到入库前那一页
+ * 统一问一次，所以这一页按食材分组，分的是一个人在这里根本看不见也改不了的东西；
+ * 而员工在这一页做的唯一一件事就是拿屏幕比着原件一行行核，换一种顺序只会让他对不上行。
+ */
+const displayEntries = computed<DisplayEntry[]>(() =>
+  [...rows.value].sort(byOriginal).map((row) => ({ key: `line-${row.line.id}`, row })))
 
 const counts = computed(() => props.invoice.reconciliation)
 const handwritten = computed(() => props.invoice.recognition.raw_document_fields?.doc_class === 'handwritten_scan')
@@ -149,9 +95,6 @@ function automaticReason(line: InvoiceLine): string {
     <view class="section-heading">
       <text class="section-title">识别结果</text>
       <view class="heading-actions">
-        <button class="ui-button secondary" @click="order = order === 'food' ? 'original' : 'food'">
-          {{ order === 'food' ? '切换为原件排序' : '切换为按食材类型排序' }}
-        </button>
         <button v-if="canManage" class="ui-button secondary" :disabled="addingLine" @click="emit('addLine')">
           {{ addingLine ? '正在加…' : '加一行' }}
         </button>
@@ -169,13 +112,9 @@ function automaticReason(line: InvoiceLine): string {
 
     <template v-if="rows.length">
       <template v-for="entry in displayEntries" :key="entry.key">
-      <view v-if="entry.kind === 'heading'" class="group-heading" :class="entry.level">
-        <text>{{ entry.title }}</text><text class="group-count">{{ entry.count }} 行</text>
-      </view>
       <view
-        v-else
         class="line-wrap"
-        :class="{ active: selectedLineId === entry.row.line.id, grouped: order === 'food', [entry.row.line.status]: true }">
+        :class="{ active: selectedLineId === entry.row.line.id, [entry.row.line.status]: true }">
         <button
           class="line"
           :aria-expanded="selectedLineId === entry.row.line.id"
@@ -187,7 +126,7 @@ function automaticReason(line: InvoiceLine): string {
             <text class="chevron" aria-hidden="true">{{ selectedLineId === entry.row.line.id ? '▲' : '▼' }}</text>
           </view>
           <view
-            v-if="entry.row.showCalculation || !entry.row.foodItem.empty || automaticReason(entry.row.line) || entry.row.line.food_item?.needs_review || (!entry.row.line.food_item && entry.row.line.food_item_match?.reason === 'needs_base_unit') || (!entry.row.line.food_item && handwritten) || entry.row.line.amount_check?.status === 'mismatch'"
+            v-if="entry.row.showCalculation || entry.row.line.line_kind === 'adjustment' || automaticReason(entry.row.line) || entry.row.line.food_item?.needs_review || (!entry.row.line.food_item && entry.row.line.food_item_match?.reason === 'needs_base_unit') || (!entry.row.line.food_item && handwritten) || entry.row.line.amount_check?.status === 'mismatch'"
             class="line-figures">
             <template v-if="entry.row.showCalculation">
               <text>{{ entry.row.quantity.text }}</text>
@@ -197,7 +136,9 @@ function automaticReason(line: InvoiceLine): string {
               <text class="sep">=</text>
               <text class="amount">{{ entry.row.amount.text }}</text>
             </template>
-            <text v-if="!entry.row.foodItem.empty" class="food">{{ entry.row.showCalculation ? '· ' : '' }}{{ entry.row.line.line_kind === 'adjustment' ? '调整项' : `食材 ${entry.row.foodItem.text}` }}</text>
+            <!-- 只剩「调整项」这一个标记：它说的是**这一行不是进货行**（运费、折让），
+                 不是食材。行上原来还写「食材 X」，U13 之后这一页不该出现食材，删掉了。 -->
+            <text v-if="entry.row.line.line_kind === 'adjustment'" class="food">{{ entry.row.showCalculation ? '· ' : '' }}调整项</text>
             <!-- ⚠️ 算术对不上要在**合着的那一行上**就看得见（2026-12-07）：
                  入库是整张单据最后那一下，没人会为了找问题把每一行都展开一遍。 -->
             <text v-if="entry.row.line.status === 'pending' && entry.row.line.amount_check?.status === 'mismatch'"
@@ -229,14 +170,9 @@ function automaticReason(line: InvoiceLine): string {
 .counts-row { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px 12px; }
 .removed-toggle { width: auto; min-height: 44px; margin: 0; padding: 4px 0; border: 0; background: transparent; color: var(--green); font-size: 14px; cursor: pointer; }
 .removed-toggle::after { border: 0; }
-.group-heading { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; padding: 13px 12px 7px; color: var(--ink); font-weight: 700; }
-.group-heading.category { margin-top: 8px; border-radius: 6px; background: #f1f6f1; font-size: 16px; }
-.group-heading.food { margin-left: 18px; padding-top: 10px; border-bottom: 1px solid var(--line); color: var(--green); font-size: 14px; }
-.group-count { flex: none; color: var(--muted); font-size: 14px; font-weight: 400; }
 /* 一行 = 可点的摘要头 + 展开后的草稿表单，边框画在外层，于是展开的表单看起来
    就长在这一行里，而不是飘在下面的另一张卡。 */
 .line-wrap { border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
-.line-wrap.grouped { margin-left: 36px; }
 .line-wrap + .line-wrap { margin-top: 6px; }
 .line-wrap.active { border-color: var(--green); }
 .line-wrap.skipped { opacity: .7; }
@@ -271,8 +207,4 @@ function automaticReason(line: InvoiceLine): string {
 .review-badge { background: #fff0d9; color: #704007; font-weight: 700; }
 .sep { color: var(--muted); }
 .empty { color: var(--warning); font-style: italic; }
-@media (max-width: 899px) {
-  .group-heading.food { margin-left: 8px; }
-  .line-wrap.grouped { margin-left: 16px; }
-}
 </style>

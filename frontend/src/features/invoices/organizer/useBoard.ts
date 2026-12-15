@@ -140,7 +140,7 @@ export function useBoard(options: BoardOptions) {
     if (unfinishedCount.value > 0) {
       // ⚠️「删除」而不是「移除」：上传页那个按钮 2026-12-15（`ac415f1`）已经按
       // `PRODUCT.md` 改名了，这句话指的就是它，两边得叫同一个名字。
-      return `还有 ${unfinishedCount.value} 项没有填完：每一项都要填完并「完成单据」，或者在上传页把用不上的文件删除。`
+      return `还有 ${unfinishedCount.value} 项没有填完：每一项都要填完并「确认入库」，或者在上传页把用不上的文件删除。`
     }
     return ''
   })

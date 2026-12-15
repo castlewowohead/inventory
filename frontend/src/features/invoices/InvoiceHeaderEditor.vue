@@ -256,7 +256,11 @@ onUnmounted(stopGuard)
           </view>
           <DateFieldInput v-else-if="field.key === 'invoice_date' && !suggestion(field.key)" :model-value="form.invoice_date" label="日期" @update:model-value="changeDate" />
           <view v-else-if="suggestion(field.key)" class="suggestion-chip">系统建议：{{ suggestion(field.key) }}</view>
-          <input v-else v-model="form[field.key]" class="ui-input" :inputmode="field.key === 'invoice_total' ? 'decimal' : 'text'" :aria-label="field.label" :placeholder="field.key === 'invoice_date' ? 'YYYY-MM-DD' : '待填'" @blur="save([field.key])" />
+          <!-- 通用输入框：单号、总额、供应商走这里。**日期走不到这一支**——无候选时
+               命中上面的 DateFieldInput，有候选时命中下面的 chip，点「修改」把候选置空
+               之后又落回 DateFieldInput。所以这里原先那个 `invoice_date ? 'YYYY-MM-DD'`
+               的占位字是够不到的死代码（2026-12-15 核实），去掉了。 -->
+          <input v-else v-model="form[field.key]" class="ui-input" :inputmode="field.key === 'invoice_total' ? 'decimal' : 'text'" :aria-label="field.label" placeholder="待填" @blur="save([field.key])" />
           <view v-if="suggestion(field.key)" class="ai-review"><text>请对照原件核对</text><view class="ai-actions"><button class="accept" :disabled="saving" @click="accept(field.key)">{{ field.key === 'source_name' ? '这个供应商对' : '此数据正确' }}</button><button class="edit" :disabled="saving" @click="edit(field.key)">修改</button></view></view>
           <!-- 已经确认过的来源：同一对按钮，没有「待核对」那个假标签（第 17 节 ⑤）。 -->
           <view v-else-if="field.key === 'source_name' && sourceReview" class="ai-review">
