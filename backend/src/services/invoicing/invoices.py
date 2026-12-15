@@ -2040,6 +2040,7 @@ class InvoiceService:
     def invoice_months(
         self, *, completed: bool | None = None, date_from: Any = None,
         date_to: Any = None, order: Any = ORDER_BY_CREATED_AT,
+        source: str | None = None,
     ) -> list[dict[str, int | str | None]]:
         """Group jump positions for the same visible invoice list.
 
@@ -2047,6 +2048,7 @@ class InvoiceService:
         """
         parsed_from = _filter_date(date_from, field="date_from")
         parsed_to = _filter_date(date_to, field="date_to")
+        clean_source = optional_text(source, field="source", max_length=SOURCE_NAME_MAX_LENGTH)
         if parsed_from and parsed_to and parsed_from > parsed_to:
             raise ValidationError("开始日期不能晚于结束日期。", details={"field": "date_from"})
         if order not in LIST_ORDERS:
@@ -2058,6 +2060,20 @@ class InvoiceService:
             return InvoiceRepository(session).month_index(
                 completed=completed, date_from=parsed_from,
                 date_to=parsed_to, order=order,
+                source_normalized=normalize_name(clean_source) if clean_source else None,
+            )
+
+    def invoice_sources(
+        self, *, completed: bool | None = None, date_from: Any = None,
+        date_to: Any = None,
+    ) -> list[dict[str, str]]:
+        parsed_from = _filter_date(date_from, field="date_from")
+        parsed_to = _filter_date(date_to, field="date_to")
+        if parsed_from and parsed_to and parsed_from > parsed_to:
+            raise ValidationError("开始日期不能晚于结束日期。", details={"field": "date_from"})
+        with self._database.unit_of_work() as session:
+            return InvoiceRepository(session).source_index(
+                completed=completed, date_from=parsed_from, date_to=parsed_to,
             )
 
     def match_candidates_for(

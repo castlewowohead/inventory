@@ -12,7 +12,7 @@
  *    进来的」排队。「已完成」是翻历史：那时才需要按采购日期排、按时间范围找。
  */
 import { computed, nextTick, onMounted, onUnmounted, ref } from 'vue'
-import { deleteIntakeBatch, errorMessage, exportSelectedInvoices, getIntakeItems, getInvoiceMonths, getInvoices, getUnfinishedIntake, updateInvoice, voidInvoice, type Invoice, type InvoiceMonth, type IntakeBatch, type IntakeBatchFile } from '../../shared/api'
+import { deleteIntakeBatch, errorMessage, exportSelectedInvoices, getIntakeItems, getInvoiceMonths, getInvoices, getUnfinishedIntake, updateInvoice, voidInvoice, type Invoice, type InvoiceMonth, type InvoiceSource, type IntakeBatch, type IntakeBatchFile } from '../../shared/api'
 import { formatLocalClock } from '../../shared/format'
 import { confirmLeave } from '../../shared/platform/leaveGuard'
 import { hasSeparateCameraEntry } from '../../shared/platform/filePicker'
@@ -62,6 +62,7 @@ const batchDeleting = ref(false)
 const batchDeleteError = ref('')
 const batchNotice = ref('')
 const months = ref<InvoiceMonth[]>([])
+const sources = ref<InvoiceSource[]>([])
 const activeMonth = ref('')
 const total = ref(0)
 const offset = ref(0)
@@ -101,14 +102,15 @@ const groupBusy = ref('')
 let groupQueryKey = ''
 
 // --- 「已完成」页签的排序与筛选 ----------------------------------------------
-type SortKey = 'invoice_date' | 'created_at' | 'source_name'
-const SORT_KEYS = ['invoice_date', 'created_at', 'source_name'] as const
+type SortKey = 'invoice_date' | 'created_at'
+const SORT_KEYS = ['invoice_date', 'created_at'] as const
 const SORT_LABEL: Record<SortKey, string> = {
   invoice_date: '按收据日期排序',
   created_at: '按创建时间排序',
-  source_name: '按采购商家排序',
 }
 const sortKey = ref<SortKey>('invoice_date')
+const selectedSource = ref('')
+const selectedSourceName = ref('')
 const sortMenuOpen = ref(false)
 /** 时间范围面板是否展开。范围本身存在 rangeFrom / rangeTo 里。 */
 const rangeOpen = ref(false)
@@ -134,14 +136,12 @@ let monthJumpLockUntil = 0
  * `buildMonthQuery` / 工具栏显不显示）仍读 `selected` 和 `sortKey`——那是「下一次要
  * 取什么」，本来就该当场就变。
  */
-const shown = ref<{ tab: 'pending' | 'completed'; sort: SortKey }>({ tab: 'pending', sort: 'invoice_date' })
+const shown = ref<{ tab: 'pending' | 'completed'; sort: SortKey; source: string }>({ tab: 'pending', sort: 'invoice_date', source: '' })
 
 /** 筛选和排序只在「已完成」里出现，见组件顶部第 2 条。 */
 const showFilters = computed(() => selected.value === 'completed')
 /** 连不上后端：上传入口要暗下去，不能让人拍完照才撞上失败。 */
 const offline = computed(() => state.value === 'error')
-/** 时间轴按商家分段（而不是按月）。只在「已完成」里可能为真，见 showFilters。 */
-const bySource = computed(() => shown.value.tab === 'completed' && shown.value.sort === 'source_name')
 const rangeActive = computed(() => isCalendarDay(rangeFrom.value) || isCalendarDay(rangeTo.value))
 const rangeText = computed(() => rangeLabel(
   isCalendarDay(rangeFrom.value) ? rangeFrom.value : '',
@@ -187,22 +187,14 @@ function primaryLabel(invoice: Invoice): string {
   return invoice.status === 'draft' ? '开始填表' : '继续填表'
 }
 
-/**
- * 这张单据落在时间轴的哪一段。
- *
- * 按商家排序时用服务端给的 `source_key`（规范化来源名），不用 `source_name`：
- * `Costco` 与 `COSTCO` 是同一家，照显示名分段会让它在页面上出现两次。
- */
+/** 这张单据落在时间轴的哪一段。 */
 function groupOf(invoice: Invoice): string {
-  if (bySource.value) return invoice.source_key
   const value = shown.value.tab === 'completed' && shown.value.sort === 'invoice_date'
     ? invoice.invoice_date : invoice.uploaded_at
   return value?.slice(0, 7) || 'undated'
 }
-/** 分段标题上的那一行字。商家名是数据，月份是排版，所以显示名由调用方给。 */
-function groupLabel(key: string, label?: string | null): string {
-  if (key === 'unsourced') return '来源待填'
-  if (label) return label
+/** 分段标题上的月份。 */
+function groupLabel(key: string): string {
   if (key === 'undated') return '日期待填'
   const [year, month] = key.split('-')
   return `${year} 年 ${Number(month)} 月`
@@ -223,12 +215,12 @@ const pageMonths = computed(() => {
   if (!showMonthGroups.value) {
     return items.value.length ? [{ key: 'pending', label: null, items: items.value }] : []
   }
-  const groups: { key: string; label: string | null; items: Invoice[] }[] = []
+  const groups: { key: string; items: Invoice[] }[] = []
   for (const invoice of items.value) {
     const key = groupOf(invoice)
     const last = groups[groups.length - 1]
     if (last?.key === key) last.items.push(invoice)
-    else groups.push({ key, label: bySource.value ? invoice.source_name : null, items: [invoice] })
+    else groups.push({ key, items: [invoice] })
   }
   return groups
 })
@@ -252,6 +244,7 @@ function buildSliceQuery(sliceOffset: number, sliceLimit: number): string {
   const base = `?completed=${selected.value === 'completed'}&limit=${sliceLimit}&offset=${sliceOffset}`
   if (!showFilters.value) return `${base}&order=created_at`
   return `${base}&order=${sortKey.value}` + rangeQuery(rangeFrom.value, rangeTo.value)
+    + (selectedSource.value ? `&source=${encodeURIComponent(selectedSource.value)}` : '')
 }
 
 function buildQuery(): string {
@@ -260,7 +253,8 @@ function buildQuery(): string {
 
 function buildMonthQuery(): string {
   const base = `?completed=${selected.value === 'completed'}&order=${showFilters.value ? sortKey.value : 'created_at'}`
-  return showFilters.value ? base + rangeQuery(rangeFrom.value, rangeTo.value) : base
+  return showFilters.value ? base + rangeQuery(rangeFrom.value, rangeTo.value)
+    + (selectedSource.value ? `&source=${encodeURIComponent(selectedSource.value)}` : '') : base
 }
 
 /**
@@ -276,7 +270,9 @@ async function load() {
   const sequence = ++requestSequence
   // 这一趟是按哪套口径取的。回来之后和 `items` 一起落到 `shown` 上，渲染侧才不会
   // 拿新口径去分老数据（见 `shown` 上的说明）。
-  const asked: { tab: 'pending' | 'completed'; sort: SortKey } = { tab: selected.value, sort: sortKey.value }
+  const asked: { tab: 'pending' | 'completed'; sort: SortKey; source: string } = {
+    tab: selected.value, sort: sortKey.value, source: selectedSource.value,
+  }
   if (state.value === 'ready') refreshing.value = true
   else state.value = 'loading'
   // 换了页签、排序或时间范围，分段就不是原来那几段了，缓存作废。翻页不作废：
@@ -297,6 +293,7 @@ async function load() {
     batchLimit.value = intake ? intake.limit : 20
     moreError.value = ''
     months.value = index.months
+    sources.value = index.sources
     activeMonth.value = page.items.length ? groupOf(page.items[0]!) : ''
     total.value = page.total
     state.value = 'ready'
@@ -309,6 +306,7 @@ async function load() {
     batches.value = []
     batchTotal.value = 0
     months.value = []
+    sources.value = []
     state.value = 'error'
     refreshing.value = false
   }
@@ -568,6 +566,7 @@ async function loadMoreBatches() {
 }
 
 async function jumpToMonth(month: InvoiceMonth) {
+  if (refreshing.value) return
   const pageHasMonth = pageMonths.value.some((group) => group.key === month.key)
   if (!pageHasMonth) {
     offset.value = month.offset
@@ -576,8 +575,7 @@ async function jumpToMonth(month: InvoiceMonth) {
   await nextTick()
   activeMonth.value = month.key
   monthJumpLockUntil = Date.now() + 450
-  // ⚠️ 锚点用的是本页第几段，不是组键：商家名里有空格、撇号和句点，拼进
-  // `#id` 选择器就不是一个合法选择器了，滚动会整个失效。
+  // 锚点用本页第几段；月份跨页时先按索引的 offset 取对应页。
   const index = pageMonths.value.findIndex((group) => group.key === month.key)
   if (index < 0) return
   uni.pageScrollTo({ selector: `#invoice-group-${index}`, duration: 240 })
@@ -611,6 +609,14 @@ function chooseSort(key: SortKey) {
   void load()
 }
 
+function chooseSource(key: string) {
+  if (selectedSource.value === key) return
+  selectedSourceName.value = sources.value.find((source) => source.key === key)?.name || ''
+  selectedSource.value = key
+  offset.value = 0
+  void load()
+}
+
 function toggleRangePanel() {
   rangeOpen.value = !rangeOpen.value
   sortMenuOpen.value = false
@@ -634,6 +640,15 @@ function clearRange() {
   void load()
 }
 
+function clearCompletedFilters() {
+  rangeFrom.value = ''
+  rangeTo.value = ''
+  selectedSource.value = ''
+  selectedSourceName.value = ''
+  offset.value = 0
+  void load()
+}
+
 function showCompleted() {
   selected.value = 'completed'
   offset.value = 0
@@ -650,6 +665,8 @@ async function beginExport(format: 'csv' | 'xlsx') {
   offset.value = 0
   rangeFrom.value = ''
   rangeTo.value = ''
+  selectedSource.value = ''
+  selectedSourceName.value = ''
   rangeOpen.value = false
   sortMenuOpen.value = false
   void load()
@@ -667,7 +684,7 @@ function groupAllPicked(key: string): boolean {
 function groupPickLabel(key: string): string {
   if (groupBusy.value === key) return '正在选…'
   if (groupAllPicked(key)) return '取消全选'
-  return bySource.value ? '全选这一家' : '全选本月'
+  return '全选本月'
 }
 
 /**
@@ -678,7 +695,7 @@ function groupPickLabel(key: string): string {
  * 服务端单页上限 100，所以超过就分几次取。
  */
 async function toggleGroup(key: string) {
-  if (!exportMode.value || selected.value !== 'completed' || groupBusy.value) return
+  if (!exportMode.value || selected.value !== 'completed' || groupBusy.value || refreshing.value) return
   exportError.value = ''
   if (groupAllPicked(key)) {
     const drop = new Set(groupIds.value[key])
@@ -911,6 +928,19 @@ defineExpose({ refresh: load, showCompleted })
       <text class="muted range-note">按单据上的采购日期筛，不是录入时间。留空一端表示那一端不限。</text>
     </view>
 
+    <view v-if="showFilters && shown.tab === 'completed' && (sources.length || selectedSource)" class="source-filter" role="group" aria-label="按供应商筛选单据">
+      <text class="source-filter-title">供应商</text>
+      <view class="source-tags">
+        <button class="source-tag" :class="{ active: shown.source === '' }" :aria-pressed="shown.source === ''" @click="chooseSource('')">全部供应商</button>
+        <button v-for="source in sources" :key="source.key" class="source-tag"
+          :class="{ active: shown.source === source.key }" :aria-pressed="shown.source === source.key"
+          @click="chooseSource(source.key)">{{ source.name }}</button>
+        <button v-if="selectedSource && !sources.some((source) => source.key === selectedSource)"
+          class="source-tag" :class="{ active: shown.source === selectedSource }"
+          :aria-pressed="shown.source === selectedSource" @click="chooseSource(selectedSource)">{{ selectedSourceName }}</button>
+      </view>
+    </view>
+
     <view v-if="batchNotice" class="ui-card batch-notice" role="status" aria-live="polite">
       <text>{{ batchNotice }}</text>
       <button class="ui-button secondary small" @click="batchNotice = ''">知道了</button>
@@ -997,17 +1027,17 @@ defineExpose({ refresh: load, showCompleted })
       <button class="ui-button secondary" @click="load">重试</button>
     </view>
     <view v-else-if="items.length === 0 && (selected === 'completed' || !batches.length)" class="state-card" role="status">
-      <text v-if="showFilters && rangeActive">{{ rangeText }}没有已完成单据。</text>
+      <text v-if="showFilters && (rangeActive || selectedSource)">{{ rangeActive ? rangeText : '' }}{{ selectedSource ? `${selectedSourceName}没有已完成单据。` : '没有已完成单据。' }}</text>
       <!-- 空状态不再摆第二个绿色大按钮：右上角那个就是同一个动作（DESIGN.md
            「每个区域只放一个账本绿的主按钮」）。这里改成告诉第一次用的人这页是干嘛的。 -->
       <text v-else class="state-title">{{ selected === 'pending' ? '这里还没有要处理的单据。' : '暂无已完成单据' }}</text>
       <text v-if="selected === 'pending' && !(showFilters && rangeActive)" class="muted state-text">拍一张进货单的照片，系统先读一遍，读不准的地方会标出来让你核对。</text>
-      <button v-if="showFilters && rangeActive" class="ui-button secondary" @click="clearRange">看全部</button>
+      <button v-if="showFilters && (rangeActive || selectedSource)" class="ui-button secondary" @click="clearCompletedFilters">看全部</button>
       <text v-else-if="selected === 'completed'" class="muted">填完并入库的单据会显示在这里。</text>
     </view>
-    <view v-else-if="items.length" class="month-layout" :class="{ 'has-month-rail': showMonthRail }" :aria-label="bySource ? '按采购商家排列的单据' : '单据'">
+    <view v-else-if="items.length" class="month-layout" :class="{ 'has-month-rail': showMonthRail }" aria-label="单据">
       <view class="month-stream">
-      <!-- ⚠️ key 带上序号：分段的 key 是月份（或商家），口径和数据一旦错开就可能
+      <!-- ⚠️ key 带上序号：分段的 key 是月份，口径和数据一旦错开就可能
            重复，而重复 key 会让 Vue 留下回收不掉的旧节点（见 `shown`）。根因已经
            在 `shown` 那里修掉，这一层是兜底，让同样的错不再变成「17 张单据画成
            29 张」。 -->
@@ -1017,11 +1047,11 @@ defineExpose({ refresh: load, showCompleted })
         <view class="month-heading">
           <!-- 待处理只有一段，标题直接报「还剩多少」——老板想知道的就是这个数，
                而页签上没地方放第二个数（U05 的教训：两个数一旦并排就会对不上）。 -->
-          <text>{{ showMonthGroups ? groupLabel(group.key, group.label) : `没填完的单据 · ${total}` }}</text>
+          <text>{{ showMonthGroups ? groupLabel(group.key) : `没填完的单据 · ${total}` }}</text>
           <button v-if="exportMode && selected === 'completed'" class="ui-button secondary group-pick"
-            :disabled="groupBusy !== '' || exporting"
+            :disabled="groupBusy !== '' || exporting || refreshing"
             :aria-pressed="groupAllPicked(group.key) ? 'true' : 'false'"
-            :aria-label="`${groupAllPicked(group.key) ? '取消全选' : '全选'} ${groupLabel(group.key, group.label)} 的全部已完成单据`"
+            :aria-label="`${groupAllPicked(group.key) ? '取消全选' : '全选'} ${groupLabel(group.key)} 的全部已完成单据`"
             @click="toggleGroup(group.key)">{{ groupPickLabel(group.key) }}</button>
           <view aria-hidden="true"></view>
         </view>
@@ -1081,11 +1111,11 @@ defineExpose({ refresh: load, showCompleted })
         </view>
       </view>
       </view>
-      <view v-if="showMonthRail" class="month-rail" role="navigation" :aria-label="bySource ? '采购商家时间轴' : '月份时间轴'">
+      <view v-if="showMonthRail" class="month-rail" role="navigation" aria-label="月份时间轴">
         <button v-for="month in months" :key="month.key" class="month-tick"
-          :class="{ active: activeMonth === month.key }" :aria-label="`跳到 ${groupLabel(month.key, month.label)}，${month.count} 张单据`"
-          :aria-current="activeMonth === month.key ? 'location' : undefined" :title="`${groupLabel(month.key, month.label)} · ${month.count} 张`"
-          @click="jumpToMonth(month)"><text class="tick-line" aria-hidden="true"></text><text class="tick-label">{{ groupLabel(month.key, month.label) }}</text></button>
+          :class="{ active: activeMonth === month.key }" :disabled="refreshing" :aria-label="`跳到 ${groupLabel(month.key)}，${month.count} 张单据`"
+          :aria-current="activeMonth === month.key ? 'location' : undefined" :title="`${groupLabel(month.key)} · ${month.count} 张`"
+          @click="jumpToMonth(month)"><text class="tick-line" aria-hidden="true"></text><text class="tick-label">{{ groupLabel(month.key) }}</text></button>
       </view>
     </view>
     <!-- 只有一页就不摆那两个永远按不动的按钮（原来 3 张单据也会显示「上一页 /
@@ -1200,6 +1230,14 @@ defineExpose({ refresh: load, showCompleted })
 .range-panel { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; padding: 14px 16px; border: 1px solid var(--line); border-radius: 9px; background: #fafbfa; }
 .range-panel .small { min-height: 44px; padding: 10px 16px; font-size: 15px; }
 .range-note { flex-basis: 100%; font-size: 14px; }
+.source-filter { display: flex; flex-direction: column; gap: 8px; }
+.source-filter-title { color: var(--ink); font-size: 16px; font-weight: 700; }
+/* 供应商随可用宽度换行；手机上也不产生整页横向滚动。 */
+.source-tags { display: flex; flex-wrap: wrap; gap: 8px; min-width: 0; }
+.source-tag { max-width: 100%; min-height: 44px; margin: 0; padding: 9px 14px; border: 1px solid var(--line); border-radius: 999px; background: #fff; color: var(--ink); font-size: 14px; line-height: 1.4; overflow-wrap: anywhere; cursor: pointer; }
+.source-tag::after { border: 0; }
+.source-tag.active { border-color: var(--green); background: #eef5ef; color: var(--green); font-weight: 700; }
+.source-tag:focus-visible { outline: 3px solid var(--focus); outline-offset: 2px; }
 
 .state-card { min-height: 140px; display: flex; align-items: center; justify-content: center; flex-direction: column; gap: 12px; padding: 24px; border: 1px dashed var(--line); border-radius: 9px; text-align: center; }
 .state-title { color: var(--ink); font-size: 18px; font-weight: 700; line-height: 1.4; }
@@ -1228,11 +1266,7 @@ defineExpose({ refresh: load, showCompleted })
 .month-tick { display: flex; align-items: center; justify-content: flex-end; gap: 7px; width: 100%; min-height: 44px; margin: 0; padding: 4px 0; border: 0; background: transparent; color: var(--muted); cursor: pointer; }
 .month-tick::after { border: 0; }
 .tick-line { flex: none; display: block; width: 18px; height: 3px; border-radius: 3px; background: var(--muted); transition: width .15s ease, background .15s ease; }
-/* 商家名比「2026 年 11 月」长得多，所以这里要截断：轨道只有 115px 宽，
-   让它溢出会把名字糊到右边的单据卡上。完整名字留在 title 里。
-   ⚠️ 必须 `text-align: left`：靠右对齐时被切掉的是**开头**，于是
-   `FNG YUAN MEAT` 显示成「NG YUAN …」——省略号在尾巴上，第一个字母却没了。
-   认一家店靠的是前几个字，所以宁可丢尾巴。 */
+/* 月份标签只在当前刻度和悬停时出现，完整文字留在 title 里。 */
 .tick-label { order: -1; min-width: 0; overflow: hidden; visibility: hidden; white-space: nowrap; text-overflow: ellipsis; text-align: left; font-size: 14px; }
 .month-tick.active { color: var(--green); }
 .month-tick.active .tick-line, .month-tick:hover .tick-line, .month-tick:focus-visible .tick-line { width: 34px; background: var(--green); }

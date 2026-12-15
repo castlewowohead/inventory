@@ -46,13 +46,11 @@ export const mergeFoodItems = (targetId: number, sourceIds: number[]) =>
   apiRequest<MergePlan>(`/api/food-items/${targetId}/merge`, { method: 'POST', data: { source_ids: sourceIds } })
 export const getInvoices = (query = '') =>
   apiRequest<Page<Invoice>>(`/api/invoices${query}`)
-/**
- * 时间轴上的一段。按日期排序时一段是一个月，按采购商家排序时是一家商家——
- * `label` 只有后一种有值，月份标签由页面按 `key` 排版。
- */
+/** 时间轴上的一段；`offset` / `count` 与相同筛选条件的列表一致。 */
 export interface InvoiceMonth { key: string; offset: number; count: number; label: string | null }
+export interface InvoiceSource { key: string; name: string }
 export const getInvoiceMonths = (query = '') =>
-  apiRequest<{ months: InvoiceMonth[] }>(`/api/invoices/months${query}`)
+  apiRequest<{ months: InvoiceMonth[]; sources: InvoiceSource[] }>(`/api/invoices/months${query}`)
 export const getInvoice = (id: number) =>
   apiRequest<Invoice>(`/api/invoices/${id}`)
 export const getPurchase = (id: number) =>

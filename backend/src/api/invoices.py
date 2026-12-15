@@ -209,11 +209,17 @@ def search_invoices() -> tuple[Response, int]:
 def invoice_months() -> tuple[Response, int]:
     months = service().invoice_months(
         completed=query_bool(request.args, "completed"),
+        source=query_text(request.args, "source"),
         date_from=query_text(request.args, "date_from"),
         date_to=query_text(request.args, "date_to"),
         order=query_text(request.args, "order") or ORDER_BY_CREATED_AT,
     )
-    return jsonify({"months": months}), 200
+    sources = service().invoice_sources(
+        completed=query_bool(request.args, "completed"),
+        date_from=query_text(request.args, "date_from"),
+        date_to=query_text(request.args, "date_to"),
+    )
+    return jsonify({"months": months, "sources": sources}), 200
 
 
 @invoices_bp.get("/invoices/match")

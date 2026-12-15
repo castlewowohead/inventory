@@ -247,7 +247,7 @@ GET /health  ->  200   {"status": "ok", "app_env": "development", "version": "0.
 | --- | --- | --- |
 | POST | `/api/invoices` | 上传并建草稿（**multipart**，字段 `files` 可重复；`recognize=false` 只存不识别） |
 | GET | `/api/invoices` | 列表。`completed=false` 就是待办清单；另有 `source` / `date_from` / `date_to` / `order`（`created_at` 默认 / `invoice_date` / `source_name`）/ `include_voided` / `limit` / `offset` |
-| GET | `/api/invoices/months` | 时间轴索引：每组 `key` / `offset` / `count` / `label`，与列表排序分页一致，不读原件与明细 |
+| GET | `/api/invoices/months` | 时间轴索引：接受 `completed` / `source` / `date_from` / `date_to` / `order`；`source` 与单据列表同样规范化匹配。响应的 `months` 每组含 `key` / `offset` / `count` / `label`，与同筛选、同排序的列表分页一致；`sources` 是当前日期范围内的供应商标签（规范化 `key` 和显示 `name`），不受当前 `source` 限制。不读原件与明细 |
 | GET | `/api/invoices/<id>` | 详情：文件、行、每个待确认行的匹配候选、对账结果、可能重复的单据、`intake_sources` |
 | PATCH | `/api/invoices/<id>` | 改单据头（来源、单号、日期、币种、总额，全部可空）。⚠️ 整理批次来的草稿改日期/商家会 409，要走 5.6 的 `classification` |
 | DELETE | `/api/invoices/<id>` | **删整单**：有已确认行时必须带 `{"confirmed_line_ids":[...]}` 且与服务端当前集合完全一致，否则 409。成功时同一事务作废这些采购记录（保留修改日志）、作废单据、删除原件 |

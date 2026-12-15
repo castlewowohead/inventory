@@ -185,7 +185,7 @@ class InvoiceRepository:
 
     def month_index(
         self, *, completed: bool | None, date_from: date | None,
-        date_to: date | None, order: str,
+        date_to: date | None, order: str, source_normalized: str | None = None,
     ) -> list[dict[str, int | str | None]]:
         """Group boundaries in the same order and filter as the paged list.
 
@@ -207,6 +207,8 @@ class InvoiceRepository:
             conditions.append(Invoice.invoice_date >= date_from)
         if date_to is not None:
             conditions.append(Invoice.invoice_date <= date_to)
+        if source_normalized is not None:
+            conditions.append(Invoice.source_name_normalized == source_normalized)
         rows = self._session.execute(
             select(
                 Invoice.invoice_date, Invoice.created_at,
@@ -232,6 +234,31 @@ class InvoiceRepository:
                     {"key": key, "offset": offset, "count": 1, "label": label}
                 )
         return groups
+
+    def source_index(
+        self, *, completed: bool | None, date_from: date | None,
+        date_to: date | None,
+    ) -> list[dict[str, str]]:
+        """Supplier tags for the current date range, independent of the active tag."""
+        conditions = [Invoice.voided_at.is_(None)]
+        if completed is True:
+            conditions.append(Invoice.completed_at.is_not(None))
+        elif completed is False:
+            conditions.append(Invoice.completed_at.is_(None))
+        if date_from is not None:
+            conditions.append(Invoice.invoice_date >= date_from)
+        if date_to is not None:
+            conditions.append(Invoice.invoice_date <= date_to)
+        rows = self._session.execute(
+            select(Invoice.source_name_normalized, Invoice.source_name)
+            .where(*conditions, Invoice.source_name_normalized.is_not(None))
+            .order_by(Invoice.source_name_normalized, Invoice.id)
+        )
+        names: dict[str, str] = {}
+        for key, name in rows:
+            if key and name and key not in names:
+                names[key] = name
+        return [{"key": key, "name": name} for key, name in names.items()]
 
     def add(self, invoice: Invoice) -> Invoice:
         self._session.add(invoice)

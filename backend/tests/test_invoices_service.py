@@ -1950,8 +1950,9 @@ def test_month_index_matches_completed_list_order_and_range(
 ) -> None:
     first = draft(invoice_service)
     second = invoice_service.create_invoice([upload(content=OTHER_PHOTO, name="b.png")])
-    for invoice, day in ((first, "2026-05-22"), (second, "2026-06-03")):
-        invoice_service.update_invoice(invoice.id, invoice_date=day)
+    for invoice, day, source in ((first, "2026-05-22", "Costco"),
+                                 (second, "2026-06-03", "Restaurant Depot")):
+        invoice_service.update_invoice(invoice.id, invoice_date=day, source_name=source)
         invoice_service.update_line(
             invoice.id, invoice.lines[1].id, status="skipped", skip_reason="不采购"
         )
@@ -1971,6 +1972,17 @@ def test_month_index_matches_completed_list_order_and_range(
     assert invoice_service.invoice_months(
         completed=True, order="invoice_date", date_from="2026-06-01"
     ) == [{"key": "2026-06", "offset": 0, "count": 1, "label": None}]
+    assert invoice_service.invoice_sources(completed=True) == [
+        {"key": "costco", "name": "Costco"},
+        {"key": "restaurant depot", "name": "Restaurant Depot"},
+    ]
+    assert invoice_service.invoice_months(
+        completed=True, order="invoice_date", source="COSTCO"
+    ) == [{"key": "2026-05", "offset": 0, "count": 1, "label": None}]
+    assert invoice_service.invoice_months(
+        completed=True, order="invoice_date", source="COSTCO",
+        date_from="2026-06-01",
+    ) == []
 
 
 def test_source_order_groups_by_merchant_with_the_latest_purchase_first(
@@ -2010,6 +2022,10 @@ def test_source_order_groups_by_merchant_with_the_latest_purchase_first(
         {"key": "restaurant depot", "offset": 1, "count": 1,
          "label": "Restaurant Depot"},
         {"key": "costco", "offset": 2, "count": 2, "label": "COSTCO"},
+    ]
+    assert invoice_service.invoice_sources() == [
+        {"key": "costco", "name": "Costco"},
+        {"key": "restaurant depot", "name": "Restaurant Depot"},
     ]
 
 
