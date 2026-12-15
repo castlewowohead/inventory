@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onUnmounted, ref, watch } from 'vue'
-import { errorMessage, getIntakeItemOriginal, getInvoiceFileContent, getPurchase, reopenInvoice, updateInvoice, type Invoice, type InvoiceLine, type Purchase } from '../../shared/api'
+import { errorMessage, getIntakeItemOriginal, getInvoiceFileContent, getPurchase, reopenInvoice, updateInvoice, voidInvoice, type Invoice, type InvoiceLine, type Purchase } from '../../shared/api'
 import { downloadAttachment } from '../../shared/platform/download'
 import OriginalDocumentViewer from './OriginalDocumentViewer.vue'
 
@@ -17,6 +17,8 @@ const currencySaving = ref(false)
 const currencyError = ref('')
 const reopening = ref(false)
 const reopenError = ref('')
+const deleting = ref(false)
+const deleteError = ref('')
 let requestSequence = 0
 onUnmounted(() => { requestSequence += 1 })
 
@@ -148,6 +150,52 @@ async function reopenForEditing() {
     reopening.value = false
   }
 }
+
+/**
+ * 删掉这张已经入库的单据（2026-12-15 用户拍板，从单据库的卡片搬到这里）。
+ *
+ * ⚠️ 这个动作走的是 `voidInvoice`：**作废已入库的采购记录、连原件一起删**。在卡片
+ * 上它和「重命名」并排蹲在同一行灰色小字里，读起来像「把这张卡片收掉」；摆在回执
+ * 末尾，人是先看完上面那份采购明细才看见它的——要作废的就是那几行。
+ *
+ * 两道确认框照旧（措辞与单据库那条路一字不差，同一个动作不该有两种说法）：第一道
+ * 说原件会一起删掉，第二道单说已入库的那几行。删完回到进来的地方，列表顺带重取。
+ */
+async function removeInvoice() {
+  if (deleting.value || reopening.value || currencySaving.value) return
+  const name = props.invoice.source_name
+    ? `${props.invoice.source_name}${props.invoice.invoice_date ? `（${props.invoice.invoice_date}）` : ''}`
+    : (props.invoice.invoice_date ? `${props.invoice.invoice_date} 这张单据` : '这张单据')
+  const agreed = await new Promise<boolean>((resolve) => uni.showModal({
+    title: '删除这张单据',
+    content: `${name}会连同上传的原件一起删掉。同一个文件之后可以重新上传。`,
+    confirmText: '删除', cancelText: '取消',
+    confirmColor: '#9a3b2f',
+    success: (result) => resolve(Boolean(result.confirm)), fail: () => resolve(false)
+  }))
+  if (!agreed) return
+  const bookedIds = confirmed.value.map((line) => line.id)
+  if (bookedIds.length) {
+    const agreedBooked = await new Promise<boolean>((resolve) => uni.showModal({
+      title: '这张单据有已入库的行',
+      content: `这张单据有 ${bookedIds.length} 行已经入库。删掉之后，这些采购记录会作废，不再计入价格统计；原件也会一起删掉。`,
+      confirmText: '仍要删除', cancelText: '保留单据',
+      confirmColor: '#9a3b2f',
+      success: (result) => resolve(Boolean(result.confirm)), fail: () => resolve(false)
+    }))
+    if (!agreedBooked) return
+  }
+  deleting.value = true
+  deleteError.value = ''
+  try {
+    await voidInvoice(props.invoice.id, bookedIds.length ? bookedIds : undefined)
+    emit('back')
+  } catch (error) {
+    deleteError.value = errorMessage(error)
+  } finally {
+    deleting.value = false
+  }
+}
 </script>
 
 <template>
@@ -248,6 +296,17 @@ async function reopenForEditing() {
       </view>
     </view>
 
+    <!-- ⚠️ 删除摆在回执**外面、最末尾**（2026-12-15 用户拍板，从单据库的卡片搬过来）：
+         人是先看完上面那份采购明细才走到这里的，要作废的就是那几行。它不是回执的一
+         部分，所以在卡片之外另起一块，不占回执里任何版面。 -->
+    <view class="receipt-danger">
+      <text class="danger-note">
+        删掉这张单据，上传的原件会一起删掉，删了找不回来。<text v-if="confirmed.length">这张单据有 {{ confirmed.length }} 行已经入库，这些采购记录会作废，不再计入价格统计。</text>要改供应商、日期或金额，用上面的「修改」，不用删。
+      </text>
+      <button class="danger-button" :aria-label="`删除这张单据：${invoice.source_name || '采购来源待填'}${invoice.invoice_date ? ` ${invoice.invoice_date}` : ''}`"
+        :disabled="deleting || reopening || currencySaving" @click="removeInvoice">{{ deleting ? '删除中…' : '删除这张单据' }}</button>
+      <text v-if="deleteError" class="load-error" role="alert">{{ deleteError }}</text>
+    </view>
   </view>
 </template>
 
@@ -314,6 +373,16 @@ async function reopenForEditing() {
 .footer-label { color: var(--muted); font-size: 14px; }
 .footer-value { font-size: 23px; font-weight: 700; }
 .completed-date { margin-left: auto; color: var(--muted); font-size: 14px; }
+/* 回执之外的末尾那一块：不吃 `.receipt` 的内边距，也不占回执里的版面。 */
+.receipt-danger { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; padding: 2px 2px 10px; }
+.danger-note { max-width: 68ch; color: var(--muted); font-size: 15px; line-height: 1.6; }
+/* 这一块里只有它一个按钮，而这一页上的动作（「修改」「币种 · 修改」「展开原件」）
+   都是文字按钮，所以按 DESIGN.md「轻重跟着邻居走」用**红字**，不用红底实心——
+   一张只读的回执上，最重的东西不该是「删除」。 */
+.danger-button { width: auto; min-height: 44px; margin: 0; padding: 10px 14px 10px 0; border: 0; background: transparent; color: var(--error); font-size: 16px; font-weight: 700; text-align: left; cursor: pointer; }
+.danger-button::after { border: 0; }
+.danger-button:disabled { opacity: .54; cursor: not-allowed; }
+.receipt-danger .load-error { margin: 0; }
 @media (max-width: 700px) {
   .receipt-header { flex-direction: column; gap: 20px; padding: 22px 20px; }
   .total-block { align-items: flex-start; text-align: left; }

@@ -1054,12 +1054,23 @@ defineExpose({ refresh: load, showCompleted })
           <!-- ⚠️ 一张卡只有一个绿色主按钮（DESIGN.md），而且它说清了点下去要干嘛。
                原来三个按钮一样大一样轻、挨在一起，其中一个还是不可恢复的删除——
                对 45 岁上下、手不一定稳的使用者，这是整页最容易出事的一处。
-               现在：主按钮独占一行，重命名和删除退到下一行，删除推到最右边。 -->
+               现在：主按钮独占一行，重命名和删除退到下一行，删除推到最右边。
+
+               ⚠️ **已入库的那张只剩主按钮**（2026-12-15 用户拍板）：
+               · 「重命名」改的是 `source_name`，**不改已入库的采购记录**（原来就得在
+                 输入框下面写一句小字说这件事）。改完列表上写着一个供应商、价格历史
+                 里是另一个——这正是「不出错账」要防的那种对不上。真要改供应商，
+                 回执页上有「修改」那条正路。
+               · 「删除」走的是 `voidInvoice`：作废已入库的采购记录、连原件一起删。
+                 它不该和「重命名」并排蹲在同一行灰色小字里，读起来像「把这张卡片
+                 收掉」。这个动作搬到了回执页的末尾——人先看完采购明细，才看得见
+                 自己要作废的是什么（`CompletedInvoiceView.vue`）。
+               两个函数都留着，「待处理」那些卡片照旧用。 -->
           <view v-else class="icon-actions">
             <!-- 缩略图退出 Tab 顺序之后，这个按钮就是这张卡唯一的落点，所以它要
                  自己说清是哪一张单据。 -->
             <button class="card-primary" :aria-label="`${primaryLabel(invoice)}：${invoice.source_name || '供应商待填'}${invoice.invoice_date ? ` ${invoice.invoice_date}` : ''}`" @click="emit('open', invoice.id)">{{ primaryLabel(invoice) }}</button>
-            <view class="card-minor">
+            <view v-if="invoice.status !== 'completed'" class="card-minor">
               <button class="card-link" :aria-label="`重命名：${invoice.source_name || '供应商待填'}`" @click="startRename(invoice)">重命名</button>
               <button class="card-danger" :aria-label="`删除：${invoice.source_name || '供应商待填'}`" :disabled="deletingId === invoice.id" @click="removeInvoice(invoice)">{{ deletingId === invoice.id ? '删除中…' : '删除' }}</button>
             </view>
