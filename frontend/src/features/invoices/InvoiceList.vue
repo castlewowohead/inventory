@@ -117,12 +117,31 @@ const rangeTo = ref('')
 let requestSequence = 0
 let monthJumpLockUntil = 0
 
+/**
+ * **现在画在页面上的这批卡片是按哪套口径取回来的**，跟着 `items` 一起换
+ * （2026-12-15 修）。
+ *
+ * ⚠️ 分段口径必须跟着**数据**走，不能跟着页签走。`selected` 是点下去那一刻就翻的，
+ * 而 `items` 要等请求回来才换，中间这一段时间里页面上还是上一批卡片——拿「已完成」
+ * 的口径（按采购日期分月）去分「待处理」那批（按录入时间排序）的卡片，同一个月份
+ * 会在列表里出现好几段，`pageMonths` 只跟**相邻**的那一段合并，于是 `v-for` 拿到
+ * 重复的 `key`。Vue 带着重复 key 打补丁会留下再也回收不掉的旧节点：实测点一次
+ * 「已完成」，17 张单据画成 29 张（6 月那一段出现三次），来回切几次变成 41 张，
+ * 控制台一路 `Duplicate keys found during update`。一个记账工具把 17 张显示成 29 张，
+ * 比任何排版问题都严重。
+ *
+ * 所以渲染侧（分段、时间轴、全选按钮上的字）一律读这里，**查询侧**（`buildQuery` /
+ * `buildMonthQuery` / 工具栏显不显示）仍读 `selected` 和 `sortKey`——那是「下一次要
+ * 取什么」，本来就该当场就变。
+ */
+const shown = ref<{ tab: 'pending' | 'completed'; sort: SortKey }>({ tab: 'pending', sort: 'invoice_date' })
+
 /** 筛选和排序只在「已完成」里出现，见组件顶部第 2 条。 */
 const showFilters = computed(() => selected.value === 'completed')
 /** 连不上后端：上传入口要暗下去，不能让人拍完照才撞上失败。 */
 const offline = computed(() => state.value === 'error')
 /** 时间轴按商家分段（而不是按月）。只在「已完成」里可能为真，见 showFilters。 */
-const bySource = computed(() => showFilters.value && sortKey.value === 'source_name')
+const bySource = computed(() => shown.value.tab === 'completed' && shown.value.sort === 'source_name')
 const rangeActive = computed(() => isCalendarDay(rangeFrom.value) || isCalendarDay(rangeTo.value))
 const rangeText = computed(() => rangeLabel(
   isCalendarDay(rangeFrom.value) ? rangeFrom.value : '',
@@ -176,7 +195,7 @@ function primaryLabel(invoice: Invoice): string {
  */
 function groupOf(invoice: Invoice): string {
   if (bySource.value) return invoice.source_key
-  const value = selected.value === 'completed' && sortKey.value === 'invoice_date'
+  const value = shown.value.tab === 'completed' && shown.value.sort === 'invoice_date'
     ? invoice.invoice_date : invoice.uploaded_at
   return value?.slice(0, 7) || 'undated'
 }
@@ -197,7 +216,7 @@ function groupLabel(key: string, label?: string | null): string {
  * 分组和自己显示的日期对不上，员工只会以为系统算错了。待处理是待办清单，本来也
  * 不需要按月翻——它改成一个区，标题直接报还剩多少。
  */
-const showMonthGroups = computed(() => selected.value === 'completed')
+const showMonthGroups = computed(() => shown.value.tab === 'completed')
 /** 右侧时间轴跟着分段走：待处理只有一段，一根孤零零的刻度白占一条版面。 */
 const showMonthRail = computed(() => showMonthGroups.value && months.value.length > 0)
 const pageMonths = computed(() => {
@@ -255,6 +274,9 @@ function buildMonthQuery(): string {
  */
 async function load() {
   const sequence = ++requestSequence
+  // 这一趟是按哪套口径取的。回来之后和 `items` 一起落到 `shown` 上，渲染侧才不会
+  // 拿新口径去分老数据（见 `shown` 上的说明）。
+  const asked: { tab: 'pending' | 'completed'; sort: SortKey } = { tab: selected.value, sort: sortKey.value }
   if (state.value === 'ready') refreshing.value = true
   else state.value = 'loading'
   // 换了页签、排序或时间范围，分段就不是原来那几段了，缓存作废。翻页不作废：
@@ -267,6 +289,8 @@ async function load() {
       selected.value === 'pending' ? getUnfinishedIntake() : Promise.resolve(null),
     ])
     if (sequence !== requestSequence) return
+    // ⚠️ 口径先于数据落下：`activeMonth` 下面就要用 `groupOf`，它读的是 `shown`。
+    shown.value = asked
     items.value = page.items
     batches.value = intake ? intake.batches : []
     batchTotal.value = intake ? intake.batch_total : 0
@@ -280,6 +304,7 @@ async function load() {
     loadBatchPreviews()
   } catch (error) {
     if (sequence !== requestSequence) return
+    shown.value = asked
     items.value = []
     batches.value = []
     batchTotal.value = 0
@@ -982,7 +1007,11 @@ defineExpose({ refresh: load, showCompleted })
     </view>
     <view v-else-if="items.length" class="month-layout" :class="{ 'has-month-rail': showMonthRail }" :aria-label="bySource ? '按采购商家排列的单据' : '单据'">
       <view class="month-stream">
-      <view v-for="(group, index) in pageMonths" :id="`invoice-group-${index}`" :key="group.key" class="month-section" :data-month-key="group.key">
+      <!-- ⚠️ key 带上序号：分段的 key 是月份（或商家），口径和数据一旦错开就可能
+           重复，而重复 key 会让 Vue 留下回收不掉的旧节点（见 `shown`）。根因已经
+           在 `shown` 那里修掉，这一层是兜底，让同样的错不再变成「17 张单据画成
+           29 张」。 -->
+      <view v-for="(group, index) in pageMonths" :id="`invoice-group-${index}`" :key="`${group.key}#${index}`" class="month-section" :data-month-key="group.key">
         <!-- 分段标题旁的「全选」：勾的是**整段**，不只是这一页（2026-12-02 反馈）。
              只在导出勾选中、而且在「已完成」里出现——待处理的单据本来就不能导出。 -->
         <view class="month-heading">
