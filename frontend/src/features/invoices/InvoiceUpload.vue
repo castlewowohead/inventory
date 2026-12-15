@@ -215,7 +215,7 @@ onMounted(() => {
         <view class="row-actions">
           <button class="ui-button ghost" :disabled="running || index === 0 || item.state === 'done'" @click="move(item.key, -1)">上移</button>
           <button class="ui-button ghost" :disabled="running || index === items.length - 1 || item.state === 'done'" @click="move(item.key, 1)">下移</button>
-          <button class="ui-button ghost" :disabled="running || item.state === 'done'" @click="remove(item.key)">移除</button>
+          <button class="ui-button ghost" :disabled="running || item.state === 'done'" :aria-label="`不传 ${item.file.name}`" @click="remove(item.key)">不传这份</button>
         </view>
       </view>
       <text class="muted hint">传上去的顺序就是单据的页序，传之前可以调。</text>

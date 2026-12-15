@@ -206,7 +206,7 @@ function fileLine(file: IntakeBatchFile): string {
   const unit = ['csv', 'xlsx'].includes(extensionOf(file.original_name)) ? '行' : '页'
   const state = file.status === 'pending' ? '正在读'
     : file.status === 'ready' ? `读出 ${file.item_count ?? 0} ${unit}`
-      : file.status === 'failed' ? '没读出来' : '已移除'
+      : file.status === 'failed' ? '没读出来' : '已删除'
   return `${formatBytes(file.size)} · ${state} · ${formatLocalClock(file.created_at)} 传的`
 }
 async function process(retryFailed = false) {
@@ -302,12 +302,12 @@ function remove(key: number) { if (!running.value && tableKey.value === null) qu
  * ⚠️ Since 2026-11-24 removing is a real delete (section 16): the pages and whatever
  * was classified on them go with the file, and re-uploading it starts from scratch.
  * The dialog still says so in as many words, and the confirm button there is still
- * red-filled. 2026-12-15 用户拍板：**行上那个「移除」降成红色文字按钮**——八份文件
+ * red-filled. 2026-12-15 用户拍板：**行上那个「删除」降成红色文字按钮**——八份文件
  * 八个红块会让整页最重的视觉变成「删」，而该喊话的是按下去之前那一刻。
  */
 function blockedReason(file: IntakeBatchFile): string {
   if (!file.handed_off_item_count) return ''
-  return `这份文件有 ${file.handed_off_item_count} 页已经开始填表或者已经入库。要先在整理页撤回填表，才能移除。`
+  return `这份文件有 ${file.handed_off_item_count} 页已经开始填表或者已经入库。要先在整理页撤回填表，才能删除。`
 }
 function startRemove(file: IntakeBatchFile) {
   if (!canUpload.value || blockedReason(file)) return
@@ -325,8 +325,8 @@ async function confirmRemove() {
       && item.file.name === file.original_name && item.file.size === file.size))
     askRemove.value = null
     notice.value = result.removed_item_count
-      ? `已经移除 ${file.original_name}，它读出的 ${result.removed_item_count} 页和做过的日期、供应商分组一起删掉了。重新传会当作全新的一份。`
-      : `已经移除 ${file.original_name}。重新传会当作全新的一份。`
+      ? `已经删掉 ${file.original_name}，它读出的 ${result.removed_item_count} 页和做过的日期、供应商分组一起没了。重新传会当作全新的一份。`
+      : `已经删掉 ${file.original_name}。重新传会当作全新的一份。`
     await refresh()
   } catch (reason) {
     // Stays in the dialog: the person's finger is here, and the top of the card is not.
@@ -437,7 +437,8 @@ onUnmounted(() => {
         <text class="muted">拍几张进货单，或者把手里的文件选进来，它们会凑成一次上传任务。</text>
       </view>
       <template v-else-if="batch">
-        <text v-if="!canUpload" class="muted">这个上传任务已经做完了，文件还能看。要再传就新开一次。</text>
+        <text v-if="batch.status === 'discarded'" class="muted">这个上传任务已经删掉了，只能看，不能再改。</text>
+        <text v-else-if="!canUpload" class="muted">这个上传任务已经传完了，不再收新文件。里面的内容还能接着整理。</text>
         <text class="muted">可以传照片、PDF 和表格文件，单个不超过 20 MB。</text>
         <button v-if="batch.files.some(file => file.status === 'pending' || file.status === 'failed')" class="ui-button secondary self-start" :disabled="processing" @click="process(true)">重新读一次</button>
         <view v-if="batch.files.length" class="files saved">
@@ -458,10 +459,10 @@ onUnmounted(() => {
               <text v-if="blockedReason(file)" class="muted">{{ blockedReason(file) }}</text>
             </view>
             <view class="row-actions">
-              <!-- 传错了的文件在这里撤下来。暗着的那一个在上面一行说得出原因，手机上没有悬停也看得见。 -->
+              <!-- 传错了的文件在这里撤下来。暗着的那一个在同一行里说得出原因，手机上没有悬停也看得见。 -->
               <button v-if="canUpload" class="ui-button danger-text" :disabled="!!blockedReason(file)"
-                :aria-label="`移除 ${file.original_name}`"
-                @click="startRemove(file)">移除</button>
+                :aria-label="`删除 ${file.original_name}`"
+                @click="startRemove(file)">删除</button>
             </view>
           </view>
         </view>
@@ -476,7 +477,7 @@ onUnmounted(() => {
               <view v-if="item.state === 'uploading'" class="progress" role="progressbar" :aria-valuenow="item.progress" aria-valuemin="0" aria-valuemax="100"><view :style="{ width: item.progress + '%' }"></view></view>
               <text v-if="item.state === 'uploading'" class="muted">{{ item.progress }}%</text>
             </view>
-            <button v-if="item.state !== 'done' && item.state !== 'uploading'" class="ui-button ghost" @click="remove(item.key)">移除</button>
+            <button v-if="item.state !== 'done' && item.state !== 'uploading'" class="ui-button ghost" :aria-label="`不传 ${item.file.name}`" @click="remove(item.key)">不传这份</button>
           </view>
           <button v-if="pendingCount && tableKey === null" class="ui-button secondary self-start" :disabled="!canUpload || running" @click="run(true)">接着传剩下的</button>
         </view>
@@ -485,8 +486,8 @@ onUnmounted(() => {
       </template>
 
       <view v-if="askRemove" class="overlay" @click.self="askRemove = null">
-        <view class="ui-card sheet" role="dialog" aria-modal="true" aria-label="移除这份文件">
-          <text class="sheet-title">移除 {{ askRemove.original_name }}？</text>
+        <view class="ui-card sheet" role="dialog" aria-modal="true" aria-label="删除这份文件">
+          <text class="sheet-title">删除 {{ askRemove.original_name }}？</text>
           <!-- 删了就没了，所以让人确认的是**一张看得见的单据**，不是一串文件名。 -->
           <view v-if="pageOf(askRemove)" class="sheet-thumb">
             <InvoiceIconPreview :item="{ batchId: pageOf(askRemove)!.batchId, itemId: pageOf(askRemove)!.itemId, name: pageOf(askRemove)!.name, pageNo: pageOf(askRemove)!.pageNo }" variant="thumb" />
@@ -498,9 +499,11 @@ onUnmounted(() => {
             这一步不能反悔：重新上传同一份文件会被当作全新的一份，之前做过的分组不会回来。
           </text>
           <text v-if="removeFailed" role="alert" class="error">{{ removeFailed }}</text>
+          <!-- 取消排在前面：和单据库那个删除框同一个顺序（2026-12-14 第 1 次定的）。
+               从左往右看过去，第一个落在眼里的不该是那个不可恢复的。 -->
           <view class="sheet-actions">
-            <button class="ui-button danger" :disabled="removing" @click="confirmRemove">移除这份文件</button>
             <button class="ui-button secondary" :disabled="removing" @click="askRemove = null">取消</button>
+            <button class="ui-button danger" :disabled="removing" @click="confirmRemove">{{ removing ? '正在删除…' : '删除这份文件' }}</button>
           </view>
         </view>
       </view>
@@ -557,7 +560,7 @@ onUnmounted(() => {
 .back-library { align-self:flex-start; padding-left:0; }
 .row-actions { flex:none; display:flex; flex-wrap:wrap; align-items:center; gap:8px; }
 /* 红底只留给确认框里那一下（2026-12-15）。行上这个是红字：它还是红的，但不会让
-   整页最重的视觉变成「删」。文字写着「移除」，不是只靠颜色。 */
+   整页最重的视觉变成「删」。文字写着「删除」，不是只靠颜色。 */
 .ui-button.danger-text { border-color:transparent; background:transparent; color:var(--error); font-weight:650; }
 .ui-button.danger-text:disabled { opacity:1; color:var(--muted); font-weight:400; }
 .ui-button.danger { border-color:var(--error); background:var(--error); color:#fff; }
