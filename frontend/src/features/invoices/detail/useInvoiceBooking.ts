@@ -23,8 +23,12 @@ export interface BookingDeps {
   nav: LineNavigation
   /** 收口成功 / 发现单据已经完成时往外报。 */
   emitCompleted: (batchId: number | null) => void
-  /** 这张单据那几页来自哪一批。 */
-  sourceBatchId: (item: Invoice | null) => number | null
+  /**
+   * 填完这一张之后该回哪儿：整理页上点卡片进来的是那一批，单据库里点进来的是
+   * `null`（回单据库）。⚠️ 不是这张单据的出处——2026-12-14 之前这里用的是出处，
+   * 于是从单据库进来填完一张会被丢去整理页。
+   */
+  returnBatchId: () => number | null
   /** 收口时要清掉的那个选中行。 */
   clearSelectedLine: () => void
 }
@@ -279,7 +283,7 @@ export function useInvoiceBooking(store: InvoiceStore, actions: ActionBus, deps:
     if (autoComplete && canComplete.value) {
       const outcome = await completeInvoice(latest.id)
       store.invoice.value = outcome.invoice
-      deps.emitCompleted(deps.sourceBatchId(outcome.invoice))
+      deps.emitCompleted(deps.returnBatchId())
       return
     }
     if (blockedReason.value) pageNote.value += ` ${blockedReason.value}`
@@ -329,7 +333,7 @@ export function useInvoiceBooking(store: InvoiceStore, actions: ActionBus, deps:
     try {
       const item = await getInvoice(store.invoice.value.id)
       store.adopt(item)
-      if (item.status === 'completed') { deps.emitCompleted(deps.sourceBatchId(item)); return }
+      if (item.status === 'completed') { deps.emitCompleted(deps.returnBatchId()); return }
       if (!canComplete.value) {
         locatePending(item)
         closeoutError.value = item.reconciliation.pending_count > 0
@@ -350,7 +354,7 @@ export function useInvoiceBooking(store: InvoiceStore, actions: ActionBus, deps:
     try {
       const latest = await getInvoice(store.invoice.value.id)
       store.invoice.value = latest
-      if (latest.status === 'completed') { deps.emitCompleted(deps.sourceBatchId(latest)); return }
+      if (latest.status === 'completed') { deps.emitCompleted(deps.returnBatchId()); return }
       if (!canComplete.value) {
         closeoutOpen.value = false
         checkedOriginal.value = false
@@ -369,7 +373,7 @@ export function useInvoiceBooking(store: InvoiceStore, actions: ActionBus, deps:
       if (outcome.status !== 'completed' || outcome.invoice.status !== 'completed') {
         throw new Error('暂时无法确认单据是否完成，请重新读取单据。')
       }
-      deps.emitCompleted(deps.sourceBatchId(outcome.invoice))
+      deps.emitCompleted(deps.returnBatchId())
     } catch (error) {
       closeoutError.value = errorMessage(error)
       if (error instanceof ApiError && error.status === 409) {
@@ -389,7 +393,7 @@ export function useInvoiceBooking(store: InvoiceStore, actions: ActionBus, deps:
         try {
           const latest = await getInvoice(store.invoice.value.id)
           store.invoice.value = latest
-          if (latest.status === 'completed') deps.emitCompleted(deps.sourceBatchId(latest))
+          if (latest.status === 'completed') deps.emitCompleted(deps.returnBatchId())
         } catch { closeoutError.value += ' 请重新读取详情确认是否已完成。' }
       }
     } finally { completing.value = false }

@@ -7,6 +7,8 @@
 !/.claude/skills/impeccable/
 !/.claude/skills/frontend-design/
 /.vscode/
+# impeccable critique snapshots and screenshots show customer receipts (R01-R08)
+/.impeccable/
 /kitchen-ledger/
 /restaurant-erp/
 /frontend/f20-edge-profile/
@@ -18,3 +20,6 @@
 !/backend/docs/mobile_test.md
 !/backend/docs/multifiles.md
 !/backend/docs/multifiles-wireframe.png
+
+# dev server stderr logs
+/frontend/dev-server.log.err

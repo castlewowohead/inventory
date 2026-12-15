@@ -19,7 +19,6 @@ import { useWorkspaceRouting, type InvoiceListHandle } from './useWorkspaceRouti
 
 const serviceState = ref<'checking' | 'ready' | 'error'>('checking')
 const serviceText = ref('正在连接…')
-const serviceError = ref('')
 const invoiceList = ref<InvoiceListHandle | null>(null)
 const uploadFiles = ref<PickedFile[]>([])
 const batchFiles = ref<PickedFile[]>([])
@@ -220,22 +219,40 @@ async function selectIngredientTab(tab: 'catalog' | 'prices') {
   await navigateTo({ view: 'ingredients', invoiceId: null, foodItemId: tab === 'prices' ? location.value.foodItemId : null, ingredientTab: tab })
 }
 
-/** 一次只开一张（2026-12-13：整批勾选填表那条路已撤下）。 */
-async function openReview(id: number) {
-  await navigateTo({ view: 'review', invoiceId: id })
+/**
+ * 一次只开一张（2026-12-13：整批勾选填表那条路已撤下）。
+ *
+ * `fromBatchId` 是**从哪儿进来的**，不是这张单据的出处：整理页上点卡片进来才有，
+ * 单据库里点单据卡进来是 `null`。它写进地址栏（`?view=review&invoice=N&batch=M`），
+ * 所以刷新之后返回键仍旧认得路。
+ */
+async function openReview(id: number, fromBatchId: number | null = null) {
+  await navigateTo({ view: 'review', invoiceId: id, batchId: fromBatchId })
 }
 
-/** 填写页上的「返回」：这张单据还有出处就回它那一批的整理页，否则回单据库。 */
+/**
+ * 带着当前这一页记着的入口再开一张。
+ *
+ * 两个地方用它：整理页上点「开始填表」（入口就是这一批），以及填写页里跳到另一张
+ * 已有的单据（入口不变，还是刚才那个）。
+ */
+const openReviewFromHere = (id: number) => openReview(id, location.value.batchId ?? null)
+
+/**
+ * 填写页上的「返回」和「填完一张」共用的去向：**从哪儿进来回哪儿去**。
+ *
+ * ⚠️ 2026-12-14 改：原先两处都看这张单据的出处（`intake_sources`），于是从单据库
+ * 点开一张来自某个未收口批次的单据，返回会把人甩到整理页——用户实测反馈。出处现在
+ * 只管「这几页是哪来的」，去向只认入口。入口记在地址栏的 `batch` 上，刷新不丢。
+ *
+ * 批次是否仍开放以服务端状态为准（`checkBatch`）；已经结束的、以及没有入口的，
+ * 都回单据库。
+ */
 async function backToInvoices(batchId: number | null) {
   await navigateTo({ view: 'organize', invoiceId: null, batchId }, { checkBatch: true, list: 'refresh' })
 }
 
-/**
- * 一张填完了。`batchId` 是**这张单据自己**的出处（`intake_sources`），
- * 不是内存里记着的「从哪儿进来的」：刷新一下那个 ref 就没了，于是填完一张
- * 就被丢回单据库，而第 11 节 ⑤ 说好的是整批在整理页里走完（2026-11-24
- * 反馈，第 22 节）。批次是否仍开放以服务端状态为准；已经收口的批次回单据库。
- */
+/** 一张填完了，去向同上。 */
 async function completedInvoice(batchId: number | null) {
   await navigateTo({ view: 'organize', invoiceId: null, batchId }, { confirm: false, checkBatch: true, list: 'completed' })
 }
@@ -255,18 +272,15 @@ async function finishedOrganizing() {
 
 async function checkConnection() {
   serviceState.value = 'checking'
-  serviceError.value = ''
   const [health, categories] = await Promise.allSettled([getHealth(), getCategories()])
-  const failures: string[] = []
-  if (health.status === 'rejected') failures.push(errorMessage(health.reason))
-  if (categories.status === 'rejected') failures.push(errorMessage(categories.reason))
-  if (failures.length) {
+  // 具体是哪一个接口炸了，由各页自己的失败卡片说；这一行只回答「连上了没有」。
+  if (health.status === 'rejected' || categories.status === 'rejected') {
     serviceState.value = 'error'
     serviceText.value = '连接中断'
-    serviceError.value = [...new Set(failures)].join('；')
   } else if (categories.status === 'fulfilled') {
     serviceState.value = 'ready'
-    serviceText.value = `已连接 · ${categories.value.items.length} 个分类`
+    // 分类数是开发期的自检读数，对用着单据库的人没有意义（2026-12-14 用户确认）。
+    serviceText.value = '已连接'
   }
 }
 
@@ -296,16 +310,18 @@ onUnmounted(stop)
           <text>{{ serviceText }}</text>
           <button v-if="serviceState === 'error'" class="retry" @click="checkConnection">重试</button>
         </view>
-        <text v-if="serviceError" class="service-error" role="alert">{{ serviceError }}</text>
+        <!-- ⚠️ 这里原来还有一行红字，内容和下面各页自己的失败提示一字不差——
+             同一个故障在页面上说三遍、给两个重试按钮（2026-12-14 实跑可见）。
+             具体报错移到各页自己的失败卡片里，这儿只留「连上了没有」。 -->
         <text v-if="uploadPickError" class="upload-pick-error" role="alert">{{ uploadPickError }}</text>
         <!-- U10：打不开那个任务（作废了、服务不通）要说在单据库这一页上，卡片就在下面。 -->
         <text v-if="batchOpenError" class="upload-pick-error" role="alert">{{ batchOpenError }}</text>
 
         <InvoiceUpload v-if="location.view === 'upload'" mode="create" :initial-files="uploadFiles" :auto-start="true" @uploaded="finishedUpload" @open-existing="finishedUpload" @open-batch="openBatchFromLegacy" @close="navigate('invoices')" />
         <IntakeBatchUpload v-if="location.view === 'batch'" :batch-id="location.batchId" :initial-files="batchFiles" @opened="batchOpened" @list="navigate('invoices')" @organize="openOrganize" />
-        <IntakeOrganizer v-if="!boardRoutePending && location.view === 'organize'" :active="true" :batch-id="location.batchId" :auto-recognize="organizeAutoRecognize" @opened="batchOpened" @upload="backToBatchUpload" @review="openReview" @finished="finishedOrganizing" />
+        <IntakeOrganizer v-if="!boardRoutePending && location.view === 'organize'" :active="true" :batch-id="location.batchId" :auto-recognize="organizeAutoRecognize" @opened="batchOpened" @upload="backToBatchUpload" @review="openReviewFromHere" @finished="finishedOrganizing" />
         <InvoiceList v-show="location.view === 'invoices'" ref="invoiceList" @open="openReview" @open-batch="openUnfinishedBatch" @open-organize="undoInBatch" @upload="openDocumentUpload" @shoot="shootPhoto" />
-        <InvoiceDetail v-if="location.view === 'review'" :invoice-id="location.invoiceId" @back="backToInvoices" @saved="invoiceList?.refresh()" @completed="completedInvoice" @open-existing="openReview" />
+        <InvoiceDetail v-if="location.view === 'review'" :invoice-id="location.invoiceId" :return-batch-id="location.batchId ?? null" @back="backToInvoices" @saved="invoiceList?.refresh()" @completed="completedInvoice" @open-existing="openReviewFromHere" />
         <view v-if="location.view === 'ingredients'" class="ingredients-workspace">
           <IngredientList v-if="location.ingredientTab !== 'prices'" @open-prices="selectIngredientTab('prices')" />
           <PriceWorkspace v-else :food-item-id="location.foodItemId ?? null" @select="selectPriceFoodItem" @back="selectIngredientTab('catalog')" />
@@ -317,36 +333,39 @@ onUnmounted(stop)
 </template>
 
 <style scoped>
-.shell { display: flex; min-height: 100vh; background: var(--canvas); }
+/* 绿色画在 shell 上，侧栏自己仍然只有一屏高并且 sticky：页面一长，左边那条绿色
+   不会在 100vh 处断掉，露出一截空白画布（2026-12-14 实跑可见）。 */
+.shell { display: flex; min-height: 100vh; background: var(--green); }
 .sidebar { position: sticky; top: 0; display: flex; flex: 0 0 216px; flex-direction: column; align-self: flex-start; gap: 6px; min-height: 100vh; padding: 29px 16px; background: var(--green); }
 .sidebar-brand { margin: 0 12px; color: #fff; font-size: 25px; font-weight: 750; }
-.sidebar-caption { margin: 0 12px 30px; color: #d8eee3; font-size: 12px; }
+.sidebar-caption { margin: 0 12px 30px; color: #d8eee3; font-size: 14px; }
 .sidebar-link { display: block; width: 100%; min-height: 48px; margin: 0; padding: 10px 13px; border: 0; border-radius: 9px; background: transparent; color: #fff; font-size: 16px; font-weight: 600; text-align: left; cursor: pointer; }
 .sidebar-link::after { border: 0; }
 .sidebar-link.active { background: #f0f7f2; color: var(--green); }
 .sidebar-link:hover:not(:disabled):not(.active), .sidebar-link:focus-visible:not(.active) { background: #ffffff24; }
 .sidebar-link.active:hover, .sidebar-link.active:focus-visible { background: #fff; }
 .sidebar-link:disabled { opacity: .45; cursor: not-allowed; }
-.main-area { min-width: 0; flex: 1; }
+.main-area { min-width: 0; flex: 1; background: var(--canvas); }
 .content-wrap { max-width: 1440px; margin: 0 auto; padding: 24px 32px 48px; }
 .review-shell .content-wrap { max-width: none; padding: 12px 20px 24px; }
 
 .upload-pick-error { margin-top: 20px; color: var(--error); font-size: 14px; }
-.connection-line { min-height: 28px; display: flex; align-items: center; justify-content: flex-end; gap: 8px; margin-bottom: 16px; color: var(--muted); font-size: 12px; }
+.connection-line { min-height: 28px; display: flex; align-items: center; justify-content: flex-end; gap: 8px; margin-bottom: 16px; color: var(--ink); font-size: 14px; }
 .connection-dot { width: 8px; height: 8px; flex: none; border-radius: 50%; background: #889c8e; }
 .connection-dot.ready { background: var(--green); }
 .connection-dot.error { background: var(--error); }
-.retry { min-height: 44px; min-width: 44px; margin: 0 0 0 4px; padding: 8px; border: 0; background: transparent; color: var(--green); font-size: 12px; cursor: pointer; }
+.retry { min-height: 44px; min-width: 44px; margin: 0 0 0 4px; padding: 8px; border: 0; background: transparent; color: var(--green); font-size: 14px; font-weight: 600; cursor: pointer; }
 .retry::after { border: 0; }
-.service-error { display: block; margin: -8px 0 16px; color: var(--error); font-size: 13px; text-align: right; }
 @media (max-width: 899px), (max-width: 1199px) and (orientation: portrait), (max-width: 1199px) and (pointer: coarse) {
-  .shell { display: block; }
-  .sidebar { position: fixed; z-index: 13; top: auto; right: 0; bottom: 0; left: 0; width: auto; min-height: 0; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); align-items: stretch; gap: 4px; padding: 7px 8px calc(7px + env(safe-area-inset-bottom)); box-shadow: 0 -4px 18px #153b2b24; }
+  /* 底栏模式下绿色回到侧栏自己身上，不然 shell 的绿会铺满整页。 */
+  .shell { display: block; background: var(--canvas); }
+  /* U10 撤掉「接着整理」之后只剩两个栏目，格子也要跟着从 3 收到 2——
+     留着三格会空出右边三分之一（2026-12-14 实跑可见）。 */
+  .sidebar { position: fixed; z-index: 13; top: auto; right: 0; bottom: 0; left: 0; width: auto; min-height: 0; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: stretch; gap: 4px; padding: 7px 8px calc(7px + env(safe-area-inset-bottom)); box-shadow: 0 -4px 18px #153b2b24; }
   .sidebar-brand, .sidebar-caption { display: none; }
-  .sidebar-link { min-width: 0; min-height: 52px; display: flex; align-items: center; justify-content: center; padding: 6px 4px; font-size: clamp(11px, 3vw, 14px); line-height: 1.25; text-align: center; }
+  .sidebar-link { min-width: 0; min-height: 52px; display: flex; align-items: center; justify-content: center; padding: 6px 4px; font-size: clamp(14px, 3.6vw, 16px); line-height: 1.25; text-align: center; }
   .content-wrap { padding: 12px 16px calc(92px + env(safe-area-inset-bottom)); }
   .review-shell .content-wrap { padding: 12px 16px calc(92px + env(safe-area-inset-bottom)); }
   .connection-line { justify-content: flex-start; min-height: 24px; margin-bottom: 12px; }
-  .service-error { margin: -4px 0 12px; text-align: left; }
 }
 </style>

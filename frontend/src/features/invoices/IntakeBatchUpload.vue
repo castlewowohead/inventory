@@ -39,6 +39,15 @@ let active: UploadHandle<unknown> | null = null
 let poll: ReturnType<typeof setInterval> | null = null
 const tableItem = computed(() => queue.value.find((item) => item.key === tableKey.value) ?? null)
 const pendingCount = computed(() => queue.value.filter((item) => item.state === 'ready' || item.state === 'failed').length)
+/**
+ * 「这次要传的文件」里还该露面的几行：**传上去了的就从这儿消失**。它们已经出现在
+ * 上面的「已保存的文件」里，留在这儿就是同一份文件在一页上写两遍——2026-12-14
+ * 用户实测：传 2 份文件，页面看着像 4 份。
+ *
+ * ⚠️ 表格那一行是例外：「导入表格」面板还开着的时候（`tableKey`）它得留着，
+ * 面板关掉之前不能让人手底下的那一行凭空没了。
+ */
+const chosenRows = computed(() => queue.value.filter((item) => item.state !== 'done' || item.key === tableKey.value))
 const canUpload = computed(() => batch.value?.status === 'open')
 const canStartFilling = computed(() => !!batch.value?.files.length
   && !running.value && tableKey.value === null && !removing.value)
@@ -282,9 +291,9 @@ onUnmounted(() => {
           </view>
         </view>
       </view>
-      <view v-if="queue.length" class="files chosen">
-        <text class="section-title">本次选择</text>
-        <view v-for="item in queue" :key="item.key" class="file-row">
+      <view v-if="chosenRows.length" class="files chosen">
+        <text class="section-title">这次要传的文件</text>
+        <view v-for="item in chosenRows" :key="item.key" class="file-row">
           <view><text class="name">{{ item.file.name }}</text><text class="muted">{{ formatBytes(item.file.size) }} · {{ item.state === 'invalid' ? '本地校验未通过' : item.state === 'uploading' ? '上传中' : item.state === 'done' ? '已保存' : item.state === 'failed' ? '待重试' : '待上传' }}</text><text v-if="item.message" class="error">{{ item.message }}</text><view v-if="item.state === 'uploading'" class="progress" role="progressbar" :aria-valuenow="item.progress" aria-valuemin="0" aria-valuemax="100"><view :style="{ width: item.progress + '%' }"></view></view><text v-if="item.state === 'uploading'" class="muted">{{ item.progress }}%</text></view>
           <button v-if="item.state !== 'done' && item.state !== 'uploading'" class="ui-button ghost" @click="remove(item.key)">移除</button>
         </view>

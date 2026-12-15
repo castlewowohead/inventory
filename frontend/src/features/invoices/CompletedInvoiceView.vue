@@ -152,7 +152,7 @@ async function reopenForEditing() {
 
 <template>
   <view class="receipt-page">
-    <button class="back-link" @click="emit('back')">← {{ returnToBoard ? '返回分类页面' : '返回单据' }}</button>
+    <button class="back-link" @click="emit('back')">← {{ returnToBoard ? '返回整理' : '返回单据库' }}</button>
     <view class="receipt ui-card">
       <view class="receipt-header">
         <view class="supplier-block">

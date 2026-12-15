@@ -8,6 +8,14 @@ export type WorkspaceView = 'upload' | 'batch' | 'organize' | 'invoices' | 'revi
 export interface WorkspaceLocation {
   view: WorkspaceView
   invoiceId: number | null
+  /**
+   * `batch`/`organize` 上是**这一页在看哪一批**；`review`（填表页）上不是——
+   * 那里它说的是**从哪儿进来的**，也就是返回和填完之后该回哪个整理页
+   * （2026-12-14 决定）。填表页为空就是从单据库进来的，回单据库。
+   *
+   * ⚠️ 别拿 `review` 上的这个值当「这张单据属于哪一批」用：一张单据的出处在
+   * `invoice.intake_sources` 里，从单据库点进来的那张照样有出处，但不该回整理页。
+   */
   batchId?: number | null
   foodItemId?: number | null
   ingredientTab?: 'catalog' | 'prices'
@@ -52,7 +60,7 @@ export function readWorkspaceLocation(): WorkspaceLocation {
   return {
     view,
     invoiceId: view === 'review' ? invoiceId : null,
-    batchId: view === 'batch' || view === 'organize' ? batchId : null,
+    batchId: view === 'batch' || view === 'organize' || view === 'review' ? batchId : null,
     foodItemId: view === 'ingredients' ? foodItemId : null,
     ingredientTab: view === 'ingredients' && (requested === 'prices' || params.get('tab') === 'prices') ? 'prices' : 'catalog'
   }
@@ -83,7 +91,7 @@ export function writeWorkspaceLocation(location: WorkspaceLocation, replace = fa
   } else {
     next.searchParams.delete('invoice')
   }
-  if ((location.view === 'batch' || location.view === 'organize') && location.batchId) {
+  if ((location.view === 'batch' || location.view === 'organize' || location.view === 'review') && location.batchId) {
     next.searchParams.set('batch', String(location.batchId))
   } else {
     next.searchParams.delete('batch')

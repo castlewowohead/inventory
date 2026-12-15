@@ -29,7 +29,7 @@
  */
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import {
-  acceptPageNumbers, addInvoiceLine, errorMessage, getInvoice, getIntakeBatch,
+  acceptPageNumbers, addInvoiceLine, errorMessage, getInvoice,
   setInvoiceNotPurchase, voidInvoice,
   type Invoice, type InvoiceLine
 } from '../../shared/api'
@@ -51,28 +51,18 @@ import InvoiceHeaderEditor from './InvoiceHeaderEditor.vue'
 import LineTable from './LineTable.vue'
 import OriginalDocumentViewer from './OriginalDocumentViewer.vue'
 
-const props = defineProps<{ invoiceId: number | null }>()
-const emit = defineEmits<{ back: [batchId: number | null]; saved: []; completed: [batchId: number | null]; openExisting: [id: number] }>()
 /**
- * 这张单据的那几页来自哪一批；手工上传的单据没有出处，返回 null。
+ * `returnBatchId` 是**从哪儿进来的**：整理页上点卡片进来是那一批，单据库里点单据卡
+ * 进来是 `null`。工作台从地址栏里拿给我们，刷新也还在。
  *
- * 它只标识出处；是否还能返回分类页还要核对批次状态。
+ * ⚠️ 2026-12-14 改：这里原先自己按**出处**（`intake_sources` 的批次还开着没有）算
+ * 去向，于是从单据库点开一张来自未收口批次的单据，返回把人甩到整理页——用户实测
+ * 反馈。出处只说明「这几页哪来的」，回答不了「这人是从哪一页走进来的」。
  */
-function sourceBatchId(item: Invoice | null): number | null {
-  return item?.intake_sources[0]?.batch_id ?? null
-}
+const props = defineProps<{ invoiceId: number | null; returnBatchId?: number | null }>()
+const emit = defineEmits<{ back: [batchId: number | null]; saved: []; completed: [batchId: number | null]; openExisting: [id: number] }>()
 const invoice = ref<Invoice | null>(null)
-const returnBatchId = ref<number | null>(null)
-watch(() => sourceBatchId(invoice.value), async (batchId, _previous, onCleanup) => {
-  returnBatchId.value = null
-  if (batchId === null) return
-  let active = true
-  onCleanup(() => { active = false })
-  try {
-    const batch = await getIntakeBatch(batchId)
-    if (active && batch.status === 'open') returnBatchId.value = batchId
-  } catch { /* If the batch cannot be checked, the invoice library is a safe return target. */ }
-}, { immediate: true })
+const returnBatchId = computed(() => props.returnBatchId ?? null)
 function returnFromInvoice() { emit('back', returnBatchId.value) }
 const state = ref<'loading' | 'ready' | 'error'>('loading')
 const failure = ref('')
@@ -308,7 +298,7 @@ const booking = useInvoiceBooking(store, actions, {
   confirmLeaveLine: async () => !lineEditor.value || await lineEditor.value.confirmLeaveLine(),
   nav: lineNav,
   emitCompleted: (batchId) => emit('completed', batchId),
-  sourceBatchId,
+  returnBatchId: () => returnBatchId.value,
   clearSelectedLine: () => { selectedLineId.value = null }
 })
 const {
@@ -627,7 +617,7 @@ watch(() => props.invoiceId, () => {
   <CompletedInvoiceView v-if="invoice && state === 'ready' && invoice.status === 'completed'" :invoice="invoice" :return-to-board="returnBatchId !== null" @back="returnFromInvoice" @open-existing="emit('openExisting', $event)" @currency-changed="applyStoredInvoice($event, false)" @reopened="applyStoredInvoice($event, false)" />
   <view v-else class="detail-layout" :class="{ narrow }">
     <view class="detail-heading">
-      <view class="heading-primary"><button class="back-link" @click="returnFromInvoice">← {{ returnBatchId !== null ? '返回分类页面' : '返回单据' }}</button><text class="page-title">单据{{ invoice ? ` #${invoice.id}` : '' }}</text></view>
+      <view class="heading-primary"><button class="back-link" @click="returnFromInvoice">← {{ returnBatchId !== null ? '返回整理' : '返回单据库' }}</button><text class="page-title">单据{{ invoice ? ` #${invoice.id}` : '' }}</text></view>
       <!-- 右上角只有这一个动作（第 17 节 ④）。原来是一个「单据更多操作」菜单，
            里面混着重新提取、识别记录和删除拍坏文件——那三样都是对着原件做的事，
            已经搬到原件查看器的「管理原件」入口里。 -->
@@ -681,7 +671,7 @@ watch(() => props.invoiceId, () => {
           <view v-if="waitingLong" class="wait-escape">
             <text>先去忙别的，识别完会留在待办里。</text>
             <view class="escape-actions">
-              <button class="ui-button secondary" @click="returnFromInvoice">{{ returnBatchId !== null ? '返回分类页面' : '返回单据列表' }}</button>
+              <button class="ui-button secondary" @click="returnFromInvoice">{{ returnBatchId !== null ? '返回整理' : '返回单据库' }}</button>
               <button class="ui-button secondary" @click="originalOnly = true">只看原件</button>
               <button class="ui-button ghost" @click="extractionStatus?.refresh()">刷新识别状态</button>
             </view>

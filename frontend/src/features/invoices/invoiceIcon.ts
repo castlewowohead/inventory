@@ -14,12 +14,18 @@ export function invoiceIconKind(invoice: Invoice): InvoiceIconKind {
   return 'other'
 }
 
+/**
+ * 卡片左上角那个类型标记。
+ *
+ * ⚠️ 写的是**东西的名字**，不是文件扩展名（2026-12-14 用户确认）。原来这里返回
+ * JPG / PNG / HEIC / EXCEL / CSV——「HEIC」对后厨的人没有任何意义，而 DESIGN.md
+ * 给这四类东西的名字本来就是表格、PDF、照片、文件夹。扩展名只在文件名里出现，
+ * 那里本来就看得到。
+ */
 export function invoiceIconLabel(invoice: Invoice): string {
-  const name = invoice.intake_sources[0]?.original_name ?? invoice.files[0]?.original_name ?? ''
-  const extension = name.split('.').pop()?.toLowerCase() ?? ''
   const kind = invoiceIconKind(invoice)
-  if (kind === 'table') return extension === 'csv' ? 'CSV' : 'EXCEL'
+  if (kind === 'table') return '表格'
   if (kind === 'pdf') return 'PDF'
-  if (kind === 'photo') return extension === 'png' ? 'PNG' : ['heic', 'heif'].includes(extension) ? 'HEIC' : 'JPG'
+  if (kind === 'photo') return '照片'
   return '文件'
 }
