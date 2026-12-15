@@ -844,9 +844,21 @@ onUnmounted(() => {
             </view>
             <view v-for="group in board.undated" :key="group.sourceName ?? 'unknown'" class="group">
               <view class="group-head">
-                <text class="group-name">{{ group.sourceName }} · {{ group.itemCount }} 项</text>
-                <button class="ui-button ghost small" :disabled="loadingGroupEdit || moving || !canMove"
-                  @click="openGroupEdit('source', [group], group.sourceName ?? '', group.itemCount)">修改供应商</button>
+                <!-- 2026-12-15：和 `BoardDateSection.vue` 的组头一样，「修改供应商」贴着标题，
+                     用「铅笔 + 文字」的带框小按钮。同一页上只能有一种「可以改」的样子。 -->
+                <view class="title-line">
+                  <text class="group-name">{{ group.sourceName }} · {{ group.itemCount }} 项</text>
+                  <button class="ui-button edit-chip" :disabled="loadingGroupEdit || moving || !canMove"
+                    :aria-label="`修改供应商：${group.sourceName}`"
+                    @click="openGroupEdit('source', [group], group.sourceName ?? '', group.itemCount)">
+                    <svg class="edit-chip-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+                      stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <path d="M18.5 2.5a2.12 2.12 0 0 1 3 3L7 20l-4 1 1-4Z" />
+                      <path d="m15 5 4 4" />
+                    </svg>
+                    <text class="edit-chip-text">修改供应商</text>
+                  </button>
+                </view>
                 <button class="ui-button ghost small" @click="toggleExpanded(group)">
                   {{ isExpanded(group) ? '收起' : '查看内容' }}
                 </button>
@@ -1288,6 +1300,14 @@ onUnmounted(() => {
 .group-name.unknown { color: var(--warning); }
 .group-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 .ui-button.small { min-height: 44px; padding: 6px 10px; font-size: 14px; font-weight: 500; }
+/* ⚠️ `.title-line` 和 `.edit-chip*` 这几条在 `BoardDateSection.vue` 里**逐字相同**，
+   改一边要两边一起改。 */
+.title-line { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; min-width: 0; }
+.ui-button.edit-chip { gap: 6px; min-height: 44px; padding: 7px 12px; border-color: var(--line); background: #fff; color: var(--green); }
+.ui-button.edit-chip:hover { border-color: var(--green); background: #edf5ef; }
+.ui-button.edit-chip:active { background: #e6f1e9; }
+.edit-chip-icon { flex: none; width: 18px; height: 18px; }
+.edit-chip-text { font-size: 15px; font-weight: 600; line-height: 1.25; }
 /* A drop zone only announces itself while something is being dragged. */
 .droppable { border: 1px dashed var(--green); background: #f6faf6; }
 .over { border: 2px solid var(--green); background: #e6f1e9; }

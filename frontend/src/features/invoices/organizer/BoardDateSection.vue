@@ -57,30 +57,58 @@ const isOpen = (sourceName: string | null): boolean =>
   <view class="ui-card section" :class="zoneClass(dateZone())" :data-drop-key="dropKey(dateZone())">
     <view class="section-head" :class="zoneClass(dateZone())">
       <view class="section-title-wrap">
-        <text class="date-label">{{ monthDayLabel(props.section.purchaseDate) }}</text>
+        <!-- 2026-12-15：「修改日期」从右上角搬到标题旁边，并换成「铅笔 + 文字」的带框小按钮。
+             右上角离标题一千多像素，不在同一个注视点，用户找不到它；贴着标题才在视线路径上。
+             边框是「这里能按」的信号（原来的 ghost 绿字混在说明文字里像链接），文字不能去掉——
+             图标负责一眼扫到，文字负责知道按下去干什么。 -->
+        <view class="title-line">
+          <text class="date-label">{{ monthDayLabel(props.section.purchaseDate) }}</text>
+          <button class="ui-button edit-chip" :disabled="props.loadingGroupEdit || props.moving || !props.canMove"
+            :aria-label="`修改日期：${monthDayLabel(props.section.purchaseDate)}`"
+            @click="emit('editDate', props.section.groups, props.section.purchaseDate, props.section.itemCount)">
+            <svg class="edit-chip-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+              stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M18.5 2.5a2.12 2.12 0 0 1 3 3L7 20l-4 1 1-4Z" />
+              <path d="m15 5 4 4" />
+            </svg>
+            <text class="edit-chip-text">修改日期</text>
+          </button>
+        </view>
         <text class="muted">{{ yearLabel(props.section.purchaseDate) }} · {{ props.section.itemCount }} 项</text>
       </view>
-      <button class="ui-button ghost small" :disabled="props.loadingGroupEdit || props.moving || !props.canMove"
-        @click="emit('editDate', props.section.groups, props.section.purchaseDate, props.section.itemCount)">修改日期</button>
-      <button v-if="props.section.itemCount === 0" class="ui-button ghost small" :disabled="props.dateBusy || !props.canMove"
-        @click="emit('deleteDate', props.section.purchaseDate)">删除类别</button>
-      <button v-if="props.selectionCount" class="ui-button secondary small" :disabled="props.moving || !props.canMove"
-        @click="emit('moveSelected', dateZone())">
-        只定这一天（{{ props.selectionCount }}）
-      </button>
+      <view v-if="props.section.itemCount === 0 || props.selectionCount" class="section-actions">
+        <button v-if="props.section.itemCount === 0" class="ui-button ghost small" :disabled="props.dateBusy || !props.canMove"
+          @click="emit('deleteDate', props.section.purchaseDate)">删除类别</button>
+        <button v-if="props.selectionCount" class="ui-button secondary small" :disabled="props.moving || !props.canMove"
+          @click="emit('moveSelected', dateZone())">
+          只定这一天（{{ props.selectionCount }}）
+        </button>
+      </view>
     </view>
     <text v-if="props.section.itemCount === 0" class="muted empty-inline">这个日期暂无内容，可把原件拖到这里，或选中后点「只定这一天」。</text>
     <view v-for="group in props.section.groups" :key="group.sourceName ?? 'unknown'" class="group"
       :class="zoneClass(groupZone(group.sourceName))"
       :data-drop-key="dropKey(groupZone(group.sourceName))">
       <view class="group-head">
-        <text class="group-name" :class="{ unknown: group.sourceName === null }">
-          {{ group.sourceName ?? '供应商待填' }} · {{ group.itemCount }} 项
-        </text>
+        <!-- 2026-12-15：「修改供应商」和上面的「修改日期」同样处理，样式逐字相同，
+             用户在这一页只需要认一种「可以改」的样子。 -->
+        <view class="title-line">
+          <text class="group-name" :class="{ unknown: group.sourceName === null }">
+            {{ group.sourceName ?? '供应商待填' }} · {{ group.itemCount }} 项
+          </text>
+          <button class="ui-button edit-chip" :disabled="props.loadingGroupEdit || props.moving || !props.canMove"
+            :aria-label="`修改供应商：${group.sourceName ?? '供应商待填'}`"
+            @click="emit('editSource', groupTarget(group.sourceName), group.sourceName ?? '', group.itemCount)">
+            <svg class="edit-chip-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+              stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M18.5 2.5a2.12 2.12 0 0 1 3 3L7 20l-4 1 1-4Z" />
+              <path d="m15 5 4 4" />
+            </svg>
+            <text class="edit-chip-text">修改供应商</text>
+          </button>
+        </view>
         <text v-if="group.suggestedCount" class="muted">系统建议 {{ group.suggestedCount }} 项</text>
         <view class="group-actions">
-          <button class="ui-button ghost small" :disabled="props.loadingGroupEdit || props.moving || !props.canMove"
-            @click="emit('editSource', groupTarget(group.sourceName), group.sourceName ?? '', group.itemCount)">修改供应商</button>
           <button v-if="props.selectionCount" class="ui-button secondary small" :disabled="props.moving || !props.canMove"
             @click="emit('moveSelected', groupZone(group.sourceName))">
             移入所选（{{ props.selectionCount }}）
@@ -128,7 +156,16 @@ const isOpen = (sourceName: string | null): boolean =>
 .group-name { font-size: 15px; font-weight: 650; overflow-wrap: anywhere; }
 .group-name.unknown { color: var(--warning); }
 .group-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.section-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 .ui-button.small { min-height: 44px; padding: 6px 10px; font-size: 14px; font-weight: 500; }
+/* ⚠️ `.title-line` 和 `.edit-chip*` 这几条在 `IntakeOrganizer.vue` 里**逐字相同**
+   （「只定了供应商，还缺日期」那一块也用同一个按钮），改一边要两边一起改。 */
+.title-line { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; min-width: 0; }
+.ui-button.edit-chip { gap: 6px; min-height: 44px; padding: 7px 12px; border-color: var(--line); background: #fff; color: var(--green); }
+.ui-button.edit-chip:hover { border-color: var(--green); background: #edf5ef; }
+.ui-button.edit-chip:active { background: #e6f1e9; }
+.edit-chip-icon { flex: none; width: 18px; height: 18px; }
+.edit-chip-text { font-size: 15px; font-weight: 600; line-height: 1.25; }
 /* A drop zone only announces itself while something is being dragged. */
 .droppable { border: 1px dashed var(--green); background: #f6faf6; }
 .over { border: 2px solid var(--green); background: #e6f1e9; }
