@@ -11,8 +11,8 @@ export interface Bucket {
 /**
  * Everything a card on the board can ask for.
  *
- * The same ten handlers are wired under 待归类, under a dated 商家 group and
- * under 「只定了商家，还缺日期」. Passing them as one object is what lets
+ * The same handlers are wired under 待整理, under a dated 供应商 group and
+ * under 「只定了供应商，还缺日期」. Passing them as one object is what lets
  * `BoardCards.vue` be the single place that knows the wiring.
  */
 export interface CardActions {
@@ -24,6 +24,7 @@ export interface CardActions {
   resume: (item: IntakeItem) => void
   withdraw: (item: IntakeItem) => void
   refill: (item: IntakeItem) => void
+  archive: (item: IntakeItem) => void
   start: (item: IntakeItem, purchaseDate: string | null, sourceName: string | null) => void
   editSource: (item: IntakeItem) => void
   editDate: (item: IntakeItem) => void

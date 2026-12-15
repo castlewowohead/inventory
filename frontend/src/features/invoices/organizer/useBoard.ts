@@ -23,6 +23,20 @@ const GROUP_PAGE = 100
 const MAX_GROUPS = 300
 /** U01a：归档成「不是进货单」的那几页一次读这么多。 */
 const ARCHIVED_PAGE = 50
+const closedGroupsKey = (batchId: number) => `inventory:organizer:${batchId}:closed-groups`
+
+function readClosedGroups(batchId: number): string[] {
+  try {
+    const saved: unknown = uni.getStorageSync(closedGroupsKey(batchId))
+    return Array.isArray(saved) ? saved.filter((key): key is string => typeof key === 'string') : []
+  } catch {
+    return []
+  }
+}
+
+function saveClosedGroups(batchId: number, keys: Set<string>) {
+  try { uni.setStorageSync(closedGroupsKey(batchId), [...keys]) } catch { /* Storage is optional. */ }
+}
 
 export const PENDING: BoardTarget = { purchaseDate: null, sourceName: null }
 
@@ -60,6 +74,7 @@ export function useBoard(options: BoardOptions) {
    * 项数不到。所以问服务端一次 `missing=recognition_failed`，只要 `total`。
    */
   const failedCount = ref(0)
+  const failedCountError = ref('')
   /**
    * 「这一批填完了」正在收口（第 22 节）。失败就留在按钮旁边说（同第 13 节 ③：
    * 反馈要落在手指边上）；成功的反馈是整页换成了单据库。
@@ -87,6 +102,9 @@ export function useBoard(options: BoardOptions) {
   const pendingBucket = computed(() => buckets.value[bucketKey(PENDING)] ?? null)
   const contentTotal = computed(() => groups.value.reduce((sum, group) => sum + group.item_count, 0))
   const groupedTotal = computed(() => contentTotal.value - board.value.pendingCount)
+  const suggestedTotal = computed(() =>
+    board.value.dated.reduce((sum, section) => sum + section.suggestedCount, 0)
+    + board.value.undated.reduce((sum, group) => sum + group.suggestedCount, 0))
   /** Every supplier name decided anywhere in this batch, for the 移到… panel. */
   const knownSources = computed(() => {
     const names = new Map<string, string>()
@@ -116,11 +134,13 @@ export function useBoard(options: BoardOptions) {
   /** 按不动时说得出还差什么（第 13 节 ⑥：按钮自己暗着并解释，不是点下去才被拒）。 */
   const finishBlocked = computed(() => {
     if (!batch.value) return ''
-    if (!canMove.value) return '这一批已经结束了。'
-    if (itemCount.value === null || unfinishedCount.value === null) return '正在核对这一批的填写状态…'
-    if (itemCount.value === 0) return '这一批还没有可整理的内容。'
+    if (!canMove.value) return '这个上传任务已经结束了。'
+    if (itemCount.value === null || unfinishedCount.value === null) return '正在核对这个上传任务的填写状态…'
+    if (itemCount.value === 0) return '这个上传任务还没有可整理的内容。'
     if (unfinishedCount.value > 0) {
-      return `还有 ${unfinishedCount.value} 项没有填完：每一项都要填完并「完成单据」，或者在上传页把用不上的文件移除。`
+      // ⚠️「删除」而不是「移除」：上传页那个按钮 2026-12-15（`ac415f1`）已经按
+      // `PRODUCT.md` 改名了，这句话指的就是它，两边得叫同一个名字。
+      return `还有 ${unfinishedCount.value} 项没有填完：每一项都要填完并「完成单据」，或者在上传页把用不上的文件删除。`
     }
     return ''
   })
@@ -146,10 +166,12 @@ export function useBoard(options: BoardOptions) {
     if (expanded.value.includes(key)) {
       manuallyClosed.add(key)
       expanded.value = expanded.value.filter((value) => value !== key)
+      if (batch.value) saveClosedGroups(batch.value.id, manuallyClosed)
       return
     }
     manuallyClosed.delete(key)
     expanded.value = [...expanded.value, key]
+    if (batch.value) saveClosedGroups(batch.value.id, manuallyClosed)
     if (!buckets.value[key]?.items.length) await loadBucket(target)
   }
 
@@ -179,11 +201,14 @@ export function useBoard(options: BoardOptions) {
     }
   }
 
-  /** 只问个数；失败了就当作「没有失败项」，不拿它去打扰工具栏。 */
+  /** 只问个数；失败时明说，避免把未知误显示成零。 */
   async function loadFailedCount(batchId: number) {
     try {
       failedCount.value = (await getIntakeItems(batchId, 1, 0, { missing: 'recognition_failed' })).total
-    } catch { failedCount.value = 0 }
+      failedCountError.value = ''
+    } catch {
+      failedCountError.value = '识别失败项数量暂时读不到，请刷新重试。'
+    }
   }
 
   /**
@@ -194,8 +219,18 @@ export function useBoard(options: BoardOptions) {
    */
   async function loadArchived(batchId: number) {
     try {
-      archived.value = (await getIntakeItems(batchId, ARCHIVED_PAGE, 0, { notPurchase: 'true' })).items
-    } catch { archived.value = [] }
+      const collected: IntakeItem[] = []
+      for (;;) {
+        const page = await getIntakeItems(batchId, ARCHIVED_PAGE, collected.length, { notPurchase: 'true' })
+        collected.push(...page.items)
+        if (collected.length >= page.total) break
+        if (!page.items.length) throw new Error('不是进货单列表没有读完整，请刷新重试。')
+      }
+      archived.value = collected
+      archiveError.value = ''
+    } catch (reason) {
+      archiveError.value = `不是进货单列表读取失败：${errorMessage(reason)}`
+    }
   }
 
   async function loadGroups(batchId: number) {
@@ -223,7 +258,7 @@ export function useBoard(options: BoardOptions) {
       total = page.total
       unfinished += page.items.filter((item) => item.review_status !== 'completed').length
       offset += page.items.length
-      if (!page.items.length && offset < total) throw new Error('无法读取完整批次内容，请刷新后重试。')
+      if (!page.items.length && offset < total) throw new Error('这个上传任务的内容没有读完整，请刷新后重试。')
     } while (offset < total)
     if (!stopped && batch.value?.id === current.id) fallbackCounts.value = { batchId: current.id, total, unfinished }
   }
@@ -270,7 +305,10 @@ export function useBoard(options: BoardOptions) {
       await reloadVisible()
       error.value = ''
     } catch (reason) {
-      error.value = errorMessage(reason)
+      // ⚠️ 外面这一层**只补里面那句说不出来的事**：是哪一步失败了，以及屏幕上还留着
+      // 旧内容。`errorMessage()` 回来的话自带句号，也自带「请检查网络后重试」这类处置
+      // 建议，再套一遍就会变成两个句号加两句「怎么办」（2026-12-15 实跑截到）。
+      error.value = `刷新整理页没成功：${errorMessage(reason)}页面上还是上次读到的内容。`
     } finally {
       loading.value = false
     }
@@ -289,33 +327,44 @@ export function useBoard(options: BoardOptions) {
       if (batchId === null) { batch.value = null; return }
       const opened = await getIntakeBatch(batchId)
       if (stopped) return
+      manuallyClosed.clear()
+      for (const key of readClosedGroups(opened.id)) manuallyClosed.add(key)
       batch.value = opened
       options.onOpened(opened.id)
       await Promise.all([loadGroups(opened.id), loadFailedCount(opened.id), loadFallbackCounts(opened),
         loadArchived(opened.id), ...refreshHooks.map((hook) => hook(opened.id))])
       await reloadVisible()
+      error.value = ''
     } catch (reason) {
-      error.value = errorMessage(reason)
+      // 同上：里面那句已经说了怎么办，这里只说清是哪一步没成。
+      error.value = `打不开这个上传任务：${errorMessage(reason)}`
     } finally {
       loading.value = false
     }
-    for (const hook of bootHooks) void hook()
+    if (batch.value) for (const hook of bootHooks) void hook()
   }
 
   /** Switching to another batch starts from an empty board. */
   function reset() {
     batch.value = null
+    fallbackCounts.value = null
     groups.value = []
     buckets.value = {}
     expanded.value = []
     manuallyClosed.clear()
     selection.value = []
+    archived.value = []
+    archivedOpen.value = false
+    archiveError.value = ''
+    failedCount.value = 0
+    failedCountError.value = ''
+    error.value = ''
   }
 
   /**
    * 「这不是进货单」：归档这一页，或者把归档撤销。
    *
-   * ⚠️ 归档**不是删除**：原件、读出来的候选与人确认过的日期/商家一个字都不动，
+   * ⚠️ 归档**不是删除**：原件、读出来的候选与人确认过的日期/供应商一个字都不动，
    * 所以这里不问「确定吗」——红色对话框留给真会清空东西的操作（第 13 节 ②）。
    */
   async function setNotPurchase(item: IntakeItem, archive: boolean, closeMenu: () => void) {
@@ -325,6 +374,7 @@ export function useBoard(options: BoardOptions) {
     closeMenu()
     try {
       await setIntakeItemNotPurchase(batch.value.id, item.id, item.version, archive)
+      if (archive) selection.value = selection.value.filter((selected) => selected.id !== item.id)
       archivedOpen.value = true
       await refresh()
     } catch (reason) {
@@ -404,16 +454,16 @@ export function useBoard(options: BoardOptions) {
   /** 多选条上「删除选中」按不动的原因，或 `''`（第 13 节 ⑥）。 */
   const deleteSelectedBlocked = computed(() => {
     const started = selection.value.filter(isHandedOff)
-    if (!canMove.value) return '这个批次已经收口或作废，不能删除内容。'
+    if (!canMove.value) return '这个上传任务已经完成或作废，不能删除内容。'
     if (started.length) return `其中 ${started.length} 项已经开始填表，先撤回填表再删`
     return ''
   })
 
   return {
     batch, groups, buckets, expanded, selection, loading, error, conflict, notice,
-    archived, archivedOpen, archiveBusy, archiveError, failedCount,
+    archived, archivedOpen, archiveBusy, archiveError, failedCount, failedCountError,
     finishing, finishError, newDate, dateBusy, dateToDelete,
-    board, canMove, selectedIds, pendingBucket, contentTotal, groupedTotal,
+    board, canMove, selectedIds, pendingBucket, contentTotal, groupedTotal, suggestedTotal,
     knownSources, unsettledFiles, itemCount, unfinishedCount, finishBlocked, deleteSelectedBlocked,
     isStopped, onRefresh, onBoot,
     bucketOf, isExpanded, toggleExpanded, loadBucket, loadArchived, refresh, boot, reset,

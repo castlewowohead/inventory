@@ -1,6 +1,6 @@
 <script setup lang="ts">
 /**
- * 按日期和商家整理（M10）：左边待归类卡片，右边「日期 → 商家」目标组。
+ * 按日期和供应商整理（M10）：左边待整理卡片，右边「日期 → 供应商」目标组。
  *
  * 这一页只做组装。真正的三件事各自住在 `organizer/` 下：
  *
@@ -8,7 +8,7 @@
  *   以及整页的枢纽 `refresh()`；
  * - `useBoardMoves`：那一条 `/moves` 命令、撤销、`request_key` 重试、409 处理，
  *   以及「放进别人家的组」要先问一句；
- * - `useRecognition`：识别循环与 `RECOGNIZE_CHUNK`，加上读不出日期/商家时的补填队列。
+ * - `useRecognition`：识别循环与 `RECOGNIZE_CHUNK`，加上读不出日期/供应商时的补填队列。
  *
  * 留在这个文件里的是「板子以外的那些界面」：原件预览、更多菜单、删除与撤回的几张
  * 对话框、「移到…」面板、拖拽，以及窄屏那张浮动贴片。
@@ -56,8 +56,8 @@ import { PENDING_ZONE, useBoardMoves } from './organizer/useBoardMoves'
 import { RECOGNIZE_CHUNK, useRecognition } from './organizer/useRecognition'
 import type { CardActions } from './organizer/types'
 import {
-  bucketKey, cardLocation, dropKey, handoffProblem, isHandedOff, isIsoDate, monthDayLabel,
-  parseDropKey, recognitionNote, sameSource, suggestionsOf, type DropZone
+  bucketKey, cardLocation, dropKey, fullDateLabel, handoffProblem, isHandedOff, isIsoDate,
+  monthDayLabel, parseDropKey, recognitionNote, sameSource, suggestionsOf, type DropZone
 } from './intakeBoard'
 
 /**
@@ -87,9 +87,9 @@ boardState.onBoot(recognition.autoRecognizeIfAsked)
 
 const {
   batch, buckets, expanded, selection, loading, error, conflict, notice,
-  archived, archivedOpen, archiveBusy, archiveError, failedCount,
+  archived, archivedOpen, archiveBusy, archiveError, failedCount, failedCountError,
   finishing, finishError, newDate, dateBusy, dateToDelete,
-  board, canMove, selectedIds, pendingBucket, contentTotal, groupedTotal,
+  board, canMove, selectedIds, pendingBucket, contentTotal, groupedTotal, suggestedTotal,
   knownSources, unsettledFiles, itemCount, finishBlocked, deleteSelectedBlocked,
   isExpanded, toggleExpanded, loadBucket, refresh, boot, reset,
   setNotPurchase, finishBatch, addDateGroup, removeDateGroup,
@@ -123,16 +123,27 @@ const deletingSelected = ref(false)
 const deleteSelectedError = ref('')
 interface MovePanel {
   items: IntakeItem[]
+  step: 'date' | 'source'
+  showOtherSources: boolean
   /** `pick` uses a date already on the board, `type` the typed one. */
   dateMode: 'pick' | 'type'
   date: string
   typedDate: string
-  /** `unknown` = 商家待定: the move then writes only the date. */
-  sourceMode: 'unknown' | 'pick' | 'new'
+  /** `unknown` = 供应商待填: the move then writes only the date. */
+  sourceMode: 'unknown' | 'pick' | 'new' | null
   source: string
   typedSource: string
 }
 const panel = ref<MovePanel | null>(null)
+const showNewDate = ref(false)
+async function createDateAndClose() {
+  await addDateGroup()
+  if (!newDate.value && !error.value) showNewDate.value = false
+}
+function cancelNewDate() {
+  newDate.value = ''
+  showNewDate.value = false
+}
 const handing = ref(false)
 /** The cards a pending 撤回填表 would clear; `null` while nothing is being asked. */
 const withdrawAsk = ref<IntakeItem[] | null>(null)
@@ -156,6 +167,12 @@ const refilling = ref(false)
 const refillError = ref('')
 const narrow = ref(isNarrowViewport())
 const stickerOpen = ref(true)
+const pendingPanelKey = (batchId: number) => `inventory:organizer:${batchId}:pending-open`
+function setStickerOpen(open: boolean) {
+  stickerOpen.value = open
+  if (!batch.value) return
+  try { uni.setStorageSync(pendingPanelKey(batch.value.id), open) } catch { /* Storage is optional. */ }
+}
 const stickerPosition = ref({ left: 12, top: 176 })
 const stickerGrip = ref<unknown>(null)
 const stickerPanel = ref<unknown>(null)
@@ -177,13 +194,13 @@ const archiveItem = (item: IntakeItem, archive: boolean) =>
 /**
  * Why this one card cannot start a form by itself, or `''`.
  *
- * 单张不看别处的勾选：它要的只是这张卡片**当前所在的组**已经有日期和商家。
+ * 单张不看别处的勾选：它要的只是这张卡片**当前所在的组**已经有日期和供应商。
  */
 function startProblem(item: IntakeItem, purchaseDate: string | null, sourceName: string | null): string {
-  if (!canMove.value) return '这个批次已经结束，不能再开始填表。'
-  if (purchaseDate === null && sourceName === null) return '先确认采购日期和商家，再开始填表。'
+  if (!canMove.value) return '这个上传任务已经结束，不能再开始填表。'
+  if (purchaseDate === null && sourceName === null) return '先确认采购日期和供应商，再开始填表。'
   if (purchaseDate === null) return '先确认采购日期，再开始填表。'
-  if (sourceName === null) return '先确认商家，再开始填表。'
+  if (sourceName === null) return '先确认供应商，再开始填表。'
   return handoffProblem([item], true)
 }
 
@@ -245,7 +262,7 @@ function askWithdraw(items: IntakeItem[]) {
   const editing = items.filter((item) => isHandedOff(item) && item.review_status !== 'completed')
   if (!editing.length) {
     conflict.value = items.some(isHandedOff)
-      ? '选中的内容已经完成入库；要改它，请在单据里撤销确认或修改分类。'
+      ? '选中的内容已经完成入库；要改它，请在单据里撤销确认或修改日期、供应商。'
       : '选中的内容都还没开始填表，不需要撤回。'
     return
   }
@@ -271,7 +288,7 @@ async function confirmWithdraw() {
     conflict.value = ''
     error.value = ''
     // The server withdraws whole drafts, so this count can exceed the selection.
-    const done = `已撤回 ${result.item_ids.length} 项的填表草稿，填过的 ${result.cleared_lines} 行已清空；日期和商家保留。`
+    const done = `已撤回 ${result.item_ids.length} 项的填表草稿，填过的 ${result.cleared_lines} 行已清空；日期和供应商保留。`
     withdrawResult.value = { ok: true, text: done }
     notice.value = done
     await refresh()
@@ -432,7 +449,8 @@ function openPanel(items: IntakeItem[]) {
   if (!items.length) return
   closeCardMenu()
   panel.value = {
-    items, dateMode: 'pick', date: '', typedDate: '', sourceMode: 'unknown', source: '', typedSource: ''
+    items, step: 'date', showOtherSources: false,
+    dateMode: 'pick', date: '', typedDate: '', sourceMode: null, source: '', typedSource: ''
   }
 }
 
@@ -443,7 +461,7 @@ function panelDate(): string | null {
   return isIsoDate(chosen) ? chosen : null
 }
 
-/** `null` means 商家待定 — a deliberate choice, not a missing answer. */
+/** `null` means 供应商待填 — a deliberate choice, not a missing answer. */
 function panelSource(): string | null {
   const open = panel.value
   if (!open || open.sourceMode === 'unknown') return null
@@ -456,15 +474,38 @@ const panelProblem = computed(() => {
   if (!open) return ''
   if (open.dateMode === 'pick' && !open.date) return '先选一个日期，或改用「其它日期」填写。'
   if (!panelDate()) return '日期请按 2026-11-08 这样填写，并且确实存在。'
-  if (open.sourceMode === 'new' && !open.typedSource.trim()) return '填写商家名，或改选「商家待定」。'
-  if (open.sourceMode === 'pick' && !open.source) return '先选一个商家。'
+  if (open.step === 'date') return ''
+  if (open.sourceMode === null) return '请选择供应商，或选择「供应商待填」。'
+  if (open.sourceMode === 'new' && !open.typedSource.trim()) return '填写供应商名称，或选择「供应商待填」。'
+  if (open.sourceMode === 'pick' && !open.source) return '先选一个供应商。'
   return ''
 })
+
+const panelSourcesForDate = computed(() => {
+  const date = panelDate()
+  return board.value.dated.find((section) => section.purchaseDate === date)?.groups
+    .map((group) => group.sourceName).filter((name): name is string => !!name) ?? []
+})
+const panelOtherSources = computed(() =>
+  knownSources.value.filter((name) => !panelSourcesForDate.value.some((onDate) => sameSource(onDate, name))))
 
 function pickPanelDate(value: string) {
   if (!panel.value) return
   panel.value.dateMode = 'pick'
   panel.value.date = value
+  panel.value.step = 'source'
+  panel.value.sourceMode = null
+  panel.value.source = ''
+  panel.value.showOtherSources = false
+}
+
+function nextPanelStep() {
+  if (panel.value && panelDate()) {
+    panel.value.step = 'source'
+    panel.value.sourceMode = null
+    panel.value.source = ''
+    panel.value.showOtherSources = false
+  }
 }
 
 function pickPanelSource(mode: 'unknown' | 'pick' | 'new', value = '') {
@@ -497,7 +538,7 @@ function openPreview(item: IntakeItem) {
   preview.value = item
 }
 
-/** 卡片菜单上的「改日期 / 改商家」先把菜单收掉，再弹补填那张面板。 */
+/** 卡片菜单上的「改日期 / 改供应商」先把菜单收掉，再弹补填那张面板。 */
 function editDateOf(item: IntakeItem) {
   closeCardMenu()
   recognition.openDateEdit(item)
@@ -512,13 +553,14 @@ function editSourceOf(item: IntakeItem) {
 const archiveFix = () => recognition.archiveFix((item) => archiveItem(item, true))
 
 /**
- * 板子上三处卡片共用的接线（待归类、日期组、缺日期组）。
+ * 板子上三处卡片共用的接线（待整理、日期组、缺日期组）。
  * `BoardCards.vue` 只认这一个对象，所以三处不会各自漂走。
  */
 const cardActions: CardActions = {
   toggle, preview: openPreview, menu: openCardMenu, drag: beginDrag,
   confirmDate: confirmSuggestedDate, resume: resumeForm,
   withdraw: (item) => askWithdraw([item]), refill: askRefill,
+  archive: (item) => { void archiveItem(item, true) },
   start: (item, purchaseDate, sourceName) => { void startOne(item, purchaseDate, sourceName) },
   editSource: editSourceOf, editDate: editDateOf, startProblem
 }
@@ -611,7 +653,13 @@ const fixSource = computed<IntakeSource[]>(() => viewerSource(fixCurrent.value))
 watch(() => props.batchId, (next, previous) => {
   if (next === previous || next === null) return
   reset()
+  showNewDate.value = false
+  newDate.value = ''
   void boot()
+})
+watch(() => batch.value?.id, (id) => {
+  if (!id) return
+  try { stickerOpen.value = uni.getStorageSync(pendingPanelKey(id)) !== false } catch { stickerOpen.value = true }
 })
 watch(() => props.active, (active) => {
   if (active && batch.value) void refresh()
@@ -659,24 +707,26 @@ onUnmounted(() => {
            （`?view=organize&batch=2`）、接口和日志里——同第 13 节 ① 删掉「单据 #27」
            的那条理由。`data-batch-id` 留在元素上，浏览器实跑仍认得出是哪一批。 -->
       <view class="title-row" :data-batch-id="batch ? batch.id : undefined">
-        <text class="title">按日期和商家整理</text>
+        <text class="title">按日期和供应商整理</text>
       </view>
-      <text class="muted">从上传页点「开始/继续填表」会自动读出还没读过的日期和商家；中途离开后，返回上传页再点一次就接着读。自动读出的建议和你自己改过的会分开标明。</text>
+      <text class="muted">核对日期和供应商后，逐张开始填表；虚线标签是尚未确认的系统建议。</text>
       <view class="actions">
         <button class="ui-button secondary" @click="emit('upload')">返回上传</button>
-        <button class="ui-button secondary" :disabled="loading || moving" @click="refresh(true)">刷新</button>
+        <button v-if="batch" class="ui-button secondary" :disabled="loading || moving" @click="refresh(true)">刷新</button>
         <!-- 没有失败项时这个按钮什么也做不了，所以干脆不出现（第 18 节 ①）。 -->
         <button v-if="failedCount > 0" class="ui-button secondary" :disabled="!batch || recognizing || processing"
           @click="recognize(true)">重试识别失败项（{{ failedCount }}）</button>
         <!-- 点了「先不补了」之后，补填队列从这里回来（没有队列时不出现，同第 18 节 ①）。 -->
         <button v-if="fixQueue.length && !fixOpen" class="ui-button secondary" :disabled="!canMove"
-          @click="openFix">补填读不出的日期/商家（{{ fixQueue.length }}）</button>
-        <button v-if="lastMove" class="ui-button secondary" :disabled="moving" @click="undoLast">撤销上一步</button>
+          @click="openFix">补填读不出的日期/供应商（{{ fixQueue.length }}）</button>
       </view>
       <text v-if="batch" class="muted counts">
-        待归类 {{ board.pendingCount }} 项 · 右侧已整理 {{ groupedTotal }} 项 · 共 {{ contentTotal }} 项
+        待整理 {{ board.pendingCount }} 项 · 右侧分组 {{ groupedTotal }} 项<text
+          v-if="suggestedTotal">（其中 {{ suggestedTotal }} 项还是系统建议，没人确认过）</text><text
+          v-if="archived.length"> · 不是进货单 {{ archived.length }} 项</text>
       </text>
-      <text v-if="batch && !canMove" class="warn-text">这个批次已经结束，只能查看，不能再移动内容。</text>
+      <text v-if="batch && !canMove" class="warn-text">这个上传任务已经结束，只能查看，不能再移动内容。</text>
+      <text v-if="failedCountError && !error" class="warn-text" role="alert">{{ failedCountError }}</text>
       <!-- 后台还在读时，这一行是唯一的说法：人已经可以动手了，所以它要说「可以照常
            干活」，而不是「请等待」（2026-12-02 反馈）。 -->
       <text v-if="recognizing" class="muted" role="status">
@@ -696,47 +746,52 @@ onUnmounted(() => {
       <text>{{ lastMove.text }}</text>
       <button class="ui-button secondary" :disabled="moving" @click="undoLast">撤销这一步</button>
     </view>
-    <button v-if="narrow && batch && !stickerOpen" class="ui-card collapsed-sticker" :aria-expanded="false" @click="stickerOpen = true">
-      展开待归类（{{ board.pendingCount }}）
+    <button v-if="narrow && batch && !stickerOpen" class="ui-card collapsed-sticker" :aria-expanded="false" @click="setStickerOpen(true)">
+      展开待整理（{{ board.pendingCount }}）
     </button>
     <view v-if="conflict" class="ui-card notice conflict" role="alert">
       <text class="conflict-text">{{ conflict }}</text>
       <text class="muted">页面已经刷新成最新的样子，请确认后再移动。</text>
     </view>
-    <view v-if="error" class="ui-card notice conflict" role="alert">
+    <view v-if="error && batch" class="ui-card notice conflict" role="alert">
       <text class="conflict-text">{{ error }}</text>
       <button v-if="failed" class="ui-button secondary" :disabled="moving" @click="retryFailedMove">重试这一步</button>
     </view>
+    <view v-if="archiveError && !archived.length && !error" class="ui-card notice conflict" role="alert">{{ archiveError }}</view>
     <text v-if="notice" class="muted notice-line" role="status">{{ notice }}</text>
 
-    <text v-if="loading" class="muted" role="status">正在读取整理批次…</text>
+      <text v-if="loading" class="muted" role="status">正在读取上传任务…</text>
+    <view v-else-if="!batch && error" class="ui-card empty" role="alert">
+      <text>{{ error }}</text>
+      <button class="ui-button" @click="boot">重试读取</button>
+    </view>
     <view v-else-if="!batch" class="ui-card empty">
-      <text>当前没有正在整理的批次。</text>
+      <text>当前没有正在整理的上传任务。</text>
       <button class="ui-button" @click="emit('upload')">去上传文件</button>
     </view>
     <template v-else>
-      <view class="layout" :class="{ narrow }">
+      <view class="layout" :class="{ narrow, 'pending-empty': board.pendingCount === 0 }">
         <view v-if="!narrow || stickerOpen" ref="stickerPanel" class="ui-card column pending" :class="[zoneClass(PENDING_ZONE), { 'floating-stickers': narrow, 'dragging-origin': narrow && dragging }]"
           :style="narrow ? { left: `${stickerPosition.left}px`, top: `${stickerPosition.top}px` } : undefined"
           :data-drop-key="dropKey(PENDING_ZONE)">
           <view class="column-head">
-            <text class="section-title">待归类 · {{ board.pendingCount }} 项</text>
+            <text class="section-title">待整理 · {{ board.pendingCount }} 项</text>
             <view class="pending-head-actions">
               <button v-if="pendingBucket?.items.length" class="ui-button ghost small" @click="selectAllPending">
                 {{ pendingBucket.items.every(item => selectedIds.has(item.id)) ? '取消本页选择' : '选中本页' }}
               </button>
-              <view v-if="narrow" ref="stickerGrip" class="sticker-grip" aria-label="长按移动待归类贴片">长按移动 ⠿</view>
-              <button v-if="narrow" class="ui-button ghost small" @click="stickerOpen = false">收起</button>
+              <view v-if="narrow" ref="stickerGrip" class="sticker-grip" aria-label="长按移动待整理贴片">长按移动 ⠿</view>
+              <button v-if="narrow" class="ui-button ghost small" @click="setStickerOpen(false)">收起</button>
             </view>
           </view>
-          <text class="muted hint">
-            {{ narrow ? '长按顶部可移动贴片；按卡片右侧的拖动手柄可拖到分组，也可选中后点目标组。' : canDrag ? '按住卡片右边的手柄拖动：拖到日期标题只定日期，拖到商家组同时定日期和商家。也可以选中后点目标组的按钮。' : '选中内容后点目标组的按钮完成归类。' }}
+          <text v-if="board.pendingCount > 0" class="muted hint">
+            {{ narrow ? '长按顶部移动贴片；用卡片手柄拖入分组。' : canDrag ? '拖到日期标题只定日期；拖到供应商组同时定日期和供应商。' : '选中内容后点目标组的按钮完成整理。' }}
           </text>
           <view v-if="pendingBucket?.error" class="warn-text" role="alert">{{ pendingBucket.error }}</view>
           <text v-if="pendingBucket?.loading && !pendingBucket.items.length" class="muted" role="status">正在读取…</text>
           <view v-else-if="!pendingBucket?.items.length" class="empty-inline">
             <text v-if="contentTotal === 0">这一批还没有可整理的内容。文件切页完成后，页和表格行会出现在这里。</text>
-            <text v-else>待归类是空的——这一批的内容都已经有日期或商家了。</text>
+            <text v-else>左侧暂无内容；右侧的系统建议仍可核对。</text>
           </view>
           <view v-else class="cards">
             <BoardCards :bucket="pendingBucket" :target="PENDING" :selected-ids="selectedIds"
@@ -750,22 +805,26 @@ onUnmounted(() => {
         </view>
 
         <view class="column groups">
-          <view class="ui-card new-date">
-            <text class="section-title">新建日期类别</text>
-            <DateFieldInput v-model="newDate" label="新日期类别" :disabled="dateBusy || !canMove" />
-            <button class="ui-button" :disabled="dateBusy || !canMove || !isIsoDate(newDate.trim())" @click="addDateGroup">新建日期</button>
+          <view class="new-date" :class="{ editing: showNewDate }">
+            <button v-if="!showNewDate" class="ui-button secondary" :disabled="!canMove" @click="showNewDate = true">新建日期</button>
+            <template v-else>
+              <text class="section-title">新建日期</text>
+              <DateFieldInput v-model="newDate" label="新日期" :disabled="dateBusy || !canMove" />
+              <button class="ui-button" :disabled="dateBusy || !canMove || !isIsoDate(newDate.trim())" @click="createDateAndClose">保存日期</button>
+              <button class="ui-button ghost" :disabled="dateBusy" @click="cancelNewDate">取消</button>
+            </template>
           </view>
           <view v-if="!board.dated.length && !board.undated.length" class="ui-card empty empty-drop"
             :class="{ droppable: dragging !== null, over: hoverKey === CREATE_DROP_KEY }"
             :data-drop-key="CREATE_DROP_KEY">
             <text>还没有任何日期分组。</text>
-            <text class="muted">把待归类项拖到这里，松手后填写日期和商家；也可先选中，再点「移到…」。</text>
+            <text class="muted">把待整理项拖到这里，松手后填写日期和供应商；也可先选中，再点「移到…」。</text>
             <button class="ui-button" :disabled="!selection.length" @click="openPanel([...selection])">移到…</button>
           </view>
           <!-- ⚠️ 整块都是「只定这一天」的投放区（第 17 节 ②），不只是标题那一条：
-               用户说的「拖到 Day1 里面」指的就是这一整块。里面的商家组各有自己的
+               用户说的「拖到 Day1 里面」指的就是这一整块。里面的供应商组各有自己的
                `data-drop-key`，`closest()` 取最近的那个，所以放到某一家头上仍然是
-               「日期和商家一起定」。 -->
+               「日期和供应商一起定」。 -->
           <BoardDateSection v-for="section in board.dated" :key="section.purchaseDate"
             :section="section" :buckets="buckets" :expanded-keys="expanded" :selected-ids="selectedIds"
             :selection-count="selection.length" :can-move="canMove" :can-drag="canDrag"
@@ -779,7 +838,7 @@ onUnmounted(() => {
           <view v-if="board.undated.length" class="ui-card section">
             <view class="section-head plain">
               <view class="section-title-wrap">
-                <text class="date-label">只定了商家，还缺日期</text>
+                <text class="date-label">只定了供应商，还缺日期</text>
                 <text class="muted">给它们补一个采购日期，就会进入那一天的分组。</text>
               </view>
             </view>
@@ -787,7 +846,7 @@ onUnmounted(() => {
               <view class="group-head">
                 <text class="group-name">{{ group.sourceName }} · {{ group.itemCount }} 项</text>
                 <button class="ui-button ghost small" :disabled="loadingGroupEdit || moving || !canMove"
-                  @click="openGroupEdit('source', [group], group.sourceName ?? '', group.itemCount)">修改商家</button>
+                  @click="openGroupEdit('source', [group], group.sourceName ?? '', group.itemCount)">修改供应商</button>
                 <button class="ui-button ghost small" @click="toggleExpanded(group)">
                   {{ isExpanded(group) ? '收起' : '查看内容' }}
                 </button>
@@ -827,7 +886,7 @@ onUnmounted(() => {
           <view v-if="canMove" class="ui-card finish">
             <view class="finish-row">
               <text v-if="finishBlocked" class="muted finish-note">{{ finishBlocked }}</text>
-              <text v-else class="muted finish-note">这一批的 {{ itemCount }} 项全部填完了。收口之后这一批不再接收新文件，侧栏会显示「多张单据整理」。</text>
+              <text v-else class="muted finish-note">这个上传任务的 {{ itemCount }} 项全部填完了。确认之后它不再接收新文件，侧栏会显示「多张单据整理」。</text>
               <button class="ui-button finish-all" :disabled="!!finishBlocked || finishing"
                 :title="finishBlocked || undefined" @click="finishBatch">确认完成所有填写</button>
             </view>
@@ -841,7 +900,7 @@ onUnmounted(() => {
       <text class="select-count">已选 {{ selection.length }} 项</text>
       <view class="select-actions">
         <button class="ui-button" :disabled="moving || !canMove" @click="openPanel([...selection])">移到…</button>
-        <button class="ui-button secondary" :disabled="moving || !canMove" @click="sendToPending([...selection])">移回待归类</button>
+        <button class="ui-button secondary" :disabled="moving || !canMove" @click="sendToPending([...selection])">移回待整理</button>
         <button v-if="selection.some((item) => isHandedOff(item) && item.review_status !== 'completed')"
           class="ui-button secondary" :disabled="withdrawing" @click="askWithdraw([...selection])">
           撤回填表（{{ selection.filter((item) => isHandedOff(item) && item.review_status !== 'completed').length }}）
@@ -862,11 +921,11 @@ onUnmounted(() => {
     <view v-if="groupEdit" class="overlay" @click.self="groupEdit = null">
       <view class="ui-card sheet">
         <text class="sheet-title">
-          修改这 {{ groupEdit.items.length }} 项的{{ groupEdit.kind === 'date' ? '日期' : '商家' }}
+          修改这 {{ groupEdit.items.length }} 项的{{ groupEdit.kind === 'date' ? '日期' : '供应商' }}
         </text>
         <text class="muted">系统建议尚未写成人工决定；这里的修改会应用到这一组的所有内容。</text>
         <DateFieldInput v-if="groupEdit.kind === 'date'" v-model="groupEdit.value" label="新日期" />
-        <input v-else v-model="groupEdit.value" class="ui-input" placeholder="商家名称" aria-label="新商家名称" />
+        <input v-else v-model="groupEdit.value" class="ui-input" placeholder="供应商名称" aria-label="新供应商名称" />
         <view class="sheet-actions">
           <button class="ui-button" @click="saveGroupEdit">保存</button>
           <button class="ui-button secondary" @click="groupEdit = null">取消</button>
@@ -875,15 +934,15 @@ onUnmounted(() => {
     </view>
 
     <view v-if="sourceClash" class="overlay" @click.self="sourceClash = null">
-      <view class="ui-card sheet" role="dialog" aria-modal="true" aria-label="这些内容已经有商家">
-        <text class="sheet-title">这 {{ sourceClash.items.length }} 项已经有商家</text>
+      <view class="ui-card sheet" role="dialog" aria-modal="true" aria-label="这些内容已经有供应商">
+        <text class="sheet-title">这 {{ sourceClash.items.length }} 项已经有供应商</text>
         <text class="muted">
-          放进「{{ sourceClash.target }}」会把它们的商家改成「{{ sourceClash.target }}」。
+          放进「{{ sourceClash.target }}」会把它们的供应商改成「{{ sourceClash.target }}」。
           现在读到的是：{{ sourceClash.names.join('、') }}。
         </text>
-        <text class="muted">只改日期的话，它们会在那一天下面自成一组，商家保持不变。</text>
+        <text class="muted">只改日期的话，它们会在那一天下面自成一组，供应商保持不变。</text>
         <view class="sheet-actions">
-          <button class="ui-button" :disabled="moving" @click="resolveSourceClash(true)">只改日期，保留原商家</button>
+          <button class="ui-button" :disabled="moving" @click="resolveSourceClash(true)">只改日期，保留原供应商</button>
           <button class="ui-button secondary" :disabled="moving" @click="resolveSourceClash(false)">
             改成「{{ sourceClash.target }}」
           </button>
@@ -904,7 +963,7 @@ onUnmounted(() => {
           回到待填表状态会清空这{{ withdrawAsk.length > 1 ? '些' : '张' }}单据已经填写的数据，是否继续？
         </text>
         <text class="muted">
-          日期和商家会保留，内容回到分类好、还没开始填的状态；要连分类一起清掉，撤回后再用「移回待归类」。
+          日期和供应商会保留，内容回到已整理、还没开始填表的状态；要清除整理结果，撤回后再用「移回待整理」。
           同一张草稿里的其它页会一起撤回。
         </text>
         <view class="sheet-actions">
@@ -919,8 +978,8 @@ onUnmounted(() => {
         <text class="sheet-title">重新填写这张单据？</text>
         <text class="muted">确认清空数据，重新填写吗？</text>
         <text class="muted">
-          这张单据已经完成。清空之后它填过的行没有了，已经入账的采购记录会一并撤销，价格历史里不再计入；
-          日期和商家保留，同一张单据里的其它页一起重来。
+          这张单据已经完成。清空之后它填过的行没有了，已经入库的采购记录会一并撤销，价格历史里不再计入；
+          日期和供应商保留，同一张单据里的其它页一起重来。
         </text>
         <text v-if="refillError" class="conflict-text" role="alert">{{ refillError }}</text>
         <view class="sheet-actions">
@@ -958,11 +1017,7 @@ onUnmounted(() => {
         </template>
         <template v-else>
           <button class="ui-button" :disabled="!canMove" @click="menuPanel">把这一张移到…</button>
-          <button class="ui-button secondary" :disabled="!canMove" @click="menuPending">移回待归类</button>
-          <!-- U01a（导师第 8 条）：废油回收单、外卖平台出餐单一下归档，不用删掉、
-               也不用一行行写跳过原因。⚠️ 它不是红的——归档不丢任何东西。 -->
-          <button class="ui-button secondary" :disabled="!canMove || archiveBusy"
-            @click="archiveItem(cardMenu, true)">这不是进货单</button>
+          <button class="ui-button secondary" :disabled="!canMove" @click="menuPending">移回待整理</button>
         </template>
         <button class="ui-button secondary" @click="menuToggle">
           {{ selectedIds.has(cardMenu.id) ? '取消选中' : '选中这一张' }}
@@ -977,14 +1032,14 @@ onUnmounted(() => {
       <view class="ui-card sheet" role="dialog" aria-modal="true" aria-label="删除本张单据">
         <text class="sheet-title">删除{{ deleteAsk.review_invoice_id !== null ? '本张单据' : '这一张内容' }}？</text>
         <text class="muted">{{ deleteAsk.original_name }} · {{ cardLocation(deleteAsk) }}</text>
-        <text v-if="deleteLoading" class="muted">正在核对单据和入账记录…</text>
+        <text v-if="deleteLoading" class="muted">正在核对单据和入库记录…</text>
         <template v-else-if="deleteAsk.review_invoice_id !== null && deleteInvoice">
           <text class="muted">这张单据填过的内容会清空，关联的 {{ deleteInvoice.intake_sources.length }} 项内容会从整理页一起移除。</text>
           <text v-if="deleteInvoice.lines.some((line) => line.status === 'confirmed')" class="conflict-text">
-            已入账的 {{ deleteInvoice.lines.filter((line) => line.status === 'confirmed').length }} 行采购记录会作废，不再计入价格统计；修改历史保留。
+            已入库的 {{ deleteInvoice.lines.filter((line) => line.status === 'confirmed').length }} 行采购记录会作废，不再计入价格统计；修改历史保留。
           </text>
         </template>
-        <text v-else-if="deleteAsk.review_invoice_id === null" class="muted">这张内容及其分类、识别建议会从整理页移除。若它是文件的最后一项，重新上传该文件会从头开始。</text>
+        <text v-else-if="deleteAsk.review_invoice_id === null" class="muted">这张内容及其整理结果、识别建议会从整理页移除。若它是文件的最后一项，重新上传该文件会从头开始。</text>
         <text v-if="deleteError" class="conflict-text" role="alert">{{ deleteError }}</text>
         <view class="sheet-actions">
           <button class="ui-button danger" :disabled="deleting || deleteLoading || (deleteAsk.review_invoice_id !== null && !deleteInvoice)"
@@ -997,7 +1052,7 @@ onUnmounted(() => {
     <view v-if="deleteSelectedAsk" class="overlay" @click.self="closeDeleteSelected">
       <view class="ui-card sheet" role="dialog" aria-modal="true" aria-label="删除选中的内容">
         <text class="sheet-title">删除选中的 {{ deleteSelectedAsk.length }} 项？</text>
-        <text class="muted">这几页/行的分类与识别建议会一起删掉，不能反悔；要恢复只能重新上传那份文件，之前做过的分类不会回来。</text>
+        <text class="muted">这几页/行的整理结果与识别建议会一起删掉，不能反悔；要恢复只能重新上传那份文件，之前做过的整理不会回来。</text>
         <text class="muted">原件还留着，别的上传任务不受影响。</text>
         <text v-if="deleteSelectedError" class="conflict-text" role="alert">{{ deleteSelectedError }}</text>
         <view class="sheet-actions">
@@ -1010,39 +1065,69 @@ onUnmounted(() => {
     </view>
 
     <view v-if="panel" class="overlay" @click.self="panel = null">
-      <view class="ui-card sheet wide">
-        <text class="sheet-title">把 {{ panel.items.length }} 项移到</text>
-        <text class="field-label">采购日期</text>
-        <view class="choices">
-          <button v-for="section in board.dated" :key="section.purchaseDate" class="choice"
-            :class="{ active: panel.dateMode === 'pick' && panel.date === section.purchaseDate }"
-            @click="pickPanelDate(section.purchaseDate)">
-            {{ monthDayLabel(section.purchaseDate) }}
-          </button>
-          <button class="choice" :class="{ active: panel.dateMode === 'type' }" @click="panel.dateMode = 'type'">
-            其它日期
-          </button>
+      <view class="ui-card sheet wide" role="dialog" aria-modal="true" aria-label="移动单据">
+        <text class="sheet-title">{{ panel.step === 'date' ? '移到哪一天？' : '移到哪位供应商？' }}</text>
+        <view class="move-selection">
+          <text class="field-label">已选 {{ panel.items.length }} 项</text>
+          <text v-for="item in panel.items.slice(0, 3)" :key="item.id" class="muted move-item">
+            {{ item.original_name }} · {{ cardLocation(item) }}
+          </text>
+          <text v-if="panel.items.length > 3" class="muted">另有 {{ panel.items.length - 3 }} 项</text>
         </view>
-        <DateFieldInput v-if="panel.dateMode === 'type'" v-model="panel.typedDate" label="采购日期" />
-        <text class="field-label">商家</text>
-        <view class="choices">
-          <button class="choice" :class="{ active: panel.sourceMode === 'unknown' }" @click="pickPanelSource('unknown')">
-            商家待定（只定日期）
-          </button>
-          <button v-for="name in knownSources" :key="name" class="choice"
-            :class="{ active: panel.sourceMode === 'pick' && panel.source === name }"
-            @click="pickPanelSource('pick', name)">{{ name }}</button>
-          <button class="choice" :class="{ active: panel.sourceMode === 'new' }" @click="pickPanelSource('new')">
-            新的商家
-          </button>
-        </view>
-        <input v-if="panel.sourceMode === 'new'" v-model="panel.typedSource" class="ui-input" placeholder="纸面上的商家名"
-          aria-label="商家名" />
-        <text v-if="panelProblem" class="warn-text">{{ panelProblem }}</text>
-        <view class="sheet-actions">
-          <button class="ui-button" :disabled="!!panelProblem || moving" @click="submitPanel">确定移动</button>
-          <button class="ui-button secondary" @click="panel = null">取消</button>
-        </view>
+        <template v-if="panel.step === 'date'">
+          <text class="field-label">选择日期</text>
+          <view class="choices">
+            <button v-for="section in board.dated" :key="section.purchaseDate" class="choice"
+              @click="pickPanelDate(section.purchaseDate)">{{ fullDateLabel(section.purchaseDate) }}</button>
+            <button class="choice" :class="{ active: panel.dateMode === 'type' }" @click="panel.dateMode = 'type'">
+              其它日期
+            </button>
+          </view>
+          <DateFieldInput v-if="panel.dateMode === 'type'" v-model="panel.typedDate" label="采购日期" />
+          <view class="sheet-actions">
+            <button v-if="panel.dateMode === 'type'" class="ui-button" :disabled="!panelDate()" @click="nextPanelStep">继续选供应商</button>
+            <button class="ui-button secondary" @click="panel = null">取消</button>
+          </view>
+        </template>
+        <template v-else>
+          <view class="move-date">
+            <text>日期：{{ fullDateLabel(panelDate()) }}</text>
+            <button class="ui-button ghost" @click="panel.step = 'date'">改日期</button>
+          </view>
+          <text class="field-label">选择供应商</text>
+          <view class="choices">
+            <button class="choice" :class="{ active: panel.sourceMode === 'unknown' }" @click="pickPanelSource('unknown')">
+              供应商待填（只定日期）
+            </button>
+            <button v-for="name in panelSourcesForDate" :key="name" class="choice"
+              :class="{ active: panel.sourceMode === 'pick' && sameSource(panel.source, name) }"
+              @click="pickPanelSource('pick', name)">{{ name }}</button>
+            <button v-if="panelOtherSources.length" class="choice" @click="panel.showOtherSources = !panel.showOtherSources">
+              {{ panel.showOtherSources ? '收起其他供应商' : '其他供应商' }}
+            </button>
+          </view>
+          <view v-if="panel.showOtherSources" class="choices">
+            <button v-for="name in panelOtherSources" :key="name" class="choice"
+              :class="{ active: panel.sourceMode === 'pick' && sameSource(panel.source, name) }"
+              @click="pickPanelSource('pick', name)">{{ name }}</button>
+          </view>
+          <!-- ⚠️ 它自己也要包一层 `.choices`：`.choice` 在 flex 行里才是一个按钮的宽度，
+               直接摆在 sheet 这根竖列里会被拉满整行，看着比上面三个选项重一级。 -->
+          <view class="choices">
+            <button class="choice" :class="{ active: panel.sourceMode === 'new' }" @click="pickPanelSource('new')">新的供应商</button>
+          </view>
+          <input v-if="panel.sourceMode === 'new'" v-model="panel.typedSource" class="ui-input" placeholder="纸面上的供应商名称"
+            aria-label="供应商名称" />
+          <!-- 刚进这一步什么都还没选，这不是错误：用灰字说下一步做什么，待核黄留给
+               真填错的那一种（选了「新的供应商」却没写名字）。 -->
+          <text v-if="panel.sourceMode === null" class="muted">选一个供应商；这张纸上读不出来就选「供应商待填」，日期照样写进去。</text>
+          <text v-else-if="panelProblem" class="warn-text">{{ panelProblem }}</text>
+          <text v-else class="muted">将移到 {{ fullDateLabel(panelDate()) }} · {{ panelSource() ?? '供应商待填' }}</text>
+          <view class="sheet-actions">
+            <button class="ui-button" :disabled="!!panelProblem || moving" @click="submitPanel">确定移动</button>
+            <button class="ui-button secondary" @click="panel = null">取消</button>
+          </view>
+        </template>
       </view>
     </view>
 
@@ -1053,7 +1138,7 @@ onUnmounted(() => {
             <text class="sheet-title">{{ preview.original_name }} · {{ cardLocation(preview) }}</text>
             <text v-if="preview.decided_purchase_date || preview.decided_source_name" class="muted">
               已确认：{{ preview.decided_purchase_date ? monthDayLabel(preview.decided_purchase_date) : '日期待定' }}
-              / {{ preview.decided_source_name ?? '商家待定' }}
+              / {{ preview.decided_source_name ?? '供应商待填' }}
             </text>
             <text v-for="chip in suggestionsOf(preview)" :key="chip.id" class="muted">
               建议 {{ chip.text }} · {{ chip.basis }}（未确认）
@@ -1062,7 +1147,7 @@ onUnmounted(() => {
           </view>
           <button class="ui-button secondary" @click="preview = null">关闭</button>
         </view>
-        <OriginalDocumentViewer class="preview-viewer" :files="[]" :sources="previewSource" eyebrow="批次原件"
+        <OriginalDocumentViewer class="preview-viewer" :files="[]" :sources="previewSource" eyebrow="单据原件"
           :is-fake="preview.recognition.is_fake === true" :focus="null" :visible="true" />
       </view>
     </view>
@@ -1072,7 +1157,7 @@ onUnmounted(() => {
       后台还在读别的页，所以这里只管「这一张读不出来的」，不打断识别。
 
       ⚠️ 这一页上**只有两样东西**：原图，和下面要填的那一格（2026-12-02 反馈）。
-      原来还有文件名、页号、识别失败原因、「商家已读出」、一句「填好的值算人工
+      原来还有文件名、页号、识别失败原因、「供应商已读出」、一句「填好的值算人工
       已确认」，加上查看器自己那一排（文件名、第几页、上一页/下一页、缩放、下载）
       ——十来行字围着一个空格子，人反而不知道自己要干什么。要填什么写在最上面
       一行，大字；其余全部拿掉，查看器的头和工具条用 CSS 收起来。
@@ -1089,7 +1174,7 @@ onUnmounted(() => {
             ? `${fixPick.item.original_name} ${cardLocation(fixPick.item)}`
             : `还有 ${fixQueue.length} 张要补` }}</text>
         </view>
-        <OriginalDocumentViewer class="fix-viewer" :files="[]" :sources="fixSource" eyebrow="批次原件"
+        <OriginalDocumentViewer class="fix-viewer" :files="[]" :sources="fixSource" eyebrow="单据原件"
           :is-fake="fixCurrent.recognition.is_fake === true" :focus="null" :visible="true" />
         <!-- 这行大字挨着格子，不在页顶（2026-12-02 反馈）：要填什么和在哪儿填是
              同一件事，隔着一整张原图就又要人自己把两头连起来。 -->
@@ -1098,12 +1183,12 @@ onUnmounted(() => {
           <DateFieldInput v-if="fixMissing.includes('purchase_date')" class="fix-date"
             v-model="fixDraft.date" label="采购日期" :disabled="fixSaving" />
           <input v-if="fixMissing.includes('source_name')" v-model="fixDraft.source"
-            class="ui-input fix-source" placeholder="商家名称" aria-label="商家名称" :disabled="fixSaving" />
+            class="ui-input fix-source" placeholder="供应商名称" aria-label="供应商名称" :disabled="fixSaving" />
           <button class="ui-button fix-save" :disabled="!fixReady || fixSaving || moving" @click="saveFix">
             {{ fixSaving ? '正在保存…' : !fixPick && fixQueue.length > 1 ? '保存并看下一张' : '保存' }}
           </button>
         </view>
-        <!-- 商家靠点的比打字快，所以这几个名字留着；只在真缺商家时出现。 -->
+        <!-- 供应商靠点的比打字快，所以这几个名字留着；只在真缺供应商时出现。 -->
         <view v-if="fixMissing.includes('source_name') && fixChoices.length" class="choices fix-choices">
           <button v-for="name in fixChoices" :key="name" class="choice"
             :class="{ active: sameSource(fixDraft.source, name) }"
@@ -1112,13 +1197,19 @@ onUnmounted(() => {
         <!-- 归档失败时错误要写在这张面板上：那一折（`archived-card`）此刻在遮罩底下。 -->
         <text v-if="archiveError" class="conflict-text fix-archive-error" role="alert">{{ archiveError }}</text>
         <!-- 自己挑的那一张没有队列可跳，所以只给一个「取消」。
-             「这张不是进货单」靠右：左边两个是「这张先放着」，它是**对这张纸的决定**。 -->
+             「这张不是进货单」靠右：左边两个是「这张先放着」，它是**对这张纸的决定**。
+
+             ⚠️ 它**只在补填队列这条路上出现**（2026-12-15 第 3 次用户反馈）：队列是自己
+             弹出来的，人没点过任何卡片，卡片这时还压在遮罩底下，所以 R06 这种废油回收单
+             必须能在这儿就地处理掉。而点卡片上「改日期 / 改供应商」进来的那条路
+             （`fixPick`），人刚刚才从那张卡片上过来，同一个出口就在卡片上，这里再放一个
+             就是同一件事问两遍。 -->
         <view class="fix-later">
           <button v-if="!fixPick" class="ui-button secondary" :disabled="fixSaving" @click="skipFix">这张先跳过</button>
           <button class="ui-button ghost" :disabled="fixSaving" @click="closeFix">
             {{ fixPick ? '取消' : '先不补了' }}
           </button>
-          <button class="ui-button warning fix-archive" :disabled="fixSaving || archiveBusy" @click="archiveFix">
+          <button v-if="!fixPick" class="ui-button warning fix-archive" :disabled="fixSaving || archiveBusy" @click="archiveFix">
             {{ archiveBusy ? '正在归档…' : '这张不是进货单' }}
           </button>
         </view>
@@ -1126,21 +1217,21 @@ onUnmounted(() => {
     </view>
 
     <view v-if="dragging" class="drag-ghost" :style="{ left: `${dragging.x}px`, top: `${dragging.y}px` }">
-      <text>{{ hoverKey === CREATE_DROP_KEY ? '松手填写日期和商家' : `${dragging.count} 项` }}</text>
+      <text>{{ hoverKey === CREATE_DROP_KEY ? '松手填写日期和供应商' : `${dragging.count} 项` }}</text>
     </view>
 
     <!-- 识别一页十几秒，这段时间里右边的分组自己在变。整页先停住，转着的那圈和
          「已读取 N 项」说明它在做什么。**没有百分比**：后端给的是一项一项的结果，
          拿它编一条进度条就是编数字（同 F05 识别任务卡的口径）。 -->
     <view v-if="busy" class="overlay busy" role="status" aria-live="polite" aria-busy="true"
-      aria-label="正在自动分类">
+      aria-label="正在自动整理">
       <view class="ui-card busy-card">
         <view class="spinner" aria-hidden="true"><view class="ring"></view></view>
-        <text class="sheet-title">{{ splitting ? '正在拆分文件' : '正在自动分类' }}</text>
+        <text class="sheet-title">{{ splitting ? '正在拆分文件' : '正在自动整理' }}</text>
         <text class="muted">
           {{ splitting
-            ? '文件还在按页切开，切完就接着读日期和商家。'
-            : `正在同时读 ${RECOGNIZE_CHUNK} 页的日期和商家，扫描页通常一页十几秒。` }}
+            ? '文件还在按页切开，切完就接着读日期和供应商。'
+            : `正在同时读 ${RECOGNIZE_CHUNK} 页的日期和供应商，扫描页通常一页十几秒。` }}
         </text>
       </view>
     </view>
@@ -1153,10 +1244,10 @@ onUnmounted(() => {
 .title-row { position: relative; display: flex; align-items: center; gap: 6px; }
 .title { font-size: 21px; font-weight: 700; }
 /* 「▾」挨着标题：它说的是「这一批还能怎么看」，不是一个动作。 */
-.muted { color: var(--muted); font-size: 13px; line-height: 1.6; }
-.counts { font-size: 13px; font-weight: 650; }
+.muted { color: var(--muted); font-size: 14px; line-height: 1.6; }
+.counts { font-size: 14px; font-weight: 650; }
 .actions { display: flex; flex-wrap: wrap; gap: 10px; }
-.warn-text { color: var(--warning); font-size: 13px; }
+.warn-text { color: var(--warning); font-size: 14px; }
 .notice { display: flex; flex-direction: column; gap: 8px; padding: 14px 18px; }
 .notice-title { font-weight: 650; }
 .notice.undo { flex-direction: row; align-items: center; justify-content: space-between; gap: 12px; border-color: var(--green); background: #f3f8f3; }
@@ -1170,8 +1261,9 @@ onUnmounted(() => {
 .notice-line { padding: 0 4px; }
 .empty { display: flex; flex-direction: column; align-items: flex-start; gap: 10px; padding: 20px; }
 .empty-drop { min-height: 180px; }
-.empty-inline { padding: 8px 0; color: var(--muted); font-size: 13px; line-height: 1.6; }
+.empty-inline { padding: 8px 0; color: var(--muted); font-size: 14px; line-height: 1.6; }
 .layout { display: grid; grid-template-columns: minmax(300px, 360px) 1fr; gap: 12px; align-items: start; }
+.layout.pending-empty { grid-template-columns: 200px minmax(0, 1fr); }
 .layout.narrow { grid-template-columns: 1fr; }
 .column { min-width: 0; }
 .pending { position: sticky; top: 12px; max-height: calc(100vh - 24px); overflow-y: auto; display: flex; flex-direction: column; gap: 10px; padding: 16px; }
@@ -1179,25 +1271,30 @@ onUnmounted(() => {
 .pending-head-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
 .collapsed-sticker { align-self: flex-start; min-height: 44px; margin: 0; padding: 10px 16px; border: 1px solid var(--green); border-radius: 9px; background: #eef6ef; color: var(--green); font-size: 14px; font-weight: 700; cursor: pointer; }
 .collapsed-sticker::after { border: 0; }
-.sticker-grip { min-height: 44px; display: flex; align-items: center; padding: 6px 10px; border: 1px dashed var(--green); border-radius: 8px; color: var(--green); font-size: 12px; font-weight: 650; cursor: grab; touch-action: none; user-select: none; }
+.sticker-grip { min-height: 44px; display: flex; align-items: center; padding: 6px 10px; border: 1px dashed var(--green); border-radius: 8px; color: var(--green); font-size: 14px; font-weight: 650; cursor: grab; touch-action: none; user-select: none; }
 .section-title { font-size: 16px; font-weight: 650; }
-.hint { font-size: 12px; }
+.hint { font-size: 14px; }
 .cards { display: flex; flex-direction: column; gap: 8px; }
 .groups { display: flex; flex-direction: column; gap: 12px; }
+.new-date { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.new-date.editing { padding: 14px 16px; border: 1px solid var(--line); border-radius: 10px; background: #fff; }
 .section { display: flex; flex-direction: column; gap: 8px; padding: 14px 16px; }
 .section-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; padding: 8px; border: 1px dashed transparent; border-radius: 8px; }
 .section-title-wrap { min-width: 0; display: flex; flex-direction: column; gap: 2px; }
 .date-label { font-size: 18px; font-weight: 700; }
 .group { display: flex; flex-direction: column; gap: 8px; padding: 10px; border: 1px solid var(--line); border-radius: 8px; }
 .group-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
-.group-name { font-size: 15px; font-weight: 650; overflow-wrap: anywhere; }
+.group-name { font-size: 16px; font-weight: 650; overflow-wrap: anywhere; }
 .group-name.unknown { color: var(--warning); }
 .group-actions { display: flex; flex-wrap: wrap; gap: 8px; }
-.ui-button.small { min-height: 44px; padding: 6px 10px; font-size: 13px; font-weight: 500; }
+.ui-button.small { min-height: 44px; padding: 6px 10px; font-size: 14px; font-weight: 500; }
 /* A drop zone only announces itself while something is being dragged. */
 .droppable { border: 1px dashed var(--green); background: #f6faf6; }
 .over { border: 2px solid var(--green); background: #e6f1e9; }
-.finish { display: flex; flex-direction: column; gap: 8px; }
+/* ⚠️ `padding` 不能省：`.ui-card` 自己不带（`tokens.css`），漏了这一行，页尾那段话和
+   「确认完成所有填写」就直接贴在卡片边框上。取值与下面的 `.archived` 一致。
+   （2026-12-15 改动后 critique，检测器报 cramped-padding；这是旧漏，不是这一轮改出来的。） */
+.finish { display: flex; flex-direction: column; gap: 8px; padding: 14px 18px; }
 .finish-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 12px; }
 .finish-note { flex: 1 1 220px; text-align: right; }
 /* U01a 的「已归档」那一折。灰调，不抢收口按钮的注意力——它是一摞处理完的纸。
@@ -1214,16 +1311,19 @@ onUnmounted(() => {
 .select-count { font-size: 15px; font-weight: 650; }
 .select-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 /* 暗着的那个「删除选中」把原因写在这里，而不是等人点下去才说。 */
-.select-note { flex: 1 1 100%; color: var(--muted); font-size: 13px; line-height: 1.5; }
+.select-note { flex: 1 1 100%; color: var(--muted); font-size: 14px; line-height: 1.5; }
 @media (max-width: 899px), (max-width: 1199px) and (orientation: portrait), (max-width: 1199px) and (pointer: coarse) {
   .select-bar { bottom: calc(66px + env(safe-area-inset-bottom)); padding-bottom: 12px; }
 }
 .overlay { position: fixed; inset: 0; z-index: 20; display: flex; align-items: center; justify-content: center; padding: 16px; background: var(--dialog-scrim); }
 .sheet { width: min(100%, 420px); max-height: 86vh; overflow-y: auto; display: flex; flex-direction: column; gap: 10px; padding: 20px; }
 .sheet.wide { width: min(100%, 520px); }
-.sheet-title { font-size: 16px; font-weight: 700; overflow-wrap: anywhere; }
+.sheet-title { font-size: 18px; font-weight: 700; overflow-wrap: anywhere; }
 .sheet-actions { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 4px; }
-.field-label { margin-top: 6px; font-size: 13px; font-weight: 650; }
+.field-label { margin-top: 6px; font-size: 14px; font-weight: 650; }
+.move-selection { display: flex; flex-direction: column; gap: 2px; padding-bottom: 10px; border-bottom: 1px solid var(--line); }
+.move-item { overflow-wrap: anywhere; }
+.move-date { display: flex; align-items: center; justify-content: space-between; gap: 10px; font-size: 16px; font-weight: 650; }
 .choices { display: flex; flex-wrap: wrap; gap: 8px; }
 .choice { min-height: 44px; margin: 0; padding: 8px 12px; border: 1px solid var(--line); border-radius: 8px; background: #fff; color: var(--ink); font-size: 14px; cursor: pointer; }
 .choice::after { border: 0; }
@@ -1274,7 +1374,7 @@ onUnmounted(() => {
 @keyframes organizer-spin { to { transform: rotate(360deg); } }
 /* 关掉动效的系统里仍要看得出它在动，但慢到不会引起不适。 */
 @media (prefers-reduced-motion: reduce) { .ring { animation-duration: 2400ms; } }
-.drag-ghost { position: fixed; z-index: 30; margin: 8px 0 0 8px; padding: 6px 12px; border-radius: 8px; background: var(--green); color: #fff; font-size: 13px; font-weight: 700; pointer-events: none; box-shadow: 3px 3px 0 0 rgba(23, 59, 46, .35), 6px 6px 0 0 rgba(23, 59, 46, .18); }
+.drag-ghost { position: fixed; z-index: 30; margin: 8px 0 0 8px; padding: 6px 12px; border-radius: 8px; background: var(--green); color: #fff; font-size: 14px; font-weight: 700; pointer-events: none; box-shadow: 3px 3px 0 0 rgba(23, 59, 46, .35), 6px 6px 0 0 rgba(23, 59, 46, .18); }
 @media (max-width: 899px) {
   .head { padding: 16px; }
   .section { padding: 12px; }
@@ -1285,6 +1385,6 @@ onUnmounted(() => {
   .floating-stickers .column-head { position: sticky; top: -10px; z-index: 1; padding: 5px 0; background: #fffef8; }
   .floating-stickers .section-title { font-size: 14px; }
   .floating-stickers .pending-head-actions { width: 100%; justify-content: space-between; }
-  .floating-stickers .pending-head-actions .ui-button { min-height: 40px; }
+  .floating-stickers .pending-head-actions .ui-button { min-height: 44px; }
 }
 </style>

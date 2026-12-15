@@ -88,6 +88,21 @@ export function yearLabel(iso: string | null): string {
 }
 
 /**
+ * `2026-11-08` → `2026 年 11 月 8 日`。
+ *
+ * 用在**选日期和确认日期**的地方：「移到…」面板的日期按钮、卡片上那句「开始填表会
+ * 确认系统建议」。板子上的日期标题仍用 `monthDayLabel` 加一行年份——那里年份是分组
+ * 的属性；而要人当场认一个日期时，年月日得在同一行里连着读（第 3 次 critique F15：
+ * 只写月日，跨年会选错）。⚠️ 不写成 `2026-11-08`：这一页其余地方都说「11 月 8 日」，
+ * 中间冒出一个 ISO 串就是两种日期写法。
+ */
+export function fullDateLabel(iso: string | null): string {
+  const match = iso ? /^(\d{4})-(\d{2})-(\d{2})$/.exec(iso) : null
+  if (!match) return iso ?? '日期待定'
+  return `${match[1]} 年 ${Number(match[2])} 月 ${Number(match[3])} 日`
+}
+
+/**
  * True for a date this app will send as `purchase_date`.
  *
  * The calendar check matters: `2026-02-31` parses in some engines and the
@@ -149,15 +164,15 @@ export function formState(item: IntakeItem): {
     // 2026-11-24 反馈（第 20 节）：完成了也得能重来。原来这里只有「查看单据」，
     // 想重填得自己去单据里逐行撤销确认——那是系统内部的做法，不是老板的做法。
     return { label: '已完成',
-      note: `这张单据${draft}已经完成；要重填，点「重新填写」清空它重来，已入账的采购会一并撤销。`,
+      note: `这张单据${draft}已经完成；要重填，点「重新填写」清空它重来，已入库的采购会一并撤销。`,
       action: 'refill' }
   }
   if (item.review_status === 'voided') {
     return { label: '草稿已作废', note: `这一项的填表草稿${draft}已经作废；撤回后可以重新开始填表。`,
       action: 'withdraw' }
   }
-  return { label: '编辑中',
-    note: `正在填表${draft}；要改日期或商家，可在填表页修改分类，或点右边的「撤回填表」退回。`,
+  return { label: '填表中',
+    note: `正在填表${draft}；要改日期或供应商，可在填表页修改，或点「撤回填表」退回。`,
     action: 'resume' }
 }
 
@@ -172,18 +187,18 @@ export function formState(item: IntakeItem): {
  * never sends "the whole group" by itself.
  */
 export function handoffProblem(items: IntakeItem[], allowSuggested = false): string {
-  if (!items.length) return '先选中要送审的内容。'
-  if (items.length > 20) return '一次最多送审 20 项，请分几次送。'
+  if (!items.length) return '先选中要填表的内容。'
+  if (items.length > 20) return '一次最多填写 20 项，请分几次填写。'
   if (items.some(isHandedOff)) return '选中的内容里有正在填表的，请取消选中它们，或先撤回填表。'
   if (!allowSuggested && items.some((item) => !item.decided_purchase_date || !item.decided_source_name)) {
-    return '先确认采购日期和商家，再送入审核。'
+    return '先确认采购日期和供应商，再开始填表。'
   }
   if (!allowSuggested) {
     const groups = new Set(items.map((item) => `${item.decided_purchase_date}|${item.decided_source_name}`))
-    if (groups.size !== 1) return '一次送审只能选同一天、同一商家的内容。'
+    if (groups.size !== 1) return '一次只能填写同一天、同一供应商的内容。'
   }
   if (new Set(items.map((item) => item.kind)).size !== 1) {
-    return '表格行和图片/PDF 页要分别送审。'
+    return '表格行和图片/PDF 页要分别填表。'
   }
   return ''
 }
@@ -215,8 +230,8 @@ export function sameSource(left: string | null, right: string | null): boolean {
 export function missingLabel(item: IntakeItem): string {
   const noDate = item.decided_purchase_date === null
   const noSource = item.decided_source_name === null
-  if (noDate && noSource) return '缺日期和商家'
-  if (noSource) return '缺商家'
+  if (noDate && noSource) return '缺日期和供应商'
+  if (noSource) return '缺供应商'
   if (noDate) return '缺日期'
   return ''
 }
@@ -279,7 +294,7 @@ export function recognitionNote(item: IntakeItem): string {
   if (reading.status === 'failed') return '这张纸读取失败'
   const notes: string[] = []
   if (!item.candidates.some((candidate) => candidate.field === 'source_name')) {
-    notes.push('读过了，纸面上没找到商家')
+    notes.push('读过了，纸面上没找到供应商')
   }
   if (reading.date_assumed_order) {
     // 第 15 节：日/月顺序定不死时按美式月/日/年读。说出依据，不说「要人工确认」
@@ -399,13 +414,41 @@ export function alreadyThere(item: IntakeItem, zone: DropZone): boolean {
     && item.decided_source_name === target.sourceName
 }
 
+/** 这张卡片现在**显示**在哪一天：人定的优先，其次纸面读出的那个建议。 */
+export function shownDateOf(item: IntakeItem): string | null {
+  if (item.decided_purchase_date !== null) return item.decided_purchase_date
+  return item.candidates.find(
+    (candidate) => candidate.field === 'purchase_date' && candidate.value)?.value ?? null
+}
+
+/**
+ * 这一下**只是把系统建议确认下来，卡片一步没动**。
+ *
+ * ⚠️ 这不是 `alreadyThere()`。那个问的是「人确认过的值是不是已经等于要写的值」，
+ * 等于就根本不发命令。这个问的是另一件事：**屏幕上这张卡片本来就摆在目标那一组里**
+ * （它是按系统建议分的组），只是那个值还挂着「尚未确认」。于是把它拖到自己这一组，
+ * 东西一步没动，但库里确实从「系统猜的」变成了「人定的」。
+ *
+ * 2026-12-15 用户反馈：这种时候横幅写「已把 1 项移到 7 月 9 日 / The Oil Doctors」
+ * 是在说谎——没有任何东西被移动。行为保留（这条路确实有用，撤销也有意义：撤回去
+ * 就是取消这次确认），只把话说成实际发生的事。
+ */
+export function onlyConfirms(item: IntakeItem, zone: DropZone): boolean {
+  const action = zoneAction(zone)
+  if (action === 'clear' || alreadyThere(item, zone)) return false
+  const target = zoneTarget(zone)
+  if ((action === 'date' || action === 'group') && shownDateOf(item) !== target.purchaseDate) return false
+  if ((action === 'source' || action === 'group') && !sameSource(knownSourceOf(item), target.sourceName)) return false
+  return true
+}
+
 /** 「11 月 8 日 / Costco」 — used in the undo banner, so it names the real target. */
 export function zoneLabel(zone: DropZone): string {
-  if (zone.kind === 'pending') return '待归类'
-  if (zone.kind === 'source') return `商家 ${zone.sourceName}`
+  if (zone.kind === 'pending') return '待整理'
+  if (zone.kind === 'source') return `供应商 ${zone.sourceName}`
   const date = monthDayLabel(zone.purchaseDate)
   const year = yearLabel(zone.purchaseDate)
   const dated = `${date}${year ? `（${year}）` : ''}`
-  if (zone.kind === 'date' || zone.sourceName === null) return `${dated} / 商家待定`
+  if (zone.kind === 'date' || zone.sourceName === null) return `${dated} / 供应商待填`
   return `${dated} / ${zone.sourceName}`
 }

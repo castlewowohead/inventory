@@ -1,5 +1,5 @@
 /**
- * 读日期和商家，以及读不出来时的补填队列。
+ * 读日期和供应商，以及读不出来时的补填队列。
  *
  * ### 遮罩只罩到第一批读完
  *
@@ -9,7 +9,7 @@
  *
  * ### 补填队列
  *
- * **读完一页算一页**，读不出日期/商家的那张立刻排进来。这些页等多久都不会自己
+ * **读完一页算一页**，读不出日期/供应商的那张立刻排进来。这些页等多久都不会自己
  * 变好——识别已经跑完了，纸上那一格就是没读出来。后台还在读别的页，人这时候
  * 正好把它们补掉，两件事叠在一起走。
  */
@@ -93,13 +93,13 @@ export function useRecognition(
     if (picked && picked.fields.length === 1) {
       const date = picked.fields[0] === 'purchase_date'
       const has = date ? picked.item.decided_purchase_date : picked.item.decided_source_name
-      return `请${has ? '修改' : '填写'}这张单据的${date ? '日期' : '商家'}`
+      return `请${has ? '修改' : '填写'}这张单据的${date ? '日期' : '供应商'}`
     }
-    if (fixMissing.value.length === 2) return '请填写这张单据的日期和商家'
-    if (fixMissing.value[0] === 'source_name') return '请填写这张单据的商家'
+    if (fixMissing.value.length === 2) return '请填写这张单据的日期和供应商'
+    if (fixMissing.value[0] === 'source_name') return '请填写这张单据的供应商'
     return '请填写这张单据的日期'
   })
-  /** 这一张缺的那几格都填上了才算补完；只缺商家时不要求填日期，反之亦然。 */
+  /** 这一张缺的那几格都填上了才算补完；只缺供应商时不要求填日期，反之亦然。 */
   const fixReady = computed(() => {
     const missing = fixMissing.value
     if (!missing.length) return false
@@ -107,7 +107,7 @@ export function useRecognition(
     if (missing.includes('source_name') && !fixDraft.value.source.trim()) return false
     return true
   })
-  /** 补填面板里能直接点的商家名：这张纸自己读出的，加上这一批已经有的。 */
+  /** 补填面板里能直接点的供应商名：这张纸自己读出的，加上这一批已经有的。 */
   const fixChoices = computed(() => {
     const paper = fixCurrent.value ? paperSourceOf(fixCurrent.value) : null
     return [...new Set([...(paper ? [paper] : []), ...board.knownSources.value])]
@@ -137,7 +137,7 @@ export function useRecognition(
     const batchId = batch.value.id
     recognizing.value = true
     recognizedCount.value = 0
-    notice.value = '正在读取日期和商家；扫描页可能需要几分钟。'
+    notice.value = '正在读取日期和供应商；扫描页可能需要几分钟。'
     try {
       let count = 0
       let failures = 0
@@ -211,7 +211,7 @@ export function useRecognition(
   }
 
   /**
-   * 重算补填队列。每读完一轮叫一次，所以它要**便宜**：只问「人还没定日期或商家」
+   * 重算补填队列。每读完一轮叫一次，所以它要**便宜**：只问「人还没定日期或供应商」
    * 的那些页（服务端筛掉大半），读不出来的判断在本地做——接口上的 `missing=` 回答
    * 不了「识别有没有读出候选」。
    *
@@ -291,7 +291,7 @@ export function useRecognition(
    * 「界面上没了、服务端还在」。队列空了由 `reloadFixQueue` 关掉面板。
    *
    * 人自己挑的那一张（`fixPick`）归档完要放回板子：那张纸已经不用填了，还停在
-   * 「请填写这张单据的商家」上，就是在问一个没有答案的问题。
+   * 「请填写这张单据的供应商」上，就是在问一个没有答案的问题。
    */
   async function archiveFix(archive: (item: IntakeItem) => Promise<void>) {
     const item = fixCurrent.value
@@ -320,7 +320,7 @@ export function useRecognition(
   async function saveFix() {
     const item = fixCurrent.value
     if (!item || !fixReady.value || fixSaving.value) return
-    // ⚠️ 自己挑的那一张**只写他点的那一格**：点「改日期」就只发日期。格子里的商家
+    // ⚠️ 自己挑的那一张**只写他点的那一格**：点「改日期」就只发日期。格子里的供应商
     // 是为了显示才填上的，顺手把它写成人工决定就是一次没人要的覆盖（第 17 节 ②）。
     // 队列那条路不受影响：它要填的就是识别读不出来的那几格。
     const fields = fixPick.value?.fields ?? null
@@ -331,7 +331,7 @@ export function useRecognition(
       : date ? { kind: 'date', purchaseDate: date } : { kind: 'source', sourceName: source }
     fixSaving.value = true
     try {
-      // confirmed：人正看着这一页的原件在填它自己的商家，不是把它拖进别人家的组。
+      // confirmed：人正看着这一页的原件在填它自己的供应商，不是把它拖进别人家的组。
       await moves.dispatchMove(zone, [item], undefined, true)
     } finally {
       fixSaving.value = false
@@ -351,20 +351,20 @@ export function useRecognition(
   }
 
   /**
-   * 只改这一张卡片的商家（第 17 节 ①）。
+   * 只改这一张卡片的供应商（第 17 节 ①）。
    *
-   * 用的是组上「修改商家」那条同一个命令（`action: "source"`，带版本检查与撤销
+   * 用的是组上「修改供应商」那条同一个命令（`action: "source"`，带版本检查与撤销
    * 记录），只是作用在一项上，日期一个字不动。
    *
-   * ⚠️ 弹的是**补填队列那一张面板**，和「改日期」一样（2026-12-07 反馈）：商家名
+   * ⚠️ 弹的是**补填队列那一张面板**，和「改日期」一样（2026-12-07 反馈）：供应商名
    * 也印在纸上，光一个小对话框加一排名字，人只能凭记忆认。可点的名字面板自己
    * 有（`fixChoices`：这张纸读出的，加这一批已有的），所以这里只管把现有的值放
    * 进格子。
    */
   function openSourceEdit(item: IntakeItem) {
-    if (!canMove.value) { conflict.value = '这个批次已经结束，不能再修改商家。'; return }
+    if (!canMove.value) { conflict.value = '这个上传任务已经结束，不能再修改供应商。'; return }
     if (isHandedOff(item)) {
-      conflict.value = '这一项正在填表，整理页不能改它的商家；可在填表页修改，或先「撤回填表」。'
+      conflict.value = '这一项正在填表，整理页不能改它的供应商；可在填表页修改，或先「撤回填表」。'
       return
     }
     fixPick.value = { item, fields: ['source_name'] }
@@ -381,11 +381,11 @@ export function useRecognition(
    *
    * ⚠️ 弹的是**补填队列那一张面板**，不是一个小对话框（同日第二次反馈）：日期就
    * 写在纸上，不给原件就只能凭记忆填。两条路因此共用同一块界面，区别只有「要填
-   * 哪一格是点的时候定的」。保存走 `action: "date"`，只写日期——「只定了商家，还缺
-   * 日期」那一组的商家是人定的，别被一次补日期顺手改掉。
+   * 哪一格是点的时候定的」。保存走 `action: "date"`，只写日期——「只定了供应商，还缺
+   * 日期」那一组的供应商是人定的，别被一次补日期顺手改掉。
    */
   function openDateEdit(item: IntakeItem) {
-    if (!canMove.value) { conflict.value = '这个批次已经结束，不能再修改日期。'; return }
+    if (!canMove.value) { conflict.value = '这个上传任务已经结束，不能再修改日期。'; return }
     if (isHandedOff(item)) {
       conflict.value = '这一项正在填表，整理页不能改它的日期；可在填表页修改，或先「撤回填表」。'
       return

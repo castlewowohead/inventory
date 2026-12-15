@@ -1,10 +1,10 @@
 <script setup lang="ts">
 /**
- * 板子右边的一天：日期标题，加这一天下面的几个商家组。
+ * 板子右边的一天：日期标题，加这一天下面的几个供应商组。
  *
  * ⚠️ 整块都是「只定这一天」的投放区（第 17 节 ②），不只是标题那一条：用户说的
- * 「拖到 Day1 里面」指的就是这一整块。里面的商家组各有自己的 `data-drop-key`，
- * `closest()` 取最近的那个，所以放到某一家头上仍然是「日期和商家一起定」。
+ * 「拖到 Day1 里面」指的就是这一整块。里面的供应商组各有自己的 `data-drop-key`，
+ * `closest()` 取最近的那个，所以放到某一家头上仍然是「日期和供应商一起定」。
  */
 import {
   bucketKey, dropKey, monthDayLabel, yearLabel,
@@ -58,13 +58,13 @@ const isOpen = (sourceName: string | null): boolean =>
     <view class="section-head" :class="zoneClass(dateZone())">
       <view class="section-title-wrap">
         <text class="date-label">{{ monthDayLabel(props.section.purchaseDate) }}</text>
-        <text class="muted">{{ yearLabel(props.section.purchaseDate) }} · {{ props.section.itemCount }} 项<text v-if="props.section.suggestedCount"> · 系统建议 {{ props.section.suggestedCount }} 项</text></text>
+        <text class="muted">{{ yearLabel(props.section.purchaseDate) }} · {{ props.section.itemCount }} 项</text>
       </view>
       <button class="ui-button ghost small" :disabled="props.loadingGroupEdit || props.moving || !props.canMove"
         @click="emit('editDate', props.section.groups, props.section.purchaseDate, props.section.itemCount)">修改日期</button>
       <button v-if="props.section.itemCount === 0" class="ui-button ghost small" :disabled="props.dateBusy || !props.canMove"
         @click="emit('deleteDate', props.section.purchaseDate)">删除类别</button>
-      <button class="ui-button secondary small" :disabled="!props.selectionCount || props.moving || !props.canMove"
+      <button v-if="props.selectionCount" class="ui-button secondary small" :disabled="props.moving || !props.canMove"
         @click="emit('moveSelected', dateZone())">
         只定这一天（{{ props.selectionCount }}）
       </button>
@@ -75,19 +75,19 @@ const isOpen = (sourceName: string | null): boolean =>
       :data-drop-key="dropKey(groupZone(group.sourceName))">
       <view class="group-head">
         <text class="group-name" :class="{ unknown: group.sourceName === null }">
-          {{ group.sourceName ?? '商家待定' }} · {{ group.itemCount }} 项
+          {{ group.sourceName ?? '供应商待填' }} · {{ group.itemCount }} 项
         </text>
         <text v-if="group.suggestedCount" class="muted">系统建议 {{ group.suggestedCount }} 项</text>
         <view class="group-actions">
           <button class="ui-button ghost small" :disabled="props.loadingGroupEdit || props.moving || !props.canMove"
-            @click="emit('editSource', groupTarget(group.sourceName), group.sourceName ?? '', group.itemCount)">修改商家</button>
-          <button class="ui-button secondary small" :disabled="!props.selectionCount || props.moving || !props.canMove"
+            @click="emit('editSource', groupTarget(group.sourceName), group.sourceName ?? '', group.itemCount)">修改供应商</button>
+          <button v-if="props.selectionCount" class="ui-button secondary small" :disabled="props.moving || !props.canMove"
             @click="emit('moveSelected', groupZone(group.sourceName))">
             移入所选（{{ props.selectionCount }}）
           </button>
           <!-- 2026-12-13：组上那个「勾选多个文件填表」没有了。填表一次一张，
                入口是卡片上的「开始填表」。勾选本身留着，它还给
-               「移入所选」「修改商家」这些分组操作用。 -->
+               「移入所选」「修改供应商」这些分组操作用。 -->
           <button class="ui-button ghost small" @click="emit('toggleExpanded', groupTarget(group.sourceName))">
             {{ isOpen(group.sourceName) ? '收起' : '查看内容' }}
           </button>
@@ -115,9 +115,9 @@ const isOpen = (sourceName: string | null): boolean =>
 <style scoped>
 /* ⚠️ 和 `IntakeOrganizer.vue` 里的那几条**逐字相同**：`scoped` 样式管不到子组件
    根元素以下，所以这一天这一块的样式必须跟着搬过来。改任何一条都要两边一起改。 */
-.muted { color: var(--muted); font-size: 13px; line-height: 1.6; }
+.muted { color: var(--muted); font-size: 14px; line-height: 1.6; }
 .conflict-text { color: var(--error); font-size: 14px; line-height: 1.6; }
-.empty-inline { padding: 8px 0; color: var(--muted); font-size: 13px; line-height: 1.6; }
+.empty-inline { padding: 8px 0; color: var(--muted); font-size: 14px; line-height: 1.6; }
 .cards { display: flex; flex-direction: column; gap: 8px; }
 .section { display: flex; flex-direction: column; gap: 8px; padding: 14px 16px; }
 .section-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; padding: 8px; border: 1px dashed transparent; border-radius: 8px; }
@@ -128,7 +128,7 @@ const isOpen = (sourceName: string | null): boolean =>
 .group-name { font-size: 15px; font-weight: 650; overflow-wrap: anywhere; }
 .group-name.unknown { color: var(--warning); }
 .group-actions { display: flex; flex-wrap: wrap; gap: 8px; }
-.ui-button.small { min-height: 44px; padding: 6px 10px; font-size: 13px; font-weight: 500; }
+.ui-button.small { min-height: 44px; padding: 6px 10px; font-size: 14px; font-weight: 500; }
 /* A drop zone only announces itself while something is being dragged. */
 .droppable { border: 1px dashed var(--green); background: #f6faf6; }
 .over { border: 2px solid var(--green); background: #e6f1e9; }

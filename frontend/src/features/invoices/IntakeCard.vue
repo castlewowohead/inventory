@@ -11,17 +11,14 @@
  * - **还缺什么 / 读到什么** — plain wording, so an empty supplier does not read
  *   as a failed one.
  *
- * Operations stay thin on purpose: a tap on the body opens the original, the
- * grip drags, and everything else is behind 更多 — with one exception:
- * **撤回填表 is a button of its own** (2026-11-24 feedback, 第 13 节 ②). It is the
- * only way back out of a draft, so hiding it one tap deeper than the way in
- * (继续填表) made the card look one-way.
+ * The body opens the original; the grip drags. Frequently used actions stay
+ * visible on the card, including 开始填表, 改日期, 改供应商 and 不是进货单.
  */
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import type { IntakeItem } from '../../shared/api'
 import { attachDragHandle } from '../../shared/platform/dragBoard'
 import {
-  cardLocation, decidedOf, formState, isDemoReading, isHandedOff, monthDayLabel,
+  cardLocation, decidedOf, formState, fullDateLabel, isDemoReading, isHandedOff, monthDayLabel,
   recognitionNote, suggestionsOf, yearLabel
 } from './intakeBoard'
 
@@ -31,6 +28,8 @@ const props = defineProps<{
   confirmable: boolean
   proposedDate: boolean
   proposedSource: boolean
+  proposedDateValue: string | null
+  proposedSourceValue: string | null
   /** False on platforms without pointer dragging; the grip is then left out. */
   draggable: boolean
   compact?: boolean
@@ -47,7 +46,7 @@ const emit = defineEmits<{
   toggle: []; preview: []; menu: []; drag: [event: unknown]; confirmDate: [date: string]
   /** Back into the draft this card is being filled in (第 11 节 ④). */
   resume: []
-  /** Throw that draft away and come back to 分类好、还没开始填 (第 11 节 ③). */
+  /** Throw that draft away and come back to 已整理、还没开始填表 (第 11 节 ③). */
   withdraw: []
   /**
    * 已完成的单据重来一遍：清空它填过的数据，就地开一张新的空草稿（第 20 节）。
@@ -56,26 +55,33 @@ const emit = defineEmits<{
    * 落进那张新的空表。所以它们是两个按钮、两句话，不是同一条路的两种叫法。
    */
   refill: []
+  archive: []
   /** Start a form for this one card alone, without touching the selection. */
   start: []
   /**
-   * 只改这一张的商家（2026-11-24 反馈，第 17 节 ①）。
+   * 只改这一张的供应商（2026-11-24 反馈，第 17 节 ①）。
    *
-   * 组上的「修改商家」改的是**整组的名字**，所以一张放错了商家的纸没有出路：
+   * 组上的「修改供应商」改的是**整组的名字**，所以一张放错了供应商的纸没有出路：
    * 人工决定压过纸面候选，而卡片上以前只有「移到…」（它连日期一起要）。
    */
   editSource: []
   /**
    * 只改这一张的日期（2026-12-02 反馈）。
    *
-   * ⚠️ 「只定了商家，还缺日期」那一组**没有日期可改**：组头上只有「修改商家」，
-   * 而卡片上原来唯一能写日期的路是「移到…」，它连商家一起要。于是一张读不出
+   * ⚠️ 「只定了供应商，还缺日期」那一组**没有日期可改**：组头上只有「修改供应商」，
+   * 而卡片上原来唯一能写日期的路是「移到…」，它连供应商一起要。于是一张读不出
    * 日期的纸在这一页上无路可走。它和 `editSource` 是一对，所以并排站。
    */
   editDate: []
 }>()
 
 const decided = computed(() => decidedOf(props.item))
+const confirmationText = computed(() => {
+  const parts: string[] = []
+  if (props.proposedDate && props.proposedDateValue) parts.push(`日期 ${fullDateLabel(props.proposedDateValue)}`)
+  if (props.proposedSource && props.proposedSourceValue) parts.push(`供应商 ${props.proposedSourceValue}`)
+  return parts.join('、')
+})
 const confirmedText = computed(() => {
   const parts: string[] = []
   if (decided.value.date) {
@@ -88,9 +94,9 @@ const confirmedText = computed(() => {
 const missing = computed(() => {
   const noDate = !props.item.decided_purchase_date && !props.proposedDate
   const noSource = !props.item.decided_source_name && !props.proposedSource
-  if (noDate && noSource) return '缺日期和商家'
+  if (noDate && noSource) return '缺日期和供应商'
   if (noDate) return '缺日期'
-  if (noSource) return '缺商家'
+  if (noSource) return '缺供应商'
   return ''
 })
 const suggestions = computed(() => suggestionsOf(props.item).filter((chip) =>
@@ -105,21 +111,21 @@ const note = computed(() => {
   if (!props.proposedDate || !reading.date_ambiguous) return recognitionNote(props.item)
   if (reading.date_assumed_order) {
     const habit = reading.date_assumed_order === 'dmy' ? '日/月/年' : '月/日/年'
-    return `日期按${habit}这一写法读出，可在右侧修改。`
+    return `日期按${habit}这一写法读出，可点「改日期」修改。`
   }
-  return '日期依据同文件的明确日期格式推断，可在右侧修改。'
+  return '日期依据同文件的明确日期格式推断，可点「改日期」修改。'
 })
 const kindLabel = computed(() => (props.item.kind === 'page' ? '图片/PDF 页' : '表格行'))
 /**
- * 编辑中: a draft exists for this card, so the organizer cannot move it.
+ * 填表中: a draft exists for this card, so the organizer cannot move it.
  *
- * ⚠️ It is called 编辑中 and not 已送审 because the user has not handed anything
- * to anyone — they opened a form and can still walk away from it. The card
+ * ⚠️ It is called 填表中 because the user has opened a form but not completed it.
+ * The card
  * therefore offers both ways out as buttons on the card: 继续填表 and 撤回填表
  * (第 11 节 ③④; the second one came out of 更多 on 2026-11-24).
  */
 const handedOff = computed(() => isHandedOff(props.item))
-/** 编辑中 / 已完成 / 草稿已作废 — and what the card offers for each. */
+/** 填表中 / 已完成 / 草稿已作废 — and what the card offers for each. */
 const form = computed(() => formState(props.item))
 
 /**
@@ -143,12 +149,13 @@ onUnmounted(() => detachGrip())
     <button class="pick" :aria-pressed="selected ? 'true' : 'false'"
       :aria-label="`${selected ? '取消选中' : '选中'} ${item.original_name} ${cardLocation(item)}`"
       @click="emit('toggle')"><text class="box">{{ selected ? '✓' : '' }}</text></button>
-    <view class="card-main" @click="emit('preview')">
+    <view class="card-main" role="button" tabindex="0" :aria-label="`看原件：${item.original_name} ${cardLocation(item)}`"
+      @click="emit('preview')" @keydown.enter.stop.prevent="emit('preview')" @keydown.space.stop.prevent="emit('preview')">
       <text class="card-title">{{ item.original_name }}</text>
       <text class="card-meta muted">{{ cardLocation(item) }} · {{ kindLabel }}</text>
       <view class="chips">
         <text v-if="confirmedText" class="chip confirmed">已确认 · {{ confirmedText }}</text>
-        <text v-if="proposedDate || proposedSource" class="chip suggest">系统建议 · 可在右侧修改</text>
+        <text v-if="proposedDate || proposedSource" class="chip suggest">系统建议 · 尚未确认</text>
         <text v-if="missing" class="chip missing">{{ missing }}</text>
         <template v-for="chip in suggestions" :key="chip.id">
           <button v-if="chip.field === 'purchase_date'" class="chip suggest suggest-action"
@@ -164,57 +171,74 @@ onUnmounted(() => detachGrip())
       <text v-if="form" class="card-note muted">{{ form.note }}</text>
       <text v-if="note" class="card-note muted">{{ note }}</text>
     </view>
+    <!-- ⚠️ 这一块的按钮**排成一横排，放不下才换行**（2026-12-15 用户反馈）。
+         2026-12-15 之前它们分两行：主操作一行、次级操作一行，于是填表中的卡片上
+         「继续填表」和「撤回填表 + 更多」明明三个按钮放得下，却竖着堆成两层，用户
+         问「为什么要竖排，这有什么好处」。分两行并没有带来好处——轻重已经由按钮
+         自己的颜色和样式说清楚了，不需要再用换行说一遍。
+         ⚠️ 这一块在正文**下面**而不是右边，是另一回事，别一起改回去：原来它是右边
+         一个最宽 160px 的窄条，会把 R08 那种长文件名挤成一条细带（改动前 critique 的
+         F1）。放到下面，文件名才能占满一整行。 -->
     <view class="card-side">
-      <button v-if="form && form.action === 'resume'" class="ui-button resume"
-        :aria-label="`继续填写 ${item.original_name} ${cardLocation(item)} 的单据`"
-        @click.stop="emit('resume')">继续填表</button>
-      <!-- 已完成的卡片：主按钮是「重新填写」（蓝），不再是只能看的「查看单据」。
-           它会清空这张单据并撤销它的入账，所以确认仍在对话框里问一次（第 20 节）。 -->
-      <button v-else-if="form && form.action === 'refill'" class="ui-button refill"
-        :aria-label="`清空并重新填写 ${item.original_name} ${cardLocation(item)} 的单据`"
-        @click.stop="emit('refill')">重新填写</button>
-      <!-- 还没开始填的卡片：自己就能开始填表，按钮在「拖动」左边（第 13 节 ⑤）。 -->
-      <view v-if="!handedOff" class="side-row">
-        <button class="ui-button start" :disabled="startProblem !== ''" :title="startProblem"
+      <view class="side-row">
+        <button v-if="form && form.action === 'resume'" class="ui-button resume"
+          :aria-label="`继续填写 ${item.original_name} ${cardLocation(item)} 的单据`"
+          @click.stop="emit('resume')">继续填表</button>
+        <!-- 已完成的卡片：主按钮是「重新填写」（蓝），不再是只能看的「查看单据」。
+             它会清空这张单据并撤销它的入库，所以确认仍在对话框里问一次（第 20 节）。 -->
+        <button v-else-if="form && form.action === 'refill'" class="ui-button refill"
+          :aria-label="`清空并重新填写 ${item.original_name} ${cardLocation(item)} 的单据`"
+          @click.stop="emit('refill')">重新填写</button>
+        <!-- 还没开始填的卡片：自己就能开始填表，按钮在「拖动」左边（第 13 节 ⑤）。 -->
+        <button v-if="!handedOff" class="ui-button start" :disabled="startProblem !== ''" :title="startProblem"
           :aria-label="`开始填写 ${item.original_name} ${cardLocation(item)} 的单据`"
           @click.stop="emit('start')">开始填表</button>
-        <view v-if="draggable" ref="grip" class="grip" role="img" :aria-label="`拖动 ${cardLocation(item)}`">⠿<text class="grip-label">拖动</text></view>
-      </view>
-      <!-- 撤回填表紧跟在「继续填表」下面：进草稿和出草稿是同一层操作。已完成的
-           （action === 'refill'）不给这一个——它那条路是上面的「重新填写」。 -->
-      <view class="side-row">
-        <button v-if="form && (form.action === 'resume' || form.action === 'withdraw')"
-          class="ui-button danger withdraw"
-          :aria-label="`撤回 ${item.original_name} ${cardLocation(item)} 的填表`"
-          @click.stop="emit('withdraw')">撤回填表</button>
-        <!-- 完成之后看一眼那张单据：整理页到它的唯一一条路，所以留着，只是退到
-             第二行给「重新填写」让位（用户的话是「绿色按钮变成蓝色的重新填写」）。 -->
+        <view v-if="!handedOff && draggable" ref="grip" class="grip" role="img" :aria-label="`拖动 ${cardLocation(item)}`">⠿<text class="grip-label">拖动</text></view>
+        <!-- 完成之后看一眼那张单据：整理页到它的唯一一条路，所以留着，只是让「重新
+             填写」排在前面（用户的话是「绿色按钮变成蓝色的重新填写」）。 -->
         <button v-if="form && form.action === 'refill'" class="ui-button ghost source"
           :aria-label="`查看 ${item.original_name} ${cardLocation(item)} 的单据`"
           @click.stop="emit('resume')">查看单据</button>
-        <!-- 改日期在改商家左边：缺日期的那一组组头上只有「修改商家」，这张卡片
+        <!-- 改日期在改供应商左边：缺日期的那一组组头上只有「修改供应商」，这张卡片
              自己得有一条写日期的路（2026-12-02 反馈）。 -->
         <button v-if="!handedOff" class="ui-button ghost source"
           :aria-label="`修改 ${item.original_name} ${cardLocation(item)} 的日期`"
           @click.stop="emit('editDate')">改日期</button>
-        <!-- 只改这一张的商家。放在卡片上而不是「更多」里：组上的「修改商家」一眼
+        <!-- 只改这一张的供应商。放在卡片上而不是「更多」里：组上的「修改供应商」一眼
              看得见，单张的那条路不该比它深一层（同第 13 节 ② 的理由）。 -->
         <button v-if="!handedOff" class="ui-button ghost source"
-          :aria-label="`修改 ${item.original_name} ${cardLocation(item)} 的商家`"
-          @click.stop="emit('editSource')">改商家</button>
+          :aria-label="`修改 ${item.original_name} ${cardLocation(item)} 的供应商`"
+          @click.stop="emit('editSource')">改供应商</button>
+        <button v-if="!handedOff" class="ui-button ghost source not-purchase" :disabled="!confirmable"
+          :aria-label="`将 ${item.original_name} ${cardLocation(item)} 标为不是进货单`"
+          @click.stop="emit('archive')">不是进货单</button>
         <button class="ui-button ghost more" :aria-label="`${item.original_name} ${cardLocation(item)} 的更多操作`"
           @click="emit('menu')">更多</button>
+        <!-- 撤回填表排在这一排的**最后**，并用 `margin-left: auto` 推到行尾，和左端的
+             「继续填表」分列两头（2026-12-15 用户拍板）。原来它紧挨着「继续填表」，
+             两个实心按钮相距 6px——一个是「接着做」，一个是「把已经填的扔掉」，
+             差一下手就按错（改动后 critique 的 F38）。拉开距离，不改颜色和大小。
+             ⚠️ 它仍然是红底实心（同日用户拍板）：轻重跟着同一排的按钮走，这一排的
+             主按钮「继续填表」是实心的，所以它也实心。**不要**因为挪了位置就顺手
+             改成红字描边——位置解决的是误触，颜色表达的是「会丢东西」，两件事分开。
+             已完成的卡片（action === 'refill'）不给这一个——它那条路是左边的「重新填写」。 -->
+        <button v-if="form && (form.action === 'resume' || form.action === 'withdraw')"
+          class="ui-button danger withdraw"
+          :aria-label="`撤回 ${item.original_name} ${cardLocation(item)} 的填表`"
+          @click.stop="emit('withdraw')">撤回填表</button>
       </view>
+      <!-- 这两句在按钮**下面**：它们解释的是上面那一排为什么现在这样，不是又一个操作。 -->
+      <text v-if="!handedOff && confirmationText && !startProblem" class="card-note confirm-note">
+        开始填表会确认系统建议：{{ confirmationText }}
+      </text>
+      <text v-if="!handedOff && startProblem" class="card-note unavailable-note">{{ startProblem }}</text>
     </view>
   </view>
 </template>
 
 <style scoped>
-.card { display: flex; align-items: flex-start; gap: 10px; padding: 10px; border: 1px solid var(--line); border-radius: 8px; background: #fff; }
-.card.compact { flex-wrap: wrap; gap: 4px 6px; border-radius: 12px; box-shadow: 0 3px 10px rgba(23, 59, 46, .12); }
-.card.compact .card-main { flex: 1 1 calc(100% - 54px); }
-.card.compact .card-side { width: 100%; max-width: none; align-items: flex-end; }
-.card.compact .side-row { width: 100%; }
+.card { display: grid; grid-template-columns: 44px minmax(0, 1fr); align-items: start; gap: 8px 10px; padding: 12px; border: 1px solid var(--line); border-radius: 8px; background: #fff; }
+.card.compact { border-radius: 12px; box-shadow: 0 3px 10px rgba(23, 59, 46, .12); }
 .card.selected { border-color: var(--green); box-shadow: inset 0 0 0 1px var(--green); background: #f3f8f3; }
 /* 44px 的是**点击区**，看得见的方框只有 22px：原来整块 44px 都画成边框，
    大得不像勾选框，倒像一个空按钮（2026-11-24 反馈，第 13 节 ④）。 */
@@ -223,35 +247,48 @@ onUnmounted(() => detachGrip())
 .box { width: 22px; height: 22px; display: flex; align-items: center; justify-content: center; border: 2px solid #8aa394; border-radius: 4px; background: #fff; color: transparent; font-size: 15px; font-weight: 800; line-height: 1; }
 .card.selected .box { border-color: var(--green); background: var(--green); color: #fff; }
 .card.handed-off { background: #f7f9fb; border-color: #b7c8de; }
-.card-main { min-width: 0; flex: 1; display: flex; flex-direction: column; gap: 4px; cursor: pointer; }
-.card-title { font-size: 14px; font-weight: 650; overflow-wrap: anywhere; }
-.card-meta { font-size: 12px; }
+.card-main { grid-column: 2; min-width: 0; display: flex; flex-direction: column; gap: 4px; cursor: pointer; }
+.card-main:focus-visible { outline: 3px solid var(--warning); outline-offset: 2px; border-radius: 4px; }
+.card-title { font-size: 16px; font-weight: 650; overflow-wrap: anywhere; }
+.card-meta { font-size: 14px; }
 .chips { display: flex; flex-wrap: wrap; gap: 6px; }
-.chip { padding: 2px 7px; border-radius: 5px; font-size: 12px; line-height: 1.5; }
+.chip { padding: 4px 8px; border-radius: 5px; font-size: 14px; line-height: 1.5; }
 /* Solid = decided by a person. Dashed = still only a suggestion. */
 .chip.confirmed { background: var(--green); color: #fff; font-weight: 650; }
 .chip.missing { background: #fff5e9; color: #704007; border: 1px solid #e3c9a6; font-weight: 650; }
 .chip.suggest { background: #fff; color: var(--muted); border: 1px dashed #aebeb3; }
-.chip.suggest-action { min-height: 40px; margin: 0; text-align: left; cursor: pointer; }
+.chip.suggest-action { min-height: 44px; margin: 0; text-align: left; cursor: pointer; }
 .chip.suggest-action::after { border: 0; }
 .chip.suggest-action:disabled { cursor: default; opacity: .55; }
 .chip.demo { background: #fff5e9; color: #704007; font-weight: 700; }
 .chip.handed { background: #e7eef7; color: #1f3b63; border: 1px solid #b7c8de; font-weight: 650; }
-.card-note { font-size: 12px; line-height: 1.5; }
-.card-side { flex: none; max-width: 160px; display: flex; flex-direction: column; align-items: stretch; gap: 6px; }
+.card-note { font-size: 14px; line-height: 1.5; }
+.card-side { grid-column: 1 / -1; min-width: 0; display: flex; flex-direction: column; align-items: flex-start; gap: 6px; }
+.confirm-note { color: var(--muted); }
+.unavailable-note { color: var(--warning); }
 /* 窄屏放不下「撤回填表 + 更多」时让它们换行，而不是把卡片正文挤没。 */
-.side-row { display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: 6px; }
+/* ⚠️ `align-self: stretch` 不能省：父层 `.card-side` 是 `align-items: flex-start`，
+   不写这一条，这一排只有内容那么宽（实测 222px），「撤回填表」的 `margin-left: auto`
+   就**没有空间可推**，看上去完全没挪。其余按钮仍然靠左（`justify-content: flex-start`），
+   所以没有「撤回填表」的那些卡片一点没变。 */
+.side-row { display: flex; flex-wrap: wrap; justify-content: flex-start; align-items: center; align-self: stretch; gap: 6px; }
 /* `touch-action: none` on this grip only: a finger anywhere else on the card
    still scrolls the list, which is why dragging never steals the scroll. */
 .grip { align-self: center; width: 52px; height: 52px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px; border: 1px solid var(--line); border-radius: 7px; color: var(--muted); font-size: 18px; cursor: grab; touch-action: none; user-select: none; }
-.grip-label { font-size: 11px; line-height: 1; }
-.more { min-width: 44px; padding: 4px 6px; font-size: 12px; }
-.source { min-height: 40px; margin: 0; padding: 4px 8px; font-size: 12px; white-space: nowrap; }
+.grip-label { font-size: 14px; line-height: 1; }
+.more { min-width: 44px; min-height: 44px; padding: 4px 8px; font-size: 14px; }
+.source { min-height: 44px; margin: 0; padding: 6px 10px; font-size: 14px; white-space: nowrap; }
+/* ⚠️ 这个**不用待核黄**：它就在「先确认采购日期，再开始填表。」那句黄字的正下方，
+   同一个颜色会让人把「还差一步」和「这张不要了」读成同一件事。归档不丢任何东西
+   （见 `useBoard.setNotPurchase`），所以它和「改日期 / 改供应商」是同一层的普通操作。 */
+.not-purchase { color: var(--muted); }
 /* 红的：它会把这张草稿里已经填的东西清空。真正的确认仍在对话框里问一次。 */
-.start { min-height: 40px; margin: 0; padding: 6px 10px; font-size: 12px; font-weight: 650; white-space: nowrap; }
-.withdraw { min-height: 40px; margin: 0; padding: 6px 10px; border-color: var(--error); background: var(--error); color: #fff; font-size: 12px; font-weight: 650; white-space: nowrap; }
-.resume { min-height: 40px; margin: 0; padding: 6px 10px; font-size: 12px; white-space: nowrap; }
+.start { min-height: 44px; margin: 0; padding: 8px 12px; font-size: 14px; font-weight: 650; white-space: nowrap; }
+/* `margin-left: auto` 把它推到行尾，和左端的「继续填表」分列两头（见模板里的注释）。
+   换行之后这一条仍然成立：它是这一排的最后一个，换到第二行也还是靠右。 */
+.withdraw { min-height: 44px; margin: 0 0 0 auto; padding: 8px 12px; border-color: var(--error); background: var(--error); color: #fff; font-size: 14px; font-weight: 650; white-space: nowrap; }
+.resume { min-height: 44px; margin: 0; padding: 8px 12px; font-size: 14px; white-space: nowrap; }
 /* 蓝的：它不像绿按钮那样往前走一步，也不像红按钮那样只清空——它清空之后把人直接
    放回一张空表。颜色取的是这张卡片「有草稿」那一族已经在用的蓝（`.chip.handed`）。 */
-.refill { min-height: 40px; margin: 0; padding: 6px 10px; border-color: var(--blue); background: var(--blue); color: #fff; font-size: 12px; font-weight: 650; white-space: nowrap; }
+.refill { min-height: 44px; margin: 0; padding: 8px 12px; border-color: var(--blue); background: var(--blue); color: #fff; font-size: 14px; font-weight: 650; white-space: nowrap; }
 </style>

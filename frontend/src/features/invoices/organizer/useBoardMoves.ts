@@ -17,7 +17,7 @@ import {
   ApiError, errorMessage, getIntakeGroupItems, moveIntakeItems, undoIntakeMove, type IntakeItem
 } from '../../../shared/api'
 import {
-  alreadyThere, bucketKey, isHandedOff, isIsoDate, knownSourceOf, sameSource,
+  alreadyThere, bucketKey, isHandedOff, isIsoDate, knownSourceOf, onlyConfirms, sameSource,
   zoneAction, zoneLabel, zoneTarget, type BoardTarget, type DropZone
 } from '../intakeBoard'
 import type { UseBoard } from './useBoard'
@@ -33,20 +33,20 @@ export function useBoardMoves(board: UseBoard) {
   const lastMove = ref<{ id: number; text: string } | null>(null)
   const failed = ref<{ key: string; zone: DropZone; items: IntakeItem[] } | null>(null)
   /**
-   * 「这一张要放进别人家吗」——拖到某个商家组、而这张卡片自己已经有商家时问一次。
+   * 「这一张要放进别人家吗」——拖到某个供应商组、而这张卡片自己已经有供应商时问一次。
    *
    * ⚠️ 这不是多一道手续，而是一次实际发生过的静默覆盖：`03_Kunkee_Trading_1p.pdf`
    * 那一页纸面读出 KUN KEE TRADING INC.，一下拖进 NEW MOY'S 组就被写成了
    * NEW MOY'S，之后再怎么改日期都跟着错（第 17 节 ②）。两条路都留着：合并过去，
-   * 或者只改日期、把它自己的商家留着。
+   * 或者只改日期、把它自己的供应商留着。
    */
   const sourceClash = ref<{
     zone: DropZone; items: IntakeItem[]; target: string; names: string[]
   } | null>(null)
   /**
-   * 改**一整组**日期/商家的那张小面板。
+   * 改**一整组**日期/供应商的那张小面板。
    *
-   * ⚠️ 单张卡片不走这里：改一张的日期或商家都弹补填面板，对着原件改
+   * ⚠️ 单张卡片不走这里：改一张的日期或供应商都弹补填面板，对着原件改
    * （`openDateEdit` / `openSourceEdit`）。
    */
   const groupEdit = ref<{ kind: 'date' | 'source'; items: IntakeItem[]; value: string } | null>(null)
@@ -62,7 +62,7 @@ export function useBoardMoves(board: UseBoard) {
   async function dispatchMove(zone: DropZone, items: IntakeItem[], reuseKey?: string, confirmed = false) {
     if (!batch.value || moving.value) return
     if (!canMove.value) {
-      conflict.value = '这个批次已经收口或作废，不能再移动内容。'
+      conflict.value = '这个上传任务已经完成或作废，不能再移动内容。'
       return
     }
     // Already in a draft: say why instead of letting the server refuse the batch.
@@ -70,8 +70,8 @@ export function useBoardMoves(board: UseBoard) {
     const movable = items.filter((item) => !isHandedOff(item))
     if (!movable.length) {
       conflict.value = locked.length === 1
-        ? '这一项正在填表，整理页不能移动它；可在填表页修改分类，或用「撤回填表」退回。'
-        : `选中的 ${locked.length} 项都在填表中，整理页不能移动它们；可在填表页修改分类，或先「撤回填表」。`
+        ? '这一项正在填表，整理页不能移动它；可在填表页修改日期或供应商，或用「撤回填表」退回。'
+        : `选中的 ${locked.length} 项都在填表中，整理页不能移动它们；可在填表页修改日期或供应商，或先「撤回填表」。`
       return
     }
     const pending = movable.filter((item) => !alreadyThere(item, zone))
@@ -81,7 +81,7 @@ export function useBoardMoves(board: UseBoard) {
     }
     const action = zoneAction(zone)
     const target = zoneTarget(zone)
-    // 把一张已经有商家的卡片放进另一家的组里，先问一句（第 17 节 ②）。
+    // 把一张已经有供应商的卡片放进另一家的组里，先问一句（第 17 节 ②）。
     if (action === 'group' && !confirmed) {
       const clashing = pending.filter((item) =>
         knownSourceOf(item) !== null && !sameSource(knownSourceOf(item), target.sourceName))
@@ -107,9 +107,15 @@ export function useBoardMoves(board: UseBoard) {
       const moved = new Set(result.items.map((item) => item.id))
       selection.value = selection.value.filter((item) => !moved.has(item.id))
       const skipped = locked.length ? `，另有 ${locked.length} 项在填表中没有移动` : ''
+      // 卡片本来就摆在目标那一组、这一下只是把系统建议确认下来时，不要说「已移到」
+      // ——屏幕上一步没动，这么写就是在说谎（2026-12-15 用户反馈，见 `onlyConfirms`）。
+      const confirmedField = action === 'date' ? '日期' : action === 'source' ? '供应商' : '日期和供应商'
+      const movedNothing = pending.every((item) => onlyConfirms(item, zone))
       lastMove.value = {
         id: result.move_id,
-        text: `已把 ${result.items.length} 项移到 ${zoneLabel(zone)}${skipped}`
+        text: movedNothing
+          ? `已确认 ${result.items.length} 项的${confirmedField}，位置没有变${skipped}`
+          : `已把 ${result.items.length} 项移到 ${zoneLabel(zone)}${skipped}`
       }
       failed.value = null
       conflict.value = ''
@@ -134,7 +140,7 @@ export function useBoardMoves(board: UseBoard) {
   /**
    * 「合并过去」还是「只改日期」。
    *
-   * 只改日期这一条走的是普通的 `date` 命令：卡片自己的商家（人定的或纸面读出的）
+   * 只改日期这一条走的是普通的 `date` 命令：卡片自己的供应商（人定的或纸面读出的）
    * 一个字不动，于是它会在那一天下面**自成一组**，而不是并进别人家。
    */
   function resolveSourceClash(keepSource: boolean) {
@@ -207,7 +213,7 @@ export function useBoardMoves(board: UseBoard) {
     if (!edit) return
     const value = edit.value.trim()
     if (edit.kind === 'date' && !isIsoDate(value)) { error.value = '请填写合法的 YYYY-MM-DD 日期。'; return }
-    if (edit.kind === 'source' && !value) { error.value = '请填写商家名称。'; return }
+    if (edit.kind === 'source' && !value) { error.value = '请填写供应商名称。'; return }
     groupEdit.value = null
     const zone: DropZone = edit.kind === 'date'
       ? { kind: 'date', purchaseDate: value } : { kind: 'source', sourceName: value }

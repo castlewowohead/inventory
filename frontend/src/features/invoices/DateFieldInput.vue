@@ -12,7 +12,7 @@
  * finished", not "invalid", and the caller's button stays disabled either way.
  * `2026-02-31` is still the caller's to reject — this control only fixes shape.
  */
-import { ref, watch } from 'vue'
+import { computed, ref, watch } from 'vue'
 
 const props = withDefaults(defineProps<{
   modelValue: string
@@ -26,6 +26,17 @@ const month = ref('')
 const day = ref('')
 /** Which box the next keystroke should land in, after one fills up. */
 const focused = ref<'year' | 'month' | 'day' | null>(null)
+const problem = computed(() => {
+  if (!year.value || !month.value || !day.value) return ''
+  if (year.value.length !== 4) return '年份需要四位数字。'
+  const y = Number(year.value)
+  const m = Number(month.value)
+  const d = Number(day.value)
+  if (m < 1 || m > 12) return '月份需要在 1 到 12 之间。'
+  const leap = y % 4 === 0 && (y % 100 !== 0 || y % 400 === 0)
+  const days = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+  return d < 1 || d > days[m - 1] ? '日期不存在，请检查月和日。' : ''
+})
 
 function split(value: string) {
   const match = /^(\d{0,4})-?(\d{0,2})-?(\d{0,2})$/.exec(value ?? '')
@@ -52,7 +63,18 @@ function typed(event: Event): string {
 /** Digits only: a pasted `2026/06/03` fills the three boxes instead of failing. */
 function edit(part: 'year' | 'month' | 'day', event: Event) {
   const size = part === 'year' ? 4 : 2
-  const digits = typed(event).replace(/\D/g, '')
+  const raw = typed(event)
+  const digits = raw.replace(/\D/g, '')
+  const full = /^\s*(\d{4})\D+(\d{1,2})\D+(\d{1,2})\s*$/.exec(raw)
+    ?? (digits.length === 8 ? /^(\d{4})(\d{2})(\d{2})$/.exec(digits) : null)
+  if (full) {
+    year.value = full[1]
+    month.value = full[2]
+    day.value = full[3]
+    focused.value = null
+    emit('update:modelValue', join())
+    return
+  }
   if (part === 'year') year.value = digits.slice(0, size)
   else if (part === 'month') month.value = digits.slice(0, size)
   else day.value = digits.slice(0, size)
@@ -68,26 +90,44 @@ function pad(part: 'month' | 'day') {
 }
 </script>
 
+<!--
+  ⚠️ 外面这一层 `.date-field-wrap` 不是装饰，**不要为了少一层把它去掉**。
+  2026-12-15 这一轮给组件加了「日期不存在」那行错误提示之后，模板一度是**两个根节点**
+  （`.date-field` 和 `.date-error` 并排）。Vue 对多根组件**不会**把外面传进来的 `class`
+  落到任何一个根上，只在控制台丢一句 "Extraneous non-props attributes"，于是
+  `IntakeOrganizer.vue` 补填面板上那句 `class="fix-date"` 被整个丢掉，
+  `.fix-date :deep(.box)` 那三条放大样式（52px 高、20px 字、绿框）一条都没生效——
+  年份格量出来 88px 而不是 108px，字 16px 而不是 20px。同时那行错误提示会变成
+  `.fix-fill` 这个 flex 行里的独立一项，横着挤在输入格和「保存」中间，而不是在下面。
+  单根把这两件事一起解决（2026-12-15 改动后 critique，B 组实测抓到）。
+-->
 <template>
-  <view class="date-field" role="group" :aria-label="label">
-    <input class="box year" type="number" :value="year" :disabled="disabled"
-      placeholder="YYYY" maxlength="4" :focus="focused === 'year'"
-      :aria-label="`${label} · 年`" @input="edit('year', $event)" />
-    <text class="dash" aria-hidden="true">-</text>
-    <input class="box part" type="number" :value="month" :disabled="disabled"
-      placeholder="MM" maxlength="2" :focus="focused === 'month'"
-      :aria-label="`${label} · 月`" @input="edit('month', $event)" @blur="pad('month')" />
-    <text class="dash" aria-hidden="true">-</text>
-    <input class="box part" type="number" :value="day" :disabled="disabled"
-      placeholder="DD" maxlength="2" :focus="focused === 'day'"
-      :aria-label="`${label} · 日`" @input="edit('day', $event)" @blur="pad('day')" />
+  <view class="date-field-wrap">
+    <view class="date-field" role="group" :aria-label="label">
+      <input class="box year" type="text" inputmode="numeric" :value="year" :disabled="disabled"
+        placeholder="YYYY" :focus="focused === 'year'" :aria-invalid="!!problem"
+        :aria-label="`${label} · 年`" @input="edit('year', $event)" />
+      <text class="dash" aria-hidden="true">-</text>
+      <input class="box part" type="text" inputmode="numeric" :value="month" :disabled="disabled"
+        placeholder="MM" :focus="focused === 'month'" :aria-invalid="!!problem"
+        :aria-label="`${label} · 月`" @input="edit('month', $event)" @blur="pad('month')" />
+      <text class="dash" aria-hidden="true">-</text>
+      <input class="box part" type="text" inputmode="numeric" :value="day" :disabled="disabled"
+        placeholder="DD" :focus="focused === 'day'" :aria-invalid="!!problem"
+        :aria-label="`${label} · 日`" @input="edit('day', $event)" @blur="pad('day')" />
+    </view>
+    <text v-if="problem" class="date-error" role="alert">{{ problem }}</text>
   </view>
 </template>
 
 <style scoped>
+/* 单根：格子一行，错误提示另起一行贴在下面。`align-items: flex-start` 让这一层
+   不会被外面的 flex 行拉宽，宽度还是三个格子那么宽。 */
+.date-field-wrap { display: flex; flex-direction: column; align-items: flex-start; }
 .date-field { display: flex; align-items: center; gap: 6px; }
 .box { min-height: 44px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: #fff; color: var(--ink); font-size: 16px; text-align: center; }
 .box.year { width: 88px; }
 .box.part { width: 62px; }
 .dash { color: var(--muted); font-size: 18px; }
+.date-error { display: block; margin-top: 4px; color: var(--error); font-size: 14px; }
 </style>

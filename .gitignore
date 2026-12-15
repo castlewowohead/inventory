@@ -8,7 +8,7 @@
 !/.claude/skills/frontend-design/
 /.vscode/
 # impeccable critique snapshots and screenshots show customer receipts (R01-R08)
-/.impeccable/
+.impeccable/
 /kitchen-ledger/
 /restaurant-erp/
 /frontend/f20-edge-profile/
