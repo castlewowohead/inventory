@@ -270,8 +270,17 @@ async function finishedOrganizing() {
   await navigateTo({ view: 'invoices', invoiceId: null }, { confirm: false, list: 'completed' })
 }
 
-async function checkConnection() {
-  serviceState.value = 'checking'
+/**
+ * 右上角那一行「连上了没有」。
+ *
+ * ⚠️ 2026-12-14 实测：它原来**只在页面打开时探一次**。上传到一半把后端停掉，
+ * 页面上红字已经写着传不上去了，这一行还亮着绿点说「已连接」——员工更愿意信
+ * 那个绿点。所以改成定时重探，外加浏览器自己的 online / offline 事件。
+ *
+ * silent：定时那一次不把圆点打回灰色的「正在连接…」，不然每 15 秒闪一下。
+ */
+async function checkConnection(silent = false) {
+  if (!silent) serviceState.value = 'checking'
   const [health, categories] = await Promise.allSettled([getHealth(), getCategories()])
   // 具体是哪一个接口炸了，由各页自己的失败卡片说；这一行只回答「连上了没有」。
   if (health.status === 'rejected' || categories.status === 'rejected') {
@@ -283,13 +292,30 @@ async function checkConnection() {
     serviceText.value = '已连接'
   }
 }
+let connectionTimer: ReturnType<typeof setInterval> | null = null
+function connectionLost() { serviceState.value = 'error'; serviceText.value = '连接中断' }
+function recheckConnection() { void checkConnection(true) }
 
 onMounted(() => {
   start()
   void checkConnection()
   void readCurrentBatch()
+  connectionTimer = setInterval(recheckConnection, 15000)
+  // #ifdef H5
+  window.addEventListener('offline', connectionLost)
+  window.addEventListener('online', recheckConnection)
+  window.addEventListener('focus', recheckConnection)
+  // #endif
 })
-onUnmounted(stop)
+onUnmounted(() => {
+  stop()
+  if (connectionTimer) clearInterval(connectionTimer)
+  // #ifdef H5
+  window.removeEventListener('offline', connectionLost)
+  window.removeEventListener('online', recheckConnection)
+  window.removeEventListener('focus', recheckConnection)
+  // #endif
+})
 </script>
 
 <template>
@@ -308,7 +334,7 @@ onUnmounted(stop)
         <view v-if="serviceState !== 'ready' || !isReview" class="connection-line" role="status" aria-live="polite">
           <text class="connection-dot" :class="serviceState" aria-hidden="true"></text>
           <text>{{ serviceText }}</text>
-          <button v-if="serviceState === 'error'" class="retry" @click="checkConnection">重试</button>
+          <button v-if="serviceState === 'error'" class="retry" @click="checkConnection(false)">重试</button>
         </view>
         <!-- ⚠️ 这里原来还有一行红字，内容和下面各页自己的失败提示一字不差——
              同一个故障在页面上说三遍、给两个重试按钮（2026-12-14 实跑可见）。

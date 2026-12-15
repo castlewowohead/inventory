@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onUnmounted, ref } from 'vue'
+import { computed, onMounted, onUnmounted, ref } from 'vue'
 import {
   ApiError, errorMessage, exportExpensesByCategory, exportWeeklyCosts, userMessage,
   type ImportOptions, type ImportPreview, type Invoice
@@ -35,6 +35,17 @@ const sourceName = ref('')
 const currency = ref('USD')
 const mapping = ref<Record<string, string>>({})
 const mappingConfirmed = ref(false)
+/**
+ * 读取设置默认收着（2026-12-15 用户拍板）。
+ *
+ * ⚠️ 2026-12-14 实测：选完一个 xlsx 之后，页面先要人过一遍 16 个输入框（工作表、
+ * 表头所在行、文字编码、分隔符、数字格式、日期顺序、整批采购来源、整批币种，外加
+ * 8 个列号），才肯让人看见一行数据——而这 16 个全都已经有能用的默认值。对初中高中
+ * 电脑水平的人，「文字编码」「分隔符」这几个词本身就是一堵墙。
+ *
+ * 现在倒过来：选完文件直接用默认值读一遍给人看，这些框收进一句「读出来不对？」。
+ */
+const showSettings = ref(false)
 const manualReview = ref(false)
 const exportFormat = ref<'csv' | 'xlsx'>('xlsx')
 // 两种导出版式差得太远（一行一品项的采购清单 vs 按类别摊开月份的费用表），连触发方式都不一样：
@@ -44,14 +55,23 @@ const exportKind = ref<'ledger' | 'expenses' | 'weekly'>('ledger')
 let active: UploadHandle<unknown> | null = null
 
 const fields = [
-  ['description', '商品描述'], ['quantity', '数量'], ['purchase_unit', '单位'],
+  ['description', '品名'], ['quantity', '数量'], ['purchase_unit', '单位'],
   ['unit_price', '单价'], ['line_amount', '金额'], ['purchase_date', '采购日期'],
-  ['source_name', '采购来源'], ['currency', '币种']
+  ['source_name', '供应商'], ['currency', '币种']
 ] as const
 function fieldLabel(key: string): string {
   return fields.find(([field]) => field === key)?.[1] ?? '这一项'
 }
 const isCsv = computed(() => /\.csv$/i.test(file.value?.name ?? ''))
+/**
+ * 可选的工作表。
+ *
+ * ⚠️ 2026-12-14 实测：传一个多工作表的 xlsx，后端 400 并在 details.sheets 里把表名
+ * 都列了出来，页面却只把它们写成一行灰字，要人照着一字不差手打回上面那个输入框——
+ * 而那个框离报错有 450px。已经知道有哪几张，就该给选的。
+ */
+const sheetChoices = computed(() => (isCsv.value ? [] : availableSheets.value))
+const sheetBlocked = computed(() => !preview.value && !sheet.value && sheetChoices.value.length > 1)
 const issueCount = computed(() => preview.value?.rows.reduce((n, row) => n + row.review_issues.length, 0) ?? 0)
 const canCreate = computed(() => !!file.value && !!preview.value && previewValid.value && state.value === 'idle'
   && mappingConfirmed.value && (issueCount.value === 0 || manualReview.value))
@@ -70,7 +90,7 @@ function choose() {
     if (!files.length) return
     const selected = files[0]
     if (!/\.(csv|xlsx)$/i.test(selected.name)) {
-      failure.value = '请选择 .csv 或 .xlsx 文件；旧版 .xls 不受支持。'
+      failure.value = '请选 .csv 或 .xlsx 文件。老的 .xls 用不了。'
       return
     }
     file.value = selected
@@ -79,7 +99,22 @@ function choose() {
     availableSheets.value = []
     mapping.value = {}
     invalidate()
+    // 先读一遍给人看，不先问设置。
+    void runPreview()
   }).catch((reason) => { if (!isCancelledPick(reason)) failure.value = errorMessage(reason) })
+}
+
+/**
+ * 后端那句话里这一列还叫「商品描述」，界面上现在叫「品名」。两个名字指同一列，
+ * 不对齐的话人会在设置里找一个不存在的东西。整句改写要动后端，先把名字对上。
+ */
+function failureText(raw: string): string { return raw.replace(/商品描述/g, '品名') }
+
+function pickSheet(name: string) {
+  if (sheet.value === name || state.value !== 'idle') return
+  sheet.value = name
+  invalidate()
+  void runPreview()
 }
 
 function options(): ImportOptions {
@@ -88,14 +123,14 @@ function options(): ImportOptions {
     if (value === '0') columns[field] = null
     else if (value.trim()) {
       const parsed = Number(value)
-      if (!Number.isSafeInteger(parsed) || parsed < 1) throw new Error(`${fieldLabel(field)}的列号应从 1 开始；填 0 表示忽略。`)
+      if (!Number.isSafeInteger(parsed) || parsed < 1) throw new Error(`${fieldLabel(field)}的列号要从 1 开始，填 0 表示这一列不要。`)
       columns[field] = parsed
     }
   }
   // 当前界面只录采购行；显式忽略表格中的类型列，避免自动映射出调整行。
   columns.line_kind = null
   const row = Number(headerRow.value)
-  if (!Number.isSafeInteger(row) || row < 1 || row > 5000) throw new Error('表头行号须为 1 至 5000。')
+  if (!Number.isSafeInteger(row) || row < 1 || row > 5000) throw new Error('表头的行号要在 1 到 5000 之间。')
   return {
     ...(!isCsv.value && sheet.value ? { sheet: sheet.value } : {}), header_row: row, mapping: columns,
     encoding: encoding.value, delimiter: delimiter.value,
@@ -138,7 +173,9 @@ async function runPreview() {
       .filter(([key]) => key !== 'line_kind')
       .map(([key, value]) => [key, String(value)]))
   } catch (error) {
-    failure.value = errorMessage(error)
+    failure.value = failureText(errorMessage(error))
+    // 读不出来，就把那排设置打开——「读出来不对？」这句话此刻已经有了答案。
+    showSettings.value = true
     if (error instanceof ApiError && Array.isArray(error.details?.sheets)) {
       availableSheets.value = error.details.sheets.filter((name): name is string => typeof name === 'string')
     }
@@ -356,47 +393,76 @@ function headerFor(field: string): string {
 }
 
 const stopGuard = registerLeaveGuard(
-  () => state.value !== 'idle' ? '表格正在传送。离开会中断这次请求。'
-    : file.value ? (props.batchId === null ? '已选表格还未创建待审核单据，离开会丢失预览。' : '已选表格还未加入整理批次，离开会丢失预览。') : null,
+  () => state.value !== 'idle' ? '表格还在传。离开会把这次中断。'
+    : file.value ? (props.batchId === null ? '这张表还没加进来，离开会丢掉刚才读出来的内容。' : '这张表还没加进这个上传任务，离开会丢掉刚才读出来的内容。') : null,
   () => { active?.abort(); file.value = null; preview.value = null }
 )
+// 从上传任务页递进来的那一张，也是先读一遍再说。
+onMounted(() => { if (file.value) void runPreview() })
 onUnmounted(() => { stopGuard(); active?.abort() })
 </script>
 
 <template>
   <view class="sheet-panel ui-card">
-    <view class="heading"><view><text class="title">{{ props.batchId === null ? '表格导入' : '批次表格映射' }}</text><text class="muted">{{ props.batchId === null ? '先预览，再创建待审核单据；预览不会保存数据。' : '先核对列映射，再把表格行加入当前整理批次；预览不会保存数据。' }}</text></view><button class="ui-button secondary" :disabled="state !== 'idle'" @click="close">收起</button></view>
-    <view class="actions"><button class="ui-button secondary" :disabled="state !== 'idle'" @click="choose">选择 CSV / XLSX</button><text v-if="file">{{ file.name }} · {{ formatBytes(file.size) }}</text></view>
+    <view class="heading"><view><text class="title">{{ props.batchId === null ? '导入表格' : '表格对应' }}</text><text class="muted">{{ props.batchId === null ? '先看一眼读出来对不对，再加进来。这一步不会保存数据。' : '先看一眼哪一列是什么，再把表格里的行加进这个上传任务。这一步不会保存数据。' }}</text></view><button class="ui-button secondary" :disabled="state !== 'idle'" @click="close">收起</button></view>
+    <view class="actions"><button class="ui-button secondary" :disabled="state !== 'idle'" @click="choose">选择表格文件</button><text v-if="file">{{ file.name }} · {{ formatBytes(file.size) }}</text></view>
     <template v-if="file">
-      <view class="options">
-        <label v-if="!isCsv">工作表<input v-model="sheet" placeholder="留空用首张；也可填名称" @input="invalidate" /><text v-if="availableSheets.length" class="muted">可选：{{ availableSheets.join('、') }}</text></label>
-        <label>表头所在行<input v-model="headerRow" type="number" min="1" max="5000" @input="invalidate" /></label>
-        <label>文字编码<select v-model="encoding" @change="invalidate"><option value="utf-8-sig">UTF-8（推荐）</option><option value="utf-8">UTF-8</option><option value="gb18030">简体中文旧格式</option><option value="utf-16">UTF-16</option></select></label>
-        <label>分隔符<select v-model="delimiter" @change="invalidate"><option value=",">逗号</option><option value=";">分号</option><option value="&#9;">制表符</option></select></label>
-        <label>数字格式<select v-model="numberFormat" @change="invalidate"><option value="strict">严格：歧义留待处理</option><option value="decimal_dot">小数点 .</option><option value="decimal_comma">小数逗号 ,</option></select></label>
-        <label>日期顺序<select v-model="dateOrder" @change="invalidate"><option value="strict">严格：歧义留待处理</option><option value="mdy">月 / 日 / 年</option><option value="dmy">日 / 月 / 年</option></select></label>
-        <label>整批采购来源<input v-model="sourceName" placeholder="可选" @input="invalidate" /></label>
-        <label>整批币种（默认美元，可修改）<select v-model="currency" @change="invalidate"><option value="USD">USD</option><option value="CNY">CNY</option></select></label>
+      <!-- 已经知道有哪几张表了，就给选的，不要人照着灰字手打。报错也写在这儿，
+           不是写在 450px 以外的地方。 -->
+      <view v-if="sheetChoices.length > 1" class="sheet-pick" role="group" aria-label="选择要用哪一张表">
+        <text class="section-title">这个表格文件里有好几张表，先选要用哪一张</text>
+        <view class="sheet-buttons">
+          <button v-for="name in sheetChoices" :key="name" class="choice sheet-choice" :class="{ picked: sheet === name }"
+            :aria-pressed="sheet === name" :disabled="state !== 'idle'" @click="pickSheet(name)">{{ sheet === name ? '◉' : '○' }} {{ name }}</button>
+        </view>
       </view>
-      <view class="mapping"><text class="section-title">表格列对应关系 · 表头第 {{ headerRow }} 行</text><text class="muted">留空会自动匹配；列号从 1 开始，填 0 表示忽略。若有重复列名，可手动填列号；修改后请重新预览。</text><view class="mapping-grid"><label v-for="[key, label] in fields" :key="key">{{ label }}<text v-if="headerFor(key)" class="muted">表头：{{ headerFor(key) }}</text><input v-model="mapping[key]" type="number" min="0" placeholder="自动" @input="invalidate" /></label></view></view>
-      <view class="actions"><button class="ui-button secondary" :disabled="state !== 'idle'" @click="runPreview">{{ preview ? '重新预览' : '预览表格' }}</button><text v-if="state !== 'idle'" role="status">{{ state === 'previewing' ? '正在预览' : '正在导入' }} · {{ progress }}%</text></view>
+
+      <view class="actions">
+        <button class="ui-button secondary" :disabled="state !== 'idle'" @click="runPreview">{{ preview ? '重新读一遍' : '读一遍看看' }}</button>
+        <text v-if="state !== 'idle'" role="status">{{ state === 'previewing' ? '正在读' : '正在加进来' }} · {{ progress }}%</text>
+      </view>
+
+      <!-- 读取设置收在这一句后面：十六个框全都有能用的默认值，先让人看见数据。 -->
+      <view class="settings">
+        <button class="disclosure" :aria-expanded="showSettings" @click="showSettings = !showSettings">{{ showSettings ? '▾' : '▸' }} 读出来不对？改读取设置</button>
+        <view v-if="showSettings" class="options">
+          <label v-if="!isCsv && !sheetChoices.length">用哪一张表<input v-model="sheet" placeholder="留空就用第一张" @input="invalidate" /></label>
+          <label>表头在第几行<input v-model="headerRow" type="number" min="1" max="5000" @input="invalidate" /></label>
+          <label>文字编码<select v-model="encoding" @change="invalidate"><option value="utf-8-sig">通用（推荐）</option><option value="utf-8">UTF-8</option><option value="gb18030">简体中文旧格式</option><option value="utf-16">UTF-16</option></select></label>
+          <label>每一列拿什么隔开<select v-model="delimiter" @change="invalidate"><option value=",">逗号</option><option value=";">分号</option><option value="&#9;">制表符</option></select></label>
+          <label>数字写法<select v-model="numberFormat" @change="invalidate"><option value="strict">看不准就留着不填</option><option value="decimal_dot">小数点 .</option><option value="decimal_comma">小数逗号 ,</option></select></label>
+          <label>日期顺序<select v-model="dateOrder" @change="invalidate"><option value="strict">看不准就留着不填</option><option value="mdy">月 / 日 / 年</option><option value="dmy">日 / 月 / 年</option></select></label>
+          <label>整张表都是这家供应商<input v-model="sourceName" placeholder="可以不填" @input="invalidate" /></label>
+          <label>币种<select v-model="currency" @change="invalidate"><option value="USD">USD</option><option value="CNY">CNY</option></select></label>
+        </view>
+      </view>
+
       <view v-if="preview" class="preview">
-        <text class="section-title">表格预览 · {{ preview.import_metadata.sheet }} · {{ preview.import_metadata.row_count }} 行</text>
-        <text v-if="!previewValid" class="issue">设置已变化，下面仍是上次的预览。请重新预览。</text>
-        <text class="muted">已忽略 {{ preview.import_metadata.blank_rows_ignored }} 行空白内容；导入后仍需逐行核对。</text>
+        <text class="section-title">读出来是这样 · {{ preview.import_metadata.sheet }} · {{ preview.import_metadata.row_count }} 行</text>
+        <text v-if="!previewValid" class="issue">设置改过了，下面还是上一次读的。请再读一遍。</text>
+        <text class="muted">跳过了 {{ preview.import_metadata.blank_rows_ignored }} 行空白。加进来之后还要一行一行核对。</text>
         <view v-for="row in preview.rows" :key="row.source_row" class="row">
-          <text class="row-title">表格第 {{ row.source_row }} 行 · {{ row.values.description || '描述待填' }}</text>
+          <text class="row-title">表格第 {{ row.source_row }} 行 · {{ row.values.description || '品名待填' }}</text>
           <text>数量 {{ row.values.quantity ?? '待填' }} · 单位 {{ row.values.purchase_unit ?? '待填' }} · 单价 {{ row.values.unit_price ?? '待填' }} · 金额 {{ row.values.line_amount ?? '待填' }} · 日期 {{ row.values.purchase_date ?? '待填' }}</text>
           <text v-for="(issue, index) in row.review_issues" :key="index" class="issue">{{ issue.cell || `第 ${row.source_row} 行` }} · {{ fieldLabel(issue.field) }}：{{ userMessage(issue.message) }}</text>
         </view>
-        <text v-if="issueCount" class="issue">有 {{ issueCount }} 处需要检查。可调整数字或日期格式后重新预览，也可导入后逐行修改。</text>
-        <button class="choice" :aria-pressed="mappingConfirmed" @click="mappingConfirmed = !mappingConfirmed">{{ mappingConfirmed ? '☑' : '□' }} 我已核对表格列、数字与日期格式</button>
-        <button v-if="issueCount" class="choice" :aria-pressed="manualReview" @click="manualReview = !manualReview">{{ manualReview ? '☑' : '□' }} 剩余问题将在审核中逐行处理</button>
-        <text class="muted">{{ props.batchId === null ? preview.import_metadata.notice : '表格行加入整理批次后仍需核对日期、来源与明细；此处不会直接入账。' }}</text>
-        <button class="ui-button" :disabled="!canCreate" @click="create">{{ props.batchId === null ? '创建待审核单据' : (duplicateConfirmation ? '确认重复并加入批次' : '加入整理批次') }}</button>
+      </view>
+      <!-- 列对应始终在：自动认不出来的时候，它就是唯一的出路。有预览时它紧跟在
+           读出来的那几行下面，看着真实的数据去指；没有预览时它接在设置后面。 -->
+      <view class="mapping"><text class="section-title">哪一列是什么 · 表头在第 {{ headerRow }} 行</text><text class="muted">留空就自动认。要自己指的话，列号从 1 开始，填 0 表示这一列不要。改完要再读一遍。</text><view class="mapping-grid"><label v-for="[key, label] in fields" :key="key">{{ label }}<text v-if="headerFor(key)" class="muted">表头：{{ headerFor(key) }}</text><input v-model="mapping[key]" type="number" min="0" placeholder="自动" @input="invalidate" /></label></view></view>
+      <view v-if="preview" class="preview">
+        <text v-if="issueCount" class="issue">有 {{ issueCount }} 处看不准。可以改一下数字或日期的写法再读一遍，也可以先加进来，填表的时候一行一行改。</text>
+        <button class="choice" :aria-pressed="mappingConfirmed" @click="mappingConfirmed = !mappingConfirmed">{{ mappingConfirmed ? '☑' : '□' }} 我看过了，列、数字和日期都对</button>
+        <button v-if="issueCount" class="choice" :aria-pressed="manualReview" @click="manualReview = !manualReview">{{ manualReview ? '☑' : '□' }} 剩下的问题填表时一行一行改</button>
+        <text class="muted">{{ props.batchId === null ? preview.import_metadata.notice : '加进来之后还要核对日期、供应商和明细；这里不会直接入库。' }}</text>
+        <button class="ui-button" :disabled="!canCreate" @click="create">{{ props.batchId === null ? '加进来，待会儿填表' : (duplicateConfirmation ? '确认是重复的，还是加进来' : '加进这个上传任务') }}</button>
       </view>
     </template>
-      <view v-if="failure" role="alert" class="error">{{ failure }} <button v-if="duplicateId && props.batchId === null" class="link" @click="openExisting">打开已导入的单据</button></view>
+      <view v-if="failure && !sheetBlocked" role="alert" class="failure">
+      <text v-if="!preview && file" class="error">这张表按默认设置读不出来。下面的「读取设置」已经打开——最常见的原因是「表头在第几行」填得不对。</text>
+      <text class="error">{{ failure }}</text>
+      <button v-if="duplicateId && props.batchId === null" class="link" @click="openExisting">打开已导入的单据</button>
+    </view>
     <view v-if="props.batchId === null" class="export">
       <view class="actions"><button class="ui-button" @click="openExportDialog">导出清单</button></view>
     </view>
@@ -463,11 +529,11 @@ onUnmounted(() => { stopGuard(); active?.abort() })
 .sheet-panel { display: flex; flex-direction: column; gap: 20px; padding: 24px; }
 .heading,.actions { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px; }
 .heading > view { display: flex; flex-direction: column; gap: 4px; }
-.title { font-size: 21px; font-weight: 700; }.section-title { display: block; font-size: 16px; font-weight: 700; }.muted { display: block; color: var(--muted); font-size: 13px; }.muted .strong { color: var(--ink); font-weight: 650; }
+.title { font-size: 21px; font-weight: 700; }.section-title { display: block; font-size: 16px; font-weight: 700; }.muted { display: block; color: var(--muted); font-size: 14px; line-height: 1.55; }.muted .strong { color: var(--ink); font-weight: 650; }
 .export label { display: flex; flex-direction: column; gap: 5px; font-size: 13px; }
-.options,.mapping-grid { display: grid; grid-template-columns: repeat(auto-fit,minmax(185px,1fr)); gap: 12px; }.options label,.mapping-grid label { display: flex; flex-direction: column; gap: 5px; font-size: 13px; }
-input,select { box-sizing: border-box; width: 100%; min-height: 44px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 5px; background: #fff; color: var(--ink); font: inherit; }
-.mapping,.preview,.export { display: flex; flex-direction: column; gap: 10px; }.row { display: flex; flex-direction: column; gap: 4px; padding: 10px 0; border-top: 1px solid var(--line); font-size: 13px; }.row-title { font-weight: 700; }.issue,.error { color: var(--error); font-size: 13px; }.choice { min-height: 44px; margin: 0; padding: 8px; border: 1px solid var(--line); background: #fff; color: var(--ink); text-align: left; font-size: 13px; cursor: pointer; }.choice::after,.link::after { border: 0; }.link { min-height: 44px; border: 0; background: transparent; color: var(--green); text-decoration: underline; }.export { padding-top: 18px; border-top: 1px solid var(--line); }
+.options,.mapping-grid { display: grid; grid-template-columns: repeat(auto-fit,minmax(185px,1fr)); gap: 12px; }.options label,.mapping-grid label { display: flex; flex-direction: column; gap: 5px; font-size: 14px; }
+input,select { box-sizing: border-box; width: 100%; min-height: 44px; padding: 10px 12px; border: 1px solid #aebeb3; border-radius: 7px; background: #fff; color: var(--ink); font: inherit; font-size: 16px; }
+.mapping,.preview,.export { display: flex; flex-direction: column; gap: 10px; }.row { display: flex; flex-direction: column; gap: 4px; padding: 10px 0; border-top: 1px solid var(--line); font-size: 15px; line-height: 1.55; }.row-title { font-weight: 700; }.issue,.error { color: var(--error); font-size: 14px; line-height: 1.55; }.choice { min-height: 44px; margin: 0; padding: 10px 12px; border: 1px solid var(--line); border-radius: 8px; background: #fff; color: var(--ink); text-align: left; font-size: 15px; cursor: pointer; }.choice::after,.link::after { border: 0; }.link { min-height: 44px; border: 0; background: transparent; color: var(--green); text-decoration: underline; }.export { padding-top: 18px; border-top: 1px solid var(--line); }
 .export-overlay { position: fixed; z-index: 30; inset: 0; display: flex; align-items: center; justify-content: center; padding: 24px; background: var(--dialog-scrim); }
 .export-dialog { display: flex; flex-direction: column; gap: 16px; width: min(100%, 640px); max-height: 90vh; overflow: auto; padding: 24px; }
 .dialog-top { display: flex; align-items: start; justify-content: space-between; gap: 12px; }
@@ -490,6 +556,13 @@ input,select { box-sizing: border-box; width: 100%; min-height: 44px; padding: 8
 .preview-row:last-child .preview-cell { border-bottom: 0; }
 .preview-cell:last-child { border-right: 0; }
 .format-body { display: flex; flex-direction: column; gap: 10px; }
+.sheet-pick,.settings,.failure { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; }
+.sheet-buttons { display: flex; flex-wrap: wrap; gap: 8px; }
+.sheet-choice { flex: 0 1 auto; }
+.sheet-choice.picked { border-color: var(--green); box-shadow: inset 0 0 0 1px var(--green); font-weight: 650; }
+/* 「读出来不对？」是一句话，不是一个按钮的样子——它开的是一排设置，不是一个动作。 */
+.disclosure { align-self: flex-start; min-height: 44px; margin: 0; padding: 10px 0; border: 0; background: transparent; color: var(--green); font-size: 15px; font-weight: 650; text-align: left; cursor: pointer; }
+.disclosure::after { border: 0; }
 @media(max-width:899px) {
   .sheet-panel { padding: 16px; }
   .options,.mapping-grid { grid-template-columns: 1fr; }

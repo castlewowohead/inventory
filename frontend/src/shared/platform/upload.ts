@@ -37,7 +37,7 @@ function parse(status: number, body: string, context: 'invoice' | 'batch'): unkn
   } catch {
     throw new ApiError({
       code: 'invalid_response',
-      message: context === 'batch' ? '暂时无法确认上传结果，请返回整理批次查看文件是否已保存，再重试。' : '暂时无法确认上传结果，请返回单据查看文件是否已保存，再重试。'
+      message: context === 'batch' ? '不知道这份文件传上去了没有。请回到上传任务看一眼，没有的话再传一次。' : '不知道这份文件传上去了没有。请回到这张单据看一眼，没有的话再传一次。'
     }, status)
   }
 }
@@ -48,20 +48,20 @@ function parse(status: number, body: string, context: 'invoice' | 'batch'): unkn
  * page would blame the backend for something the user did.
  */
 function uploadFailure(reason: unknown, context: 'invoice' | 'batch'): ApiError {
-  const destination = context === 'batch' ? '整理批次' : '单据'
+  const destination = context === 'batch' ? '上传任务' : '单据'
   const message = reason && typeof reason === 'object' && 'errMsg' in reason
     ? String((reason as { errMsg?: unknown }).errMsg ?? '')
     : ''
   if (message.includes('abort')) {
     return new ApiError({
       code: 'upload_aborted',
-      message: `上传已中断。已经保存成功的文件仍留在${destination}中，可以继续上传。`
+      message: `上传已经停下。已经传上去的文件还在${destination}里，可以接着传剩下的。`
     })
   }
   if (message.includes('timeout')) {
     return new ApiError({
       code: 'upload_timeout',
-      message: `上传超时。文件可能已经部分发送，请打开${destination}核对已保存的文件，再上传缺少的文件。`
+      message: `这份文件传了太久，已经停下。请打开${destination}看一眼哪些传上去了，再把缺的补上。`
     })
   }
   // ⚠️ An oversized upload usually arrives here, not in the 413 branch: the
@@ -73,8 +73,8 @@ function uploadFailure(reason: unknown, context: 'invoice' | 'batch'): ApiError 
   const cause = networkError(reason).details?.cause
   return new ApiError({
     code: 'upload_failed',
-    message: '上传没有完成。请检查网络；如果文件较大，可压缩照片或把多页 PDF 拆开后重试。'
-      + `重试前请先查看${destination}，确认文件是否已经保存。`,
+    message: '这份文件没有传完。请检查网络；文件太大的话，可以把照片压小，或者把多页 PDF 拆开再传。'
+      + `重传之前先打开${destination}看一眼，确认它是不是已经传上去了。`,
     details: cause ? { cause } : undefined
   })
 }
@@ -84,7 +84,7 @@ function tooLargeError(status: number, data: unknown): ApiError {
   const fallback = responseError(status, data)
   return new ApiError({
     code: fallback.code,
-    message: '文件太大，无法上传。请压缩照片或把多页 PDF 拆开后重试。',
+    message: '这个文件太大，传不上去。请把照片压小，或者把多页 PDF 拆开再传。',
     details: fallback.details
   }, status)
 }

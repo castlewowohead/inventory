@@ -1,12 +1,11 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import {
   ApiError, createIntakeBatch, discardIntakeBatchFile, errorMessage, getCurrentIntakeBatch,
-  getIntakeBatch, getIntakeBatchFileOriginal, processIntakeBatch,
-  type IntakeBatch, type IntakeBatchFile
+  getIntakeBatch, getIntakeItems, processIntakeBatch,
+  type IntakeBatch, type IntakeBatchFile, type IntakeSource
 } from '../../shared/api'
 import { formatBytes, formatLocalClock } from '../../shared/format'
-import { downloadAttachment } from '../../shared/platform/download'
 import {
   hasSeparateCameraEntry, isCancelledPick, pickIntakeFiles, pickPhotos, type PickedFile
 } from '../../shared/platform/filePicker'
@@ -15,15 +14,34 @@ import { uploadOne, type UploadHandle } from '../../shared/platform/upload'
 import { DEFAULT_MAX_BYTES, extensionOf } from './uploadQueue'
 import SpreadsheetImport from './SpreadsheetImport.vue'
 import CameraSession from './CameraSession.vue'
+import InvoiceIconPreview from './InvoiceIconPreview.vue'
+import OriginalDocumentViewer from './OriginalDocumentViewer.vue'
 
 const props = withDefaults(defineProps<{ batchId?: number | null; initialFiles?: PickedFile[] }>(), {
   batchId: null, initialFiles: () => []
 })
 const emit = defineEmits<{ opened: [id: number]; list: []; organize: [id: number] }>()
 type LocalItem = { key: number; file: PickedFile; state: 'ready' | 'invalid' | 'uploading' | 'done' | 'failed'; progress: number; message: string }
+/** 一份文件的第一页，用来画缩略图和放大看。 */
+type PagePreview = {
+  batchId: number; fileId: number; itemId: number; version: number
+  name: string; kind: 'page' | 'row'; pageNo: number | null; rowNo: number | null; isFake: boolean
+}
 const batch = ref<IntakeBatch | null>(null)
 const queue = ref<LocalItem[]>([])
 const loading = ref(true)
+/**
+ * ⚠️ 「没问到」和「没有」是两回事，必须分开。
+ *
+ * 2026-12-14 实测：后端停掉之后打开这一页，它显示「当前没有正在整理的批次。」外加
+ * 一个绿色「新建一批」——而服务器上那 8 份文件好好躺着。员工按下那个按钮就会多出
+ * 第二个上传任务，把同一次进货劈成两半。
+ *
+ * 所以只有**服务器明确答了 404**（`/current` 说现在没有正在进行的）才算「没有」；
+ * 其它任何失败都只能说「连接不上」，并且在那之前不给任何会写数据的按钮。
+ */
+const loadFailed = ref(false)
+const noBatch = ref(false)
 const running = ref(false)
 const processing = ref(false)
 const error = ref('')
@@ -33,8 +51,14 @@ const removing = ref(false)
 const removeFailed = ref('')
 const notice = ref('')
 const cameraOpen = ref(false)
+const preview = ref<PagePreview | null>(null)
+/** 每份文件的首页，`batch_file_id` → 那一页。读不到就是没有，不报错。 */
+const firstPages = ref<Record<number, PagePreview>>({})
+let previewKey = ''
 let nextKey = 0
 let stopped = false
+/** 人按了「中断上传」：当前这一份停掉，后面排队的也不再开始。 */
+let aborting = false
 let active: UploadHandle<unknown> | null = null
 let poll: ReturnType<typeof setInterval> | null = null
 const tableItem = computed(() => queue.value.find((item) => item.key === tableKey.value) ?? null)
@@ -51,6 +75,28 @@ const chosenRows = computed(() => queue.value.filter((item) => item.state !== 'd
 const canUpload = computed(() => batch.value?.status === 'open')
 const canStartFilling = computed(() => !!batch.value?.files.length
   && !running.value && tableKey.value === null && !removing.value)
+/** 已经有页进了填表，那就不是「开始」而是「继续」。 */
+const fillingStarted = computed(() => (batch.value?.files ?? []).some((file) => file.handed_off_item_count > 0))
+const uploadTotal = computed(() => queue.value.filter((item) => item.state !== 'invalid').length)
+const uploadDone = computed(() => queue.value.filter((item) => item.state === 'done' || item.state === 'failed').length)
+/**
+ * 右上角那个绿按钮的副标题。
+ *
+ * ⚠️ 这里是**唯一**写得下「还要等多久」的地方。原来整页只有每一行自己的百分比，
+ * 传 8 份的时候没有一处回答「还剩几份」（2026-12-14 实测，限速到 60KB/s 复现）。
+ */
+const primaryHint = computed(() => {
+  if (running.value) return `正在上传第 ${Math.min(uploadDone.value + 1, uploadTotal.value)} / ${uploadTotal.value} 份`
+  if (processing.value) return '正在读这些单据…'
+  if (!batch.value?.files.length) return '先传几份文件上来'
+  return `${batch.value.files.length} 份要一张张核对`
+})
+const previewSource = computed<IntakeSource[]>(() => preview.value ? [{
+  batch_id: preview.value.batchId, item_id: preview.value.itemId,
+  batch_file_id: preview.value.fileId, version: preview.value.version,
+  kind: preview.value.kind, page_no: preview.value.pageNo, row_no: preview.value.rowNo,
+  original_name: preview.value.name, content_type: null
+}] : [])
 
 function startFilling() {
   if (!canStartFilling.value || !batch.value) return
@@ -59,9 +105,9 @@ function startFilling() {
 
 function checkFile(file: PickedFile): string | null {
   const ext = extensionOf(file.name)
-  if (!['jpg', 'jpeg', 'png', 'pdf', 'heic', 'csv', 'xlsx'].includes(ext)) return '仅支持 JPG、PNG、HEIC、PDF、CSV、XLSX。'
-  if (file.size <= 0) return '文件为空，无法上传。'
-  if (file.size > DEFAULT_MAX_BYTES) return `${formatBytes(file.size)} 超过默认单文件 20 MB 上限。`
+  if (!['jpg', 'jpeg', 'png', 'pdf', 'heic', 'csv', 'xlsx'].includes(ext)) return '这种文件传不了。可以传照片、PDF 和表格文件。'
+  if (file.size <= 0) return '这个文件是空的，传不了。'
+  if (file.size > DEFAULT_MAX_BYTES) return `这个文件 ${formatBytes(file.size)}，超过 20 MB 了，传不上去。`
   return null
 }
 function add(files: PickedFile[]) {
@@ -107,7 +153,61 @@ function cameraFinished(files: PickedFile[]) {
 async function refresh() {
   if (!batch.value) return
   try { batch.value = await getIntakeBatch(batch.value.id); error.value = '' }
-  catch (reason) { error.value = errorMessage(reason) }
+  // 一次轮询没成功不改版面——卡片还在，上面挂一行红字就够了。版面要不要整个换成
+  // 「连接不上」，只由 `boot()` 决定（那时页面上本来就什么都没有）。
+  catch { error.value = '连接不上服务器，请检查网络' }
+}
+/**
+ * 每份文件的首页缩略图（2026-12-15 用户拍板）。
+ *
+ * ⚠️ 不是每次轮询都拉：只有「已读出来的文件」这一组变了才重拉一次。原件是整份
+ * 下载再在前端裁剪的，每 2.5 秒来一遍会把带宽和主线程吃光。真正的下载仍然由
+ * `InvoiceIconPreview` 滚到可见范围才发起。
+ */
+async function loadFirstPages() {
+  const current = batch.value
+  if (!current) return
+  const key = current.files.filter((file) => file.status === 'ready').map((file) => file.id).join(',')
+  if (key === previewKey) return
+  previewKey = key
+  if (!key) { firstPages.value = {}; return }
+  try {
+    const page = await getIntakeItems(current.id, 100, 0, { notPurchase: 'all' })
+    const map: Record<number, PagePreview> = {}
+    for (const item of page.items) {
+      const order = item.page_no ?? item.row_no ?? 0
+      const seen = map[item.batch_file_id]
+      if (seen && (seen.pageNo ?? seen.rowNo ?? 0) <= order) continue
+      map[item.batch_file_id] = {
+        batchId: current.id, fileId: item.batch_file_id, itemId: item.id, version: item.version,
+        name: item.original_name, kind: item.kind, pageNo: item.page_no, rowNo: item.row_no,
+        isFake: item.recognition.is_fake === true
+      }
+    }
+    firstPages.value = map
+  } catch {
+    // 缩略图是锦上添花，读不到就还是那一行字，不在卡上再多说一句。
+    previewKey = ''
+  }
+}
+function pageOf(file: IntakeBatchFile): PagePreview | null {
+  const found = firstPages.value[file.id]
+  return found && found.kind === 'page' ? found : null
+}
+/** 画不出图的那一格里写什么。格子小，话要短。 */
+function thumbNote(file: IntakeBatchFile): string {
+  if (file.status === 'pending') return '正在读'
+  if (file.status === 'failed') return '读不出'
+  if (firstPages.value[file.id]?.kind === 'row') return '表格'
+  return ['csv', 'xlsx'].includes(extensionOf(file.original_name)) ? '表格' : '没有图'
+}
+/** 这份文件读出了几页，或者几行——表格不该说「页」。 */
+function fileLine(file: IntakeBatchFile): string {
+  const unit = ['csv', 'xlsx'].includes(extensionOf(file.original_name)) ? '行' : '页'
+  const state = file.status === 'pending' ? '正在读'
+    : file.status === 'ready' ? `读出 ${file.item_count ?? 0} ${unit}`
+      : file.status === 'failed' ? '没读出来' : '已移除'
+  return `${formatBytes(file.size)} · ${state} · ${formatLocalClock(file.created_at)} 传的`
 }
 async function process(retryFailed = false) {
   if (!batch.value || processing.value) return
@@ -118,6 +218,9 @@ async function process(retryFailed = false) {
 }
 async function boot() {
   loading.value = true
+  loadFailed.value = false
+  noBatch.value = false
+  error.value = ''
   try {
     const opened = props.batchId ? await getIntakeBatch(props.batchId)
       : props.initialFiles.length ? await createIntakeBatch() : await getCurrentIntakeBatch()
@@ -127,21 +230,34 @@ async function boot() {
     if (opened.files.some((file) => file.status === 'pending')) void process()
     if (props.initialFiles.length) { add(props.initialFiles); void run() }
   } catch (reason) {
-    if (!(reason instanceof ApiError && reason.status === 404 && props.batchId === null)) error.value = errorMessage(reason)
+    if (stopped) return
+    // 只有服务器亲口说「现在没有正在进行的上传任务」才算没有。
+    if (reason instanceof ApiError && reason.status === 404 && props.batchId === null) noBatch.value = true
+    else loadFailed.value = true
   } finally { loading.value = false }
 }
 async function create() {
   loading.value = true
-  try { const opened = await createIntakeBatch(); batch.value = opened; emit('opened', opened.id); error.value = '' }
+  try {
+    const opened = await createIntakeBatch()
+    batch.value = opened; noBatch.value = false; loadFailed.value = false
+    emit('opened', opened.id); error.value = ''
+  }
   catch (reason) { error.value = errorMessage(reason) }
   finally { loading.value = false }
+}
+function stopUpload() {
+  if (!running.value) return
+  aborting = true
+  active?.abort()
 }
 async function run(retryFailed = false) {
   if (!canUpload.value || !batch.value || running.value || tableKey.value !== null) return
   running.value = true
+  aborting = false
   try {
     for (const item of queue.value) {
-      if (stopped) break
+      if (stopped || aborting) break
       if (item.state !== 'ready' && !(retryFailed && item.state === 'failed')) continue
       if (['csv', 'xlsx'].includes(extensionOf(item.file.name))) { tableKey.value = item.key; break }
       item.state = 'uploading'; item.progress = 0; item.message = ''
@@ -155,7 +271,7 @@ async function run(retryFailed = false) {
       } catch (reason) {
         if (reason instanceof ApiError && reason.status === 409 && typeof reason.details?.batch_file_id === 'number') {
           item.state = 'done'
-          item.message = '这份文件已保存在当前批次。'
+          item.message = '这份文件已经在这个上传任务里了。'
         } else {
           item.state = 'failed'
           item.message = errorMessage(reason)
@@ -164,8 +280,8 @@ async function run(retryFailed = false) {
       finally { active = null }
       if (!stopped) await refresh()
     }
-    if (!stopped && tableKey.value === null) void process()
-  } finally { running.value = false }
+    if (!stopped && !aborting && tableKey.value === null) void process()
+  } finally { running.value = false; aborting = false }
 }
 function tableStored() {
   if (tableItem.value) { tableItem.value.state = 'done'; tableItem.value.message = '' }
@@ -173,7 +289,7 @@ function tableStored() {
   void refresh().then(() => run())
 }
 function tableClosed() {
-  if (tableItem.value) { tableItem.value.state = 'failed'; tableItem.value.message = '尚未完成表格映射，可继续上传后重试。' }
+  if (tableItem.value) { tableItem.value.state = 'failed'; tableItem.value.message = '这个表格还没设置好，可以稍后再来。' }
   tableKey.value = null
   void run()
 }
@@ -185,11 +301,13 @@ function remove(key: number) { if (!running.value && tableKey.value === null) qu
  *
  * ⚠️ Since 2026-11-24 removing is a real delete (section 16): the pages and whatever
  * was classified on them go with the file, and re-uploading it starts from scratch.
- * That is why the button is red and the dialog says so in as many words.
+ * The dialog still says so in as many words, and the confirm button there is still
+ * red-filled. 2026-12-15 用户拍板：**行上那个「移除」降成红色文字按钮**——八份文件
+ * 八个红块会让整页最重的视觉变成「删」，而该喊话的是按下去之前那一刻。
  */
 function blockedReason(file: IntakeBatchFile): string {
   if (!file.handed_off_item_count) return ''
-  return `有 ${file.handed_off_item_count} 项已经开始填表或已入库，先在整理页撤回填表再移除。`
+  return `这份文件有 ${file.handed_off_item_count} 页已经开始填表或者已经入库。要先在整理页撤回填表，才能移除。`
 }
 function startRemove(file: IntakeBatchFile) {
   if (!canUpload.value || blockedReason(file)) return
@@ -207,8 +325,8 @@ async function confirmRemove() {
       && item.file.name === file.original_name && item.file.size === file.size))
     askRemove.value = null
     notice.value = result.removed_item_count
-      ? `已移除 ${file.original_name}，连同它的 ${result.removed_item_count} 项内容和做过的分类。重新上传会当作全新的一份。`
-      : `已移除 ${file.original_name}。重新上传会当作全新的一份。`
+      ? `已经移除 ${file.original_name}，它读出的 ${result.removed_item_count} 页和做过的日期、供应商分组一起删掉了。重新传会当作全新的一份。`
+      : `已经移除 ${file.original_name}。重新传会当作全新的一份。`
     await refresh()
   } catch (reason) {
     // Stays in the dialog: the person's finger is here, and the top of the card is not.
@@ -216,16 +334,12 @@ async function confirmRemove() {
     await refresh()
   } finally { removing.value = false }
 }
-async function original(fileId: number, name: string) {
-  if (!batch.value) return
-  try { downloadAttachment(await getIntakeBatchFileOriginal(batch.value.id, fileId), name) }
-  catch (reason) { error.value = errorMessage(reason) }
-}
 const stopGuard = registerLeaveGuard(
-  () => running.value || tableKey.value !== null ? '文件仍在上传或映射。离开会中断本地操作；已保存的文件仍在批次中。'
-    : queue.value.some((item) => item.state === 'ready' || item.state === 'failed') ? '还有本地文件没有成功加入批次。离开后需要重新选择。' : null,
+  () => running.value || tableKey.value !== null ? '文件还在上传。离开会把上传停下；已经传上去的文件还在。'
+    : queue.value.some((item) => item.state === 'ready' || item.state === 'failed') ? '还有文件没有传上去。离开后要重新选一次。' : null,
   () => { stopped = true; active?.abort(); queue.value = []; tableKey.value = null }
 )
+watch(() => batch.value?.files.map((file) => `${file.id}:${file.status}`).join('|') ?? '', () => { void loadFirstPages() })
 onMounted(() => {
   syncCameraEntry()
   // #ifdef H5
@@ -238,6 +352,8 @@ onMounted(() => {
   canChooseFiles.value = false
   // #endif
   void boot()
+  // 这一页自己每 2.5 秒读一次状态，所以**没有「刷新状态」按钮**：页面在刷的时候
+  // 再摆一个手动刷新，等于告诉人这一页信不过（2026-12-15 用户拍板撤掉）。
   poll = setInterval(() => { if (batch.value && !processing.value) void refresh() }, 2500)
 })
 onUnmounted(() => {
@@ -254,72 +370,151 @@ onUnmounted(() => {
          那些「对这一批做点什么」不是同一类动作，摆在一起会被当成其中一个。 -->
     <button class="ui-button ghost back-library" @click="emit('list')">返回单据库</button>
     <view class="ui-card batch-panel">
-    <!-- 同第 19 节：批次号是库里的主键，界面上回答不了任何问题（这里也从来
-         没有「挑一个批次」这回事）。它留在 URL、接口和下面这个属性里。 -->
-    <text class="title" :data-batch-id="batch ? batch.id : undefined">上传单据</text>
-    <text class="muted">图片与 PDF 按页、CSV 与 XLSX 按行保存。上传后仍需整理和审核，才会进入采购历史。</text>
-    <text v-if="loading" role="status">正在读取批次…</text>
-    <view v-else-if="!batch" class="actions"><text>当前没有正在整理的批次。</text><button class="ui-button" @click="create">新建一批</button></view>
-    <template v-else>
-      <text v-if="!canUpload" class="muted">这个批次已结束，可回看文件；继续录入请新建一批。</text>
-      <view class="actions">
-        <!-- 主按钮是「开始/继续填表」：文件传完了之后，这一页上
-             要做的下一件事就是它；「继续选择文件」退成白色。App 的相机独占补充入口。
-             原来那个名字「按日期和商家整理」
-             说的是下一页叫什么，不是点它要干什么。
+      <!--
+        标题行吸顶（2026-12-15 用户拍板）。
 
-             进整理页会自动读取未识别的日期和商家；中途离开后从这里继续也会续读。 -->
-        <button v-if="canShoot" class="ui-button secondary" :disabled="!canUpload || running || tableKey !== null" @click="shoot">再拍一张</button>
-        <button v-if="canChooseFiles" class="ui-button secondary" :disabled="!canUpload || running || tableKey !== null" @click="choose">继续选择文件</button>
-        <button class="ui-button" :disabled="!canStartFilling" @click="startFilling">开始/继续填表</button>
-        <button class="ui-button secondary" :disabled="processing" @click="refresh">刷新状态</button>
-        <button v-if="batch.files.some(file => file.status === 'pending' || file.status === 'failed')" class="ui-button secondary" :disabled="processing" @click="process(true)">重试文件处理</button>
+        下一步那个绿按钮摆在**右上角**，和单据库顶上那个同一个位置、同一副长相。
+        原来它挤在一行三个同宽按钮里，只靠颜色和旁边的「继续选择文件」区分——
+        正好踩中 DESIGN.md「不能只靠颜色」。放底下也不行：传几十份的时候它会被
+        列表顶出屏幕。吸顶是唯一一个「列表多长都按得到」的位置。
+
+        同第 19 节：批次号是库里的主键，界面上回答不了任何问题（这里也从来没有
+        「挑一个上传任务」这回事）。它留在 URL、接口和下面这个属性里。
+      -->
+      <view class="panel-head">
+        <view class="head-text">
+          <text class="title" :data-batch-id="batch ? batch.id : undefined">上传单据</text>
+          <text class="lede">单据传上来后，系统先读一遍，然后自动填写部分信息，再由你一张一张核对；核对完才入库。</text>
+        </view>
+        <!-- ⚠️ 读到数据之前这里什么都不给：一个「新建」按钮摆在没问到状态的页面上，
+             按下去就会多出第二个上传任务。 -->
+        <view v-if="!loading && !loadFailed" class="head-actions">
+          <button v-if="noBatch" class="upload-primary" @click="create">
+            <text class="upload-primary-title">开始一个上传任务</text>
+            <text class="upload-primary-hint">建好之后就能往里传文件</text>
+          </button>
+          <template v-else-if="batch">
+            <!-- 一份文件都还没有：这一格和单据库右上角一字不差（F05：那几处必须长得一样）。 -->
+            <template v-if="!batch.files.length && !chosenRows.length">
+              <view v-if="canShoot" class="upload-pair">
+                <button class="upload-primary" :disabled="!canUpload" @click="shoot">
+                  <text class="upload-primary-title">＋ 拍照</text>
+                  <text class="upload-primary-hint">保留本张，继续拍下一张</text>
+                </button>
+                <button v-if="canChooseFiles" class="ui-button secondary upload-files" :disabled="!canUpload" @click="choose">选择文件</button>
+              </view>
+              <button v-else class="upload-primary" :disabled="!canUpload" @click="choose">
+                <text class="upload-primary-title">＋ 上传单据</text>
+                <text class="upload-primary-hint">拍照或选择文件</text>
+              </button>
+            </template>
+            <!-- 有文件之后，绿色让给下一步；「继续选择文件」退成白色（README 2026-11-24 第 22 节③）。 -->
+            <template v-else>
+              <button v-if="running" class="ui-button secondary" @click="stopUpload">中断上传</button>
+              <template v-else>
+                <button v-if="canShoot" class="ui-button secondary" :disabled="!canUpload || tableKey !== null" @click="shoot">再拍一张</button>
+                <button v-if="canChooseFiles" class="ui-button secondary" :disabled="!canUpload || tableKey !== null" @click="choose">继续选择文件</button>
+              </template>
+              <button class="upload-primary" :disabled="!canStartFilling" @click="startFilling">
+                <text class="upload-primary-title">{{ fillingStarted ? '继续填表' : '开始填表' }}</text>
+                <text class="upload-primary-hint">{{ primaryHint }}</text>
+              </button>
+            </template>
+          </template>
+        </view>
       </view>
-      <text v-if="batch.files.length === 0" class="muted">先上传至少一份文件，再开始/继续填表。</text>
-      <text class="muted">可选 JPG、JPEG、PNG、HEIC、PDF、CSV、XLSX；单文件默认不超过 20 MB。</text>
-      <view v-if="batch.files.length" class="files saved">
-        <text class="section-title">已保存的文件 · {{ batch.files.length }}</text>
-        <text v-if="notice" class="muted" role="status">{{ notice }}</text>
-        <view v-for="file in batch.files" :key="file.id" class="file-row">
-          <view><text class="name">{{ file.original_name }}</text><text class="muted">{{ formatBytes(file.size) }} · {{ file.status === 'pending' ? '等待处理' : file.status === 'ready' ? `已处理 · ${file.item_count ?? 0} 项` : file.status === 'failed' ? '处理失败' : '已移除' }} · {{ formatLocalClock(file.created_at) }} 传入</text><text v-if="file.error" class="error">{{ file.error.message }}</text><text v-if="blockedReason(file)" class="muted">{{ blockedReason(file) }}</text></view>
-          <view class="row-actions">
-            <button class="ui-button ghost" @click="original(file.id, file.original_name)">下载原件</button>
-            <!-- 传错了的文件在这里撤下来。暗着的那一个在上面一行说得出原因，手机上没有悬停也看得见。 -->
-            <button v-if="canUpload" class="ui-button danger" :disabled="!!blockedReason(file)"
-              :title="blockedReason(file) || undefined" :aria-label="`移除 ${file.original_name}`"
-              @click="startRemove(file)">移除</button>
+
+      <!-- 故障说在最上面。原来它掉在文件列表最底下，传二十份的时候根本在屏幕外。 -->
+      <text v-if="error" role="alert" class="error">{{ error }}</text>
+
+      <text v-if="loading" role="status">正在打开这个上传任务…</text>
+      <view v-else-if="loadFailed" class="state-card state-error" role="alert">
+        <text class="state-title">连接不上服务器，请检查网络</text>
+        <button class="ui-button secondary" @click="boot">重试</button>
+      </view>
+      <view v-else-if="noBatch" class="state-card" role="status">
+        <text class="state-title">这里还没有上传任务</text>
+        <text class="muted">拍几张进货单，或者把手里的文件选进来，它们会凑成一次上传任务。</text>
+      </view>
+      <template v-else-if="batch">
+        <text v-if="!canUpload" class="muted">这个上传任务已经做完了，文件还能看。要再传就新开一次。</text>
+        <text class="muted">可以传照片、PDF 和表格文件，单个不超过 20 MB。</text>
+        <button v-if="batch.files.some(file => file.status === 'pending' || file.status === 'failed')" class="ui-button secondary self-start" :disabled="processing" @click="process(true)">重新读一次</button>
+        <view v-if="batch.files.length" class="files saved">
+          <text class="section-title">已保存的文件 · {{ batch.files.length }}</text>
+          <text v-if="notice" class="muted" role="status">{{ notice }}</text>
+          <view v-for="file in batch.files" :key="file.id" class="file-row">
+            <!-- 缩略图（2026-12-15 用户拍板）。员工认的是纸，不是
+                 `07_Receipt_Lowes_EN__p01.jpg`；手机拍的还会被改名成
+                 `photo-20261129-105230.jpg`。点一下放大看第一页。 -->
+            <button v-if="pageOf(file)" class="thumb" :aria-label="`放大看 ${file.original_name}`" @click="preview = pageOf(file)">
+              <InvoiceIconPreview :item="{ batchId: pageOf(file)!.batchId, itemId: pageOf(file)!.itemId, name: pageOf(file)!.name, pageNo: pageOf(file)!.pageNo }" variant="thumb" />
+            </button>
+            <view v-else class="thumb thumb-blank"><text class="thumb-note">{{ thumbNote(file) }}</text></view>
+            <view class="file-main">
+              <text class="name">{{ file.original_name }}</text>
+              <text class="muted">{{ fileLine(file) }}</text>
+              <text v-if="file.error" class="error">{{ file.error.message }}</text>
+              <text v-if="blockedReason(file)" class="muted">{{ blockedReason(file) }}</text>
+            </view>
+            <view class="row-actions">
+              <!-- 传错了的文件在这里撤下来。暗着的那一个在上面一行说得出原因，手机上没有悬停也看得见。 -->
+              <button v-if="canUpload" class="ui-button danger-text" :disabled="!!blockedReason(file)"
+                :aria-label="`移除 ${file.original_name}`"
+                @click="startRemove(file)">移除</button>
+            </view>
+          </view>
+        </view>
+        <view v-if="chosenRows.length" class="files chosen">
+          <text class="section-title">这次要传的文件</text>
+          <text v-if="running" class="muted" role="status">{{ primaryHint }}</text>
+          <view v-for="item in chosenRows" :key="item.key" class="file-row">
+            <view class="file-main">
+              <text class="name">{{ item.file.name }}</text>
+              <text class="muted">{{ formatBytes(item.file.size) }} · {{ item.state === 'invalid' ? '传不了' : item.state === 'uploading' ? '上传中' : item.state === 'done' ? '已保存' : item.state === 'failed' ? '没传成功' : '等着传' }}</text>
+              <text v-if="item.message" class="error">{{ item.message }}</text>
+              <view v-if="item.state === 'uploading'" class="progress" role="progressbar" :aria-valuenow="item.progress" aria-valuemin="0" aria-valuemax="100"><view :style="{ width: item.progress + '%' }"></view></view>
+              <text v-if="item.state === 'uploading'" class="muted">{{ item.progress }}%</text>
+            </view>
+            <button v-if="item.state !== 'done' && item.state !== 'uploading'" class="ui-button ghost" @click="remove(item.key)">移除</button>
+          </view>
+          <button v-if="pendingCount && tableKey === null" class="ui-button secondary self-start" :disabled="!canUpload || running" @click="run(true)">接着传剩下的</button>
+        </view>
+        <SpreadsheetImport v-if="tableItem && batch" :key="tableItem.key" :batch-id="batch.id" :initial-file="tableItem.file" @stored="tableStored" @close="tableClosed" />
+        <text v-if="processing" role="status">正在读这些单据…</text>
+      </template>
+
+      <view v-if="askRemove" class="overlay" @click.self="askRemove = null">
+        <view class="ui-card sheet" role="dialog" aria-modal="true" aria-label="移除这份文件">
+          <text class="sheet-title">移除 {{ askRemove.original_name }}？</text>
+          <!-- 删了就没了，所以让人确认的是**一张看得见的单据**，不是一串文件名。 -->
+          <view v-if="pageOf(askRemove)" class="sheet-thumb">
+            <InvoiceIconPreview :item="{ batchId: pageOf(askRemove)!.batchId, itemId: pageOf(askRemove)!.itemId, name: pageOf(askRemove)!.name, pageNo: pageOf(askRemove)!.pageNo }" variant="thumb" />
+          </view>
+          <text class="muted">
+            它读出的 {{ askRemove.item_count ?? 0 }} 页会从整理页撤下，上面做过的日期和供应商分组一起删掉。
+          </text>
+          <text class="muted">
+            这一步不能反悔：重新上传同一份文件会被当作全新的一份，之前做过的分组不会回来。
+          </text>
+          <text v-if="removeFailed" role="alert" class="error">{{ removeFailed }}</text>
+          <view class="sheet-actions">
+            <button class="ui-button danger" :disabled="removing" @click="confirmRemove">移除这份文件</button>
+            <button class="ui-button secondary" :disabled="removing" @click="askRemove = null">取消</button>
           </view>
         </view>
       </view>
-      <view v-if="chosenRows.length" class="files chosen">
-        <text class="section-title">这次要传的文件</text>
-        <view v-for="item in chosenRows" :key="item.key" class="file-row">
-          <view><text class="name">{{ item.file.name }}</text><text class="muted">{{ formatBytes(item.file.size) }} · {{ item.state === 'invalid' ? '本地校验未通过' : item.state === 'uploading' ? '上传中' : item.state === 'done' ? '已保存' : item.state === 'failed' ? '待重试' : '待上传' }}</text><text v-if="item.message" class="error">{{ item.message }}</text><view v-if="item.state === 'uploading'" class="progress" role="progressbar" :aria-valuenow="item.progress" aria-valuemin="0" aria-valuemax="100"><view :style="{ width: item.progress + '%' }"></view></view><text v-if="item.state === 'uploading'" class="muted">{{ item.progress }}%</text></view>
-          <button v-if="item.state !== 'done' && item.state !== 'uploading'" class="ui-button ghost" @click="remove(item.key)">移除</button>
-        </view>
-        <button v-if="pendingCount && tableKey === null" class="ui-button secondary" :disabled="!canUpload || running" @click="run(true)">继续上传待处理文件</button>
-      </view>
-      <SpreadsheetImport v-if="tableItem && batch" :key="tableItem.key" :batch-id="batch.id" :initial-file="tableItem.file" @stored="tableStored" @close="tableClosed" />
-      <text v-if="processing" role="status">正在处理已保存的文件…</text>
-    </template>
-    <text v-if="error" role="alert" class="error">{{ error }}</text>
 
-    <view v-if="askRemove" class="overlay" @click.self="askRemove = null">
-      <view class="ui-card sheet" role="dialog" aria-modal="true" aria-label="移除这份文件">
-        <text class="sheet-title">移除 {{ askRemove.original_name }}？</text>
-        <text class="muted">
-          它切出的 {{ askRemove.item_count ?? 0 }} 项内容会从整理页撤下，这些内容上做过的日期、商家分类一并删掉。
-        </text>
-        <text class="muted">
-          这一步不能反悔：重新上传同一份文件会被当作全新的一份，之前做过的分类不会回来。
-        </text>
-        <text v-if="removeFailed" role="alert" class="error">{{ removeFailed }}</text>
-        <view class="sheet-actions">
-          <button class="ui-button danger" :disabled="removing" @click="confirmRemove">移除这份文件</button>
-          <button class="ui-button secondary" :disabled="removing" @click="askRemove = null">取消</button>
+      <!-- 放大看原件：和整理页那一套同一个组件、同一个关法。 -->
+      <view v-if="preview" class="overlay" @click.self="preview = null">
+        <view class="ui-card preview-card">
+          <view class="preview-head">
+            <button class="ui-button secondary" @click="preview = null">关闭</button>
+          </view>
+          <OriginalDocumentViewer class="viewer" :files="[]" :sources="previewSource" eyebrow="原件"
+            :is-fake="preview.isFake" :focus="null" :visible="true" />
         </view>
       </view>
-    </view>
     </view>
     <CameraSession v-if="cameraOpen" @finish="cameraFinished" />
   </view>
@@ -327,20 +522,67 @@ onUnmounted(() => {
 
 <style scoped>
 .batch-panel,.files { display:flex; flex-direction:column; gap:12px; padding:20px; }
-.files { padding:0; }.title { font-size:21px; font-weight:700; }.section-title { font-size:16px; font-weight:650; }
-.muted { color:var(--muted); font-size:13px; }.actions { display:flex; flex-wrap:wrap; align-items:center; gap:10px; }
-.file-row { display:flex; justify-content:space-between; gap:12px; padding:12px; border:1px solid var(--line); border-radius:8px; }
-.file-row > view:first-child { min-width:0; display:flex; flex-direction:column; gap:4px; }.name { overflow-wrap:anywhere; }
-.error { color:var(--error); font-size:13px; }.progress { width:100%; height:8px; background:#e6ece7; border-radius:4px; overflow:hidden; }.progress view { height:100%; background:var(--green); }
+.files { padding:0; }
+.title { font-size:21px; font-weight:700; }.section-title { font-size:16px; font-weight:650; }
+/* 14px 下限（PRODUCT.md）：原来这两条都是 13px。 */
+.muted { color:var(--muted); font-size:14px; line-height:1.55; }
+.error { color:var(--error); font-size:14px; line-height:1.55; }
+.lede { color:var(--muted); font-size:16px; line-height:1.6; max-width:64ch; }
+/* 标题行吸顶，右上角那个按钮才会「列表多长都按得到」。负外边距是为了盖住卡片
+   自己的 20px 内边距——不然内容会从它左右两侧露出来。 */
+.panel-head { position:sticky; top:0; z-index:3; display:flex; align-items:flex-start; justify-content:space-between; flex-wrap:wrap; gap:16px; margin:-20px -20px 0; padding:20px 20px 14px; border-bottom:1px solid var(--line); border-radius:var(--radius) var(--radius) 0 0; background:var(--surface); }
+.head-text { min-width:0; flex:1 1 320px; display:flex; flex-direction:column; gap:6px; }
+.head-actions { flex:none; display:flex; align-items:stretch; flex-wrap:wrap; gap:8px; }
+/* 和单据库顶上那个按钮同一副长相（`InvoiceList.vue` 的 `.upload-primary`）。 */
+.upload-primary { min-width:240px; min-height:82px; display:flex; flex-direction:column; justify-content:center; align-items:flex-start; gap:3px; margin:0; padding:10px 22px; border:0; border-radius:10px; background:var(--green); color:#fff; text-align:left; cursor:pointer; }
+.upload-primary::after { border:0; }
+.upload-primary:hover:not(:disabled), .upload-primary:focus-visible { background:var(--green-dark); }
+.upload-primary:disabled, .head-actions .ui-button:disabled { opacity:.54; cursor:not-allowed; }
+.upload-primary-title { font-size:22px; font-weight:750; }
+.upload-primary-hint { font-size:14px; color:#e4f1e9; }
+.upload-pair { display:flex; align-items:stretch; gap:8px; }
+.upload-pair .upload-primary { flex:1.7 1 0; min-width:0; }
+.upload-pair .upload-files { flex:1 1 0; min-width:0; margin:0; }
+.self-start { align-self:flex-start; }
+.file-row { display:flex; align-items:flex-start; justify-content:space-between; gap:12px; padding:12px; border:1px solid var(--line); border-radius:8px; }
+.file-main { min-width:0; flex:1; display:flex; flex-direction:column; gap:4px; }.name { overflow-wrap:anywhere; }
+/* 缩略图格子：纸的比例，点一下放大。72×96 本身就过了 44px 的点击下限。 */
+.thumb { flex:none; width:72px; height:96px; margin:0; padding:0; overflow:hidden; border:1px solid var(--line); border-radius:6px; background:#fff; cursor:pointer; }
+.thumb::after { border:0; }
+.thumb-blank { display:flex; align-items:center; justify-content:center; background:#f4f6f2; cursor:default; }
+.thumb-note { color:var(--muted); font-size:14px; }
+.progress { width:100%; height:8px; background:#e6ece7; border-radius:4px; overflow:hidden; }.progress view { height:100%; background:var(--green); }
 .batch-page { display:flex; flex-direction:column; gap:10px; }
 /* 左上角，贴着内容区的左边：`ghost` 本来就没有边框，再去掉左内边距才真的对齐。 */
 .back-library { align-self:flex-start; padding-left:0; }
-.row-actions { display:flex; flex-wrap:wrap; align-items:center; gap:8px; }
-/* 红的：它真的会把这份文件的内容和分类删掉（第 16 节）。确认仍在对话框里问一次。 */
+.row-actions { flex:none; display:flex; flex-wrap:wrap; align-items:center; gap:8px; }
+/* 红底只留给确认框里那一下（2026-12-15）。行上这个是红字：它还是红的，但不会让
+   整页最重的视觉变成「删」。文字写着「移除」，不是只靠颜色。 */
+.ui-button.danger-text { border-color:transparent; background:transparent; color:var(--error); font-weight:650; }
+.ui-button.danger-text:disabled { opacity:1; color:var(--muted); font-weight:400; }
 .ui-button.danger { border-color:var(--error); background:var(--error); color:#fff; }
+.state-card { min-height:140px; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:12px; padding:24px; border:1px dashed var(--line); border-radius:9px; text-align:center; }
+.state-title { color:var(--ink); font-size:18px; font-weight:700; line-height:1.4; }
+.state-error { border:1px solid var(--error); background:#fdeeeb; }
+.state-error .state-title { color:var(--error); }
 .overlay { position:fixed; inset:0; z-index:20; display:flex; align-items:center; justify-content:center; padding:16px; background:var(--dialog-scrim); }
 .sheet { width:min(100%, 420px); max-height:86vh; overflow-y:auto; display:flex; flex-direction:column; gap:10px; padding:20px; }
-.sheet-title { font-size:16px; font-weight:700; overflow-wrap:anywhere; }
+/* DESIGN.md 的 dialog-title 是 18px，这里原来写了 16px。 */
+.sheet-title { font-size:18px; font-weight:700; overflow-wrap:anywhere; }
+.sheet-thumb { align-self:flex-start; width:120px; height:160px; display:flex; overflow:hidden; border:1px solid var(--line); border-radius:6px; background:#fff; }
+.sheet-thumb :deep(.document) { flex:1; min-width:0; }
+.thumb :deep(.document) { width:100%; }
 .sheet-actions { display:flex; flex-wrap:wrap; gap:10px; margin-top:4px; }
-@media(max-width:899px) { .batch-panel { padding:16px; }.file-row { flex-direction:column; } }
+.preview-card { width:min(100%, 980px); height:min(90vh, 900px); display:flex; flex-direction:column; gap:8px; padding:14px; }
+.preview-head { display:flex; align-items:center; justify-content:flex-end; }
+.viewer { flex:1; min-height:0; }
+@media(max-width:899px) {
+  .batch-panel { padding:16px; }
+  .panel-head { margin:-16px -16px 0; padding:16px 16px 12px; }
+  .head-actions { width:100%; }
+  .head-actions .ui-button { flex:1; }
+  .upload-primary { flex:1; min-width:0; }
+  .upload-pair { flex:1; }
+  .file-row { flex-wrap:wrap; }
+}
 </style>

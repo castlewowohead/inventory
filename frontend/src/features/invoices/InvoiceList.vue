@@ -69,7 +69,6 @@ const limit = 20
 const state = ref<'loading' | 'ready' | 'error'>('loading')
 /** 已经画出来之后的那几次重取：卡片留在原地，只在上面标一句「正在更新…」。 */
 const refreshing = ref(false)
-const failure = ref('')
 const importing = ref(false)
 /** 正在删的那张单据，用来禁掉它自己的按钮。 */
 const deletingId = ref<number | null>(null)
@@ -248,7 +247,6 @@ async function load() {
   const sequence = ++requestSequence
   if (state.value === 'ready') refreshing.value = true
   else state.value = 'loading'
-  failure.value = ''
   // 换了页签、排序或时间范围，分段就不是原来那几段了，缓存作废。翻页不作废：
   // 同一套筛选下，一段的 offset / count 不会因为在看第几页而变。
   const queryKey = buildMonthQuery()
@@ -278,7 +276,6 @@ async function load() {
     months.value = []
     state.value = 'error'
     refreshing.value = false
-    failure.value = errorMessage(error)
   }
 }
 
@@ -950,12 +947,18 @@ defineExpose({ refresh: load, showCompleted })
         <view v-for="n in 3" :key="`sk-${n}`" class="ui-card icon-card skeleton-card"><view class="skeleton-face"></view><view class="skeleton-line"></view><view class="skeleton-line short"></view></view>
       </view>
     </view>
-    <!-- 一个故障只说一句话、只给一个重试。原来同一件事在三处各写一遍、给了两个
-         重试按钮，而且没有一处告诉员工「填过的东西还在不在」——那恰恰是他最担心的。
-         具体的报错留在下面一行小字里，给排查用。 -->
+    <!-- 一个故障只说一句话、只给一个重试。原来同一件事在三处各写一遍、给了两个重试按钮。
+
+         ⚠️ 2026-12-15 用户拍板的两行，顺序不能倒：红字先给**动作**（去看网络），灰字
+         再给**安心**。而且安心那句必须是过去时。曾经想写「已经填好的内容会自动保存」，
+         那是错的：自动保存是「光标离开那一格存一次」，存这个动作本身就要连服务器，
+         服务器连不上的时候它存不进去。只有「已经保存好了」这个对既成事实的陈述，
+         在这一刻是真的。
+
+         具体报错不再显示：这张卡只在读单据库失败时出现，那串话员工拿着没有用。 -->
     <view v-else-if="state === 'error'" class="state-card state-error" role="alert">
-      <text class="state-title">连不上服务器。已经填好的内容都在，没有丢。</text>
-      <text v-if="failure" class="muted state-text">{{ failure }}</text>
+      <text class="state-title">连接不上服务器，请检查网络</text>
+      <text class="muted state-text">已经填好的内容都已经保存好了。</text>
       <button class="ui-button secondary" @click="load">重试</button>
     </view>
     <view v-else-if="items.length === 0 && (selected === 'completed' || !batches.length)" class="state-card" role="status">
