@@ -153,8 +153,18 @@ const statusKind: Record<Invoice['status'], string> = {
  * 卡片上那个绿色主按钮的字。建好还没动过的写「开始填表」，动过的写「继续填表」
  * （2026-12-14 用户拍板）。原来这里写的是「查看详情」——点下去进的是填表页，
  * 「详情」让人以为只是去看一眼。
+ *
+ * ⚠️ **已入库的那张写「查看单据」**（2026-12-15 用户点名的缺陷）。这里原来只分
+ * 「草稿」和「不是草稿」两种，于是「已完成」页签上每张卡都写着「继续填表」——
+ * 而点下去 `InvoiceDetail` 对 `completed` 渲染的是**采购回执**（`CompletedInvoiceView`，
+ * 只读的入库结果），根本没有表可填。按钮说的事和落地的页对不上，是这一页最容易
+ * 让人以为「入库没成」的一处。`aria-label` 用的是同一个函数，读屏也跟着一起改。
+ *
+ * 「查看单据」不是新词：整理页的已完成卡片（`IntakeCard.vue`）、整理页卡片菜单
+ * （`IntakeOrganizer.vue`）、回执上的重复单据链接用的都是这四个字。
  */
 function primaryLabel(invoice: Invoice): string {
+  if (invoice.status === 'completed') return '查看单据'
   return invoice.status === 'draft' ? '开始填表' : '继续填表'
 }
 
