@@ -9,6 +9,7 @@ export default defineConfig({
     // 默认代理到 127.0.0.1:5000；隔离验证可用 DEV_API_TARGET 指向另一个本地后端。
     // ⚠️ 这个开发服务器没有身份认证：只在自己信得过的 Wi-Fi 上开，用完关掉。
     host: process.env.DEV_HOST ?? '127.0.0.1',
+    allowedHosts: process.env.DEV_ALLOWED_HOSTS ? process.env.DEV_ALLOWED_HOSTS.split(',') : undefined,
     port: 5173,
     strictPort: true,
     proxy: {

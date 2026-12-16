@@ -9,8 +9,6 @@
 /.vscode/
 # impeccable critique snapshots and screenshots show customer receipts (R01-R08)
 .impeccable/
-/kitchen-ledger/
-/restaurant-erp/
 /frontend/f20-edge-profile/
 /frontend/docs/
 /backend/frontend/

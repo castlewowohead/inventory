@@ -1,7 +1,8 @@
 # 英文合成文本样本（步骤 07.10）
 
-改写自 `kitchen-ledger/tests/fixtures/`，由 `tools/gt_from_legacy_fixtures.py` 生成。
+改写自 `kitchen-ledger/tests/fixtures/`，当初由 `tools/gt_from_legacy_fixtures.py` 生成。
 **运行时与测试时都不读旧目录**，这里的文件是本项目自己的副本。
+旧目录与该生成脚本已删除，这批文件不再可重新生成，只能直接维护。
 
 | 文件 | 内容 |
 | --- | --- |

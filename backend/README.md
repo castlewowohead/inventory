@@ -626,7 +626,7 @@ python -m alembic -x db_url=sqlite:///tmp.db upgrade head   # 临时数据库
 | `tests/test_units.py::test_transcribed_*` | `kitchen-ledger/tests/recipes.test.mjs` | 四条断言里三条照搬，**第四条刻意改成相反方向**：旧测试断言 `convert(2,'case','case') === 2`，那是短路的副产品，它会把拼错的单位也放过去（`convert(2,'lbb','lbb')` 同样返回 2）。本项目要求同单位也校验输入 | `test_same_packaging_unit_is_refused_unlike_the_legacy_test` |
 | `samples/synthetic/text_layouts/*` | `kitchen-ledger/tests/fixtures/invoice-layouts.json` 与 `freshfields-ocr.txt` | 字段名换成 `src/contracts.py` 的标准名；数值按 GT 口径存成字符串；丢弃换算后的派生值 | 作为数字 PDF 文字层那条路径的回归输入 |
 
-生成脚本 `tools/gt_from_legacy_fixtures.py` **只在开发时读一次旧目录**，运行时与测试时都不碰。
+生成脚本 `tools/gt_from_legacy_fixtures.py` 只在开发时读过一次旧目录，运行时与测试时都不碰；旧目录与该脚本现已删除，上表的样本文件是本项目自己的副本，不再可重新生成。
 ⚠️ 这批样本是**英文、合成、文本而非图像**，**不作为中文手写 OCR 的性能证据**。
 
 **审阅后否决**的旧实现（只是阅读与否决记录，没有复制任何代码，也不构成运行依赖）：

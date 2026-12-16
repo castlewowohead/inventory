@@ -1,6 +1,6 @@
 # Inventory agent 入口
 
-本仓库的工作对象是根目录的 `backend/` 与 `frontend/`；`restaurant-erp/`、`kitchen-ledger/` 是外部参考项目，只有任务明确要求对照时才读取。
+本仓库的工作对象是根目录的 `backend/` 与 `frontend/`。旧的外部参考项目 `restaurant-erp/`、`kitchen-ledger/` 已删除，文档与代码注释里出现的这两个名字只是历史出处说明，别去找这两个目录。
 
 - 需求对齐、范围或验收：读 `backend/docs/imp_notes.md`；多文件录入任务可参考 `backend/docs/multifiles.md`。
 - 开发计划或任务拆分：可参考 `backend/docs/stru_dev.md` 和 `backend/docs/impl_record.md` 中对应步骤；skill 选择见 `agent-skills.md`。
