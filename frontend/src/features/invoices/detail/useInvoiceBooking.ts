@@ -2,9 +2,11 @@
  * 第四摊：**入库流程**——`confirmWholePage` → `FoodItemIntakePage` →
  * `bookAndComplete` → 收口。
  *
- * ⚠️ 这一摊是整张单据唯一会动钱的路，所以搬家时**调用次序与文案一个字没改**：
- * 先存单据头、再问食材、然后入库、最后顺势收口，顺序就是 `confirmWholePage` 上
- * 那段注释写的四步。服务端那几道闸也一个字没放宽。
+ * ⚠️ 这一摊是整张单据唯一会动钱的路。顺序是：先存单据头、再问食材、然后入库、
+ * 最后让人对照原件核对一遍再点「确认入库」，就是 `confirmWholePage` 上那段注释
+ * 写的四步。服务端那几道闸一个字没放宽。
+ *
+ * ⚠️ 第四步**不替人点**（2026-12-16 用户拍板）：见 `bookAndComplete` 上的说明。
  */
 import { computed, ref } from 'vue'
 import {
@@ -196,7 +198,9 @@ export function useInvoiceBooking(store: InvoiceStore, actions: ActionBus, deps:
    * 2. **先问食材，再入库**：读一次 `/food-item-intake`，这张单有初次入库的商品就
    *    把那一页整个打开，**一次把它们全问完**；没有就跳过这一步；
    * 3. 调 `/food-item-intake/book`：「数据定稿 + 食材已知」的行**一次全部入库**；
-   * 4. 行都入完、单据能收口时**顺势收口**，不再要人去点第二个按钮。
+   * 4. 行都入完、单据能收口时**把最后核对面板打开**，人对照原件勾一下
+   *    「我已检查原件有无漏行」，再点「确认入库」。⚠️ 这一步 2026-12-16 之前是
+   *    「顺势收口」——没有新食材的单据于是一下就完成了，那道核对整个被跳过。
    *
    * ⚠️ **第 2 步在第 3 步之前，这是 2026-12-07 改的那一下。** 原先是先入库、入不完
    * 的再弹食材页——结果食材页变成了「入库的失败回执」：一张单可能弹两次，而且
@@ -246,8 +250,17 @@ export function useInvoiceBooking(store: InvoiceStore, actions: ActionBus, deps:
   }
 
   /**
-   * 入库 + 顺势收口。`confirmWholePage` 在没有新食材时直接走这里；食材页上点完
-   * 「入库这 N 行」之后也回到这里，所以那一页不是终点，整张单在同一下里走完。
+   * 入库，然后把人交给最后那道核对。`confirmWholePage` 在没有新食材时直接走这里；
+   * 食材页上点完「入库这 N 行」之后也回到这里，所以那一页不是终点。
+   *
+   * ⚠️ **这里不再替人收口**（2026-12-16 用户拍板，第 5 次网页端 UX 的 Q1）。
+   * 2026-12-16 之前，没有新食材的那条路走的是 `completeAfterBooking(id, waiting)`，
+   * 而那个函数的 `autoComplete` 默认 `true`——于是一张「所有描述都在采购历史里精确
+   * 命中」的单据，点一下「全部正确，入库并完成」就**直接入库并收口**，最终核对面板、
+   * 「我已检查原件有无漏行」那一勾和「确认入库」一个都没出现（实测：留一条命中行、
+   * 跳过其余 10 行，点完直接回到整理页，单据已是 `completed`）。新食材那条路本来就
+   * 传 `false`，所以只有这一条捷径。它与 `imp_notes.md` 2026-11-10、
+   * `ux-plan-web.md` 2026-12-15 的收口决定冲突，也撞产品第一原则（不出错账）。
    */
   async function bookAndComplete(invoiceId: number) {
     let waiting = 0
@@ -269,23 +282,29 @@ export function useInvoiceBooking(store: InvoiceStore, actions: ActionBus, deps:
     await completeAfterBooking(invoiceId, waiting)
   }
 
-  /** 入库那一步之后剩下的：重读、该收口就收口。食材页自己入过账，所以它走这一半。 */
-  async function completeAfterBooking(invoiceId: number, waiting: number, autoComplete = true) {
+  /**
+   * 入库那一步之后剩下的：重读，然后把最后那道核对摆到人面前。
+   *
+   * ⚠️ **它不再替人点那一下**（2026-12-16，Q1）：行都入完、单据能收口时，这里打开
+   * 的是页面底部那张卡上的**最后核对面板**（原件份数、已入库 / 已跳过行数、单据总额、
+   * 已入库金额、差额），人勾过「我已检查原件有无漏行」才点得动「确认入库」。
+   * 两条路（有新食材、没有新食材）从这里起走的是同一段。
+   */
+  async function completeAfterBooking(invoiceId: number, waiting: number) {
     const latest = await getInvoice(invoiceId)
     store.invoice.value = latest
     store.emitSaved()
     if (waiting > 0) {
       // 食材页上人可以只挂一部分就走；剩下的照 U03「不阻断」留在原地。
-      pageNote.value += ` 还有 ${waiting} 行在等食材，它们没有入库，也不进价格统计。`
+      // ⚠️ 这一句要自己说清「这张单据还没完成」（2026-12-16）：原先它只写「还有 N 行
+      // 在等食材」，和前半句「已入库 M 行」连成一条灰提示，人读到的重点是「已入库」，
+      // 而这张单其实没走完，页面底部那张卡也还按不动。
+      pageNote.value += ` 还有 ${waiting} 行在等食材：它们没有入库，也不进价格统计，`
+        + `所以这张单据还没有完成。回到那几行把食材挂上，再回来入库。`
       return
     }
     if (needsTypingLines.value.length) { await locateNeedsInput(latest); return }
-    if (autoComplete && canComplete.value) {
-      const outcome = await completeInvoice(latest.id)
-      store.invoice.value = outcome.invoice
-      deps.emitCompleted(deps.returnBatchId())
-      return
-    }
+    if (canComplete.value) { await openCloseout(); return }
     if (blockedReason.value) pageNote.value += ` ${blockedReason.value}`
   }
 
@@ -302,7 +321,7 @@ export function useInvoiceBooking(store: InvoiceStore, actions: ActionBus, deps:
     pageBusy.value = true
     try {
       pageNote.value = `已入库 ${booked} 行。`
-      await completeAfterBooking(item.id, waiting, false)
+      await completeAfterBooking(item.id, waiting)
       if (priceSummary) pageNote.value = `${pageNote.value} ${priceSummary}`.trim()
     } catch (error) {
       actions.error.value = errorMessage(error)

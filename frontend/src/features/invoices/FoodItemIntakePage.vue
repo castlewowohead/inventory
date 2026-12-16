@@ -49,7 +49,15 @@ const intake = ref<FoodItemIntake | null>(null)
 const state = ref<'loading' | 'ready' | 'error'>('loading')
 const failure = ref('')
 const busy = ref(false)
-const actionError = ref('')
+/**
+ * 选择类的错误**落在出事的那张卡上**，不再堆在页顶（2026-12-16，第 5 次网页端 UX）。
+ *
+ * ⚠️ 这和 2026-12-07 把 `createError` 从页顶搬到按钮旁边是同一条理由，只是那次漏了
+ * 这一个：这一页一个商品一张卡，卡片展开之后页顶早滚出视口了。人点「就用它」或一个
+ * 候选，失败的话页顶冒出一行字、而他在屏幕中间什么都没看见，会当成已经选上，接着
+ * 去点「入库这 N 行」。按描述归一化的 key 存，一张卡一条。
+ */
+const entryErrors = ref<Record<string, string>>({})
 const bookError = ref('')
 const actionNote = ref('')
 /** 保留进入页面时的卡片：assign 后服务端会从待确认列表移除它，界面仍需显示选中态。 */
@@ -60,7 +68,7 @@ const creatingFor = ref<string | null>(null)
 /**
  * 「新建并使用」那一下的错误，**写在那两个按钮旁边**（2026-12-07，用户实跑）。
  *
- * ⚠️ 不能再并进页顶那个 `actionError`：这一页一个商品一张卡，表单展开之后按钮在
+ * ⚠️ 不能并进页顶：这一页一个商品一张卡，表单展开之后按钮在
  * 屏幕中间，而页顶在视口外面（实测错误框 top = -87，按钮 top = 611）。于是人点下去
  * **什么都没看见**——表单还开着、填的字还在——他当成成功了，接着去点「入库这 N 行」，
  * 结果只进去了另一条。错误要落在他刚点的那一下旁边，和 `LineEditor` 的「错误写在
@@ -189,11 +197,23 @@ async function load() {
 onMounted(load)
 watch(() => [props.batchId, props.invoiceId], load)
 
+function setEntryError(entry: FoodItemIntakeEntry, message: string) {
+  entryErrors.value = { ...entryErrors.value, [entry.description_normalized]: message }
+}
+
+function clearEntryError(entry: FoodItemIntakeEntry) {
+  if (!entryErrors.value[entry.description_normalized]) return
+  const rest = { ...entryErrors.value }
+  delete rest[entry.description_normalized]
+  entryErrors.value = rest
+}
+
+/** 只有「建一个新食材」那张表单会调它，所以读不到分类时话写在那张表单里。 */
 async function loadCategories() {
   if (categories.value.length) return
   try {
     categories.value = (await getCategories()).items
-  } catch (reason) { actionError.value = errorMessage(reason) }
+  } catch (reason) { createError.value = errorMessage(reason) }
 }
 
 async function loadUnits() {
@@ -236,18 +256,19 @@ async function applyAssignment(entry: FoodItemIntakeEntry, foodItemId: number, n
   actionNote.value = ''
   creatingFor.value = null
   createError.value = ''
+  clearEntryError(entry)
 }
 
 async function assign(entry: FoodItemIntakeEntry, foodItemId: number, name: string): Promise<boolean> {
   if (busy.value) return false
   if (isSelected(entry, foodItemId)) return true
   busy.value = true
-  actionError.value = ''
+  clearEntryError(entry)
   try {
     await applyAssignment(entry, foodItemId, name)
     return true
   } catch (reason) {
-    actionError.value = errorMessage(reason)
+    setEntryError(entry, errorMessage(reason))
     return false
   } finally { busy.value = false }
 }
@@ -255,7 +276,7 @@ async function assign(entry: FoodItemIntakeEntry, foodItemId: number, name: stri
 async function unassign(entry: FoodItemIntakeEntry) {
   if (busy.value || !selectedFoodItems.value[entry.description_normalized]) return
   busy.value = true
-  actionError.value = ''
+  clearEntryError(entry)
   try {
     intake.value = await unassignFoodItemIntake(target.value, entry.description_normalized)
     const remaining = { ...selectedFoodItems.value }
@@ -263,7 +284,7 @@ async function unassign(entry: FoodItemIntakeEntry) {
     selectedFoodItems.value = remaining
     actionNote.value = ''
   } catch (reason) {
-    actionError.value = errorMessage(reason)
+    setEntryError(entry, errorMessage(reason))
   } finally { busy.value = false }
 }
 
@@ -417,7 +438,8 @@ async function createAndAssign(entry: FoodItemIntakeEntry) {
     createError.value = '新建食材要填名称、分类和基础单位。'
     return
   }
-  if (createPackPending.value) { createError.value = '请确认包装规格，或选择「不知道，稍后补」。'; return }
+  // 这两句引的是 `PackSpecConfirm` 上那个按钮名，所以「不知道，稍后补」一个字不动。
+  if (createPackPending.value) { createError.value = '请先说一下一箱里有多少，或者点「不知道，稍后补」。'; return }
   busy.value = true
   createError.value = ''
   try {
@@ -444,7 +466,7 @@ async function createAndAssign(entry: FoodItemIntakeEntry) {
 async function book() {
   if (busy.value || readyCount.value === 0) return
   if (Object.values(pendingPackLines.value).some(Boolean)) {
-    bookError.value = '请先确认需要处理的包装规格，或选择「不知道，稍后补」。'
+    bookError.value = '下面还有几行没说一箱里有多少。先填一下，或者点「不知道，稍后补」。'
     return
   }
   busy.value = true
@@ -529,7 +551,6 @@ async function book() {
         </text>
       </view>
 
-      <text v-if="actionError" class="field-error" role="alert">{{ actionError }}</text>
       <text v-if="actionNote" class="history-note" role="status">{{ actionNote }}</text>
 
       <view v-for="entry in displayedEntries" :key="entry.description_normalized" class="ui-card entry">
@@ -571,6 +592,11 @@ async function book() {
           @click="unassign(entry)">
           ✓ 已选定 · {{ selectedFoodItems[entry.description_normalized].name }}
         </button>
+
+        <!-- 选不上 / 取消不掉时，话就写在刚点过的那几个按钮下面（2026-12-16）。 -->
+        <text v-if="entryErrors[entry.description_normalized]" class="field-error" role="alert">
+          {{ entryErrors[entry.description_normalized] }}
+        </text>
 
         <!--
           ⚠️ **这一摞表单要看得出是从哪个按钮底下长出来的**（2026-12-07，用户要求）。
@@ -718,8 +744,8 @@ async function book() {
       </view>
 
       <view v-if="intake.ready_lines.length" v-show="visiblePackLines.length" class="ui-card entry">
-        <text class="entry-name">还需确认的采购包装</text>
-        <text class="muted">这些采购的包装内容量尚未确认，或原文与常用规格不同。上面新建食材时确认过的规格会直接用于入库。</text>
+        <text class="entry-name">这几行还要说一下一箱里有多少</text>
+        <text class="muted">下面这几行，系统还不知道一箱或一包里装多少，或者原件上写的和以前记过的不一样。上面新建食材时说过的，这里不再问一遍。</text>
         <view v-for="line in intake.ready_lines" v-show="!line.pack_spec_decision && (pendingPackLines[line.line_id] || linePackDecisions[line.line_id])" :key="line.line_id" class="field">
           <text class="field-label">{{ line.description || `第 ${line.line_id} 行` }} · {{ line.source_name || '未填供应商' }}</text>
           <PackSpecConfirm v-if="!line.pack_spec_decision" :purchase-unit="line.purchase_unit" :food-item-id="line.food_item_id"
@@ -742,7 +768,9 @@ async function book() {
     <view v-if="pickingFor" class="picker-overlay" @click.self="pickingFor = null">
       <view class="ui-card picker-dialog" role="dialog" aria-modal="true" aria-label="查看其他已创建食材">
         <IngredientPicker mode="library" @select="chooseFromPicker" @close="pickingFor = null" />
-        <text v-if="actionError" class="field-error" role="alert">{{ actionError }}</text>
+        <text v-if="entryErrors[pickingFor.description_normalized]" class="field-error" role="alert">
+          {{ entryErrors[pickingFor.description_normalized] }}
+        </text>
       </view>
     </view>
   </view>
@@ -765,7 +793,7 @@ async function book() {
 .choice-row { display: flex; align-items: flex-start; gap: 10px; flex-wrap: wrap; }
 .candidates { display: flex; flex: 1 1 440px; min-width: 0; flex-direction: column; gap: 6px; }
 .candidate-button { width: 100%; }
-.candidate-count { margin-left: 4px; font-size: 13px; }
+.candidate-count { margin-left: 4px; font-size: 14px; }
 .ui-button.selected { border-color: var(--green-dark); background: var(--green-dark); color: #fff; }
 .ui-button.selected .candidate-count { color: #e4f1e8; }
 .browse-button { flex: 0 1 230px; margin-left: auto; }
@@ -779,26 +807,26 @@ async function book() {
 .create-block.open { align-self: stretch; align-items: stretch;
   border: 1px solid var(--green); border-radius: 8px; background: #f4f9f5; }
 .create-toggle { gap: 8px; }
-.create-caret { font-size: 11px; }
+.create-caret { font-size: 14px; }
 .create-block.open .create-toggle { justify-content: space-between;
   border-color: var(--green); border-radius: 7px 7px 0 0;
   background: var(--green); color: #fff; }
 .create-form { display: flex; flex-direction: column; gap: 10px; padding: 14px; }
-.create-hint { color: var(--muted); font-size: 13px; line-height: 1.5; overflow-wrap: anywhere; }
+.create-hint { color: var(--muted); font-size: 15px; line-height: 1.55; overflow-wrap: anywhere; }
 .field { display: flex; flex-direction: column; gap: 4px; }
-.field-label { font-size: 13px; color: var(--muted); }
+.field-label { font-size: 14px; color: var(--muted); }
 
 /* 分类 / 基础单位下拉：贴着那一格展开，不盖住页面。父级要 `position: relative`，
    而且这一路上**不许有 `overflow: hidden`**，否则菜单会被卡片裁掉。 */
 .anchored-select { position: relative; }
 .select-group { display: block; padding: 8px 12px 4px; color: var(--muted);
-  font-size: 12px; font-weight: 650; }
-.retry-units { min-height: 32px; margin-left: 6px; padding: 4px 8px; font-size: 13px; }
+  font-size: 14px; font-weight: 650; }
+.retry-units { min-height: 44px; margin-left: 6px; padding: 4px 10px; font-size: 15px; }
 .select-face { display: flex; align-items: center; justify-content: space-between; gap: 8px;
   text-align: left; font: inherit; font-weight: 400; cursor: pointer; }
 .select-face.open { border-color: var(--green); }
 .select-placeholder { color: var(--muted); }
-.select-caret { color: var(--muted); font-size: 11px; }
+.select-caret { color: var(--muted); font-size: 14px; }
 .select-menu { position: absolute; top: 100%; left: 0; right: 0; z-index: 40; margin-top: 4px;
   border: 1px solid var(--green); border-radius: 8px; background: var(--surface);
   box-shadow: 0 14px 34px rgb(23 59 46 / 18%); }
@@ -813,20 +841,23 @@ async function book() {
 .select-option:active { background: #eef5f0; }
 .select-option.chosen { background: #eef5f0; font-weight: 650; }
 .select-kind { flex: none; padding: 2px 7px; border-radius: 5px;
-  background: #eef2ff; color: #3730a3; font-size: 12px; }
-.select-empty { display: block; padding: 12px; color: var(--muted); font-size: 13px; }
+  background: #eef2ff; color: #3730a3; font-size: 14px; }
+.select-empty { display: block; padding: 12px; color: var(--muted); font-size: 15px; }
 .select-foot { padding: 8px; border-top: 1px solid var(--line); background: #f8faf8;
   border-radius: 0 0 7px 7px; }
 .select-new { width: 100%; justify-content: flex-start; }
 .new-category { display: flex; flex-direction: column; gap: 8px; padding: 4px; }
 .kind-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-.kind-button { min-height: 38px; padding: 7px 14px; font-size: 14px; }
+.kind-button { min-height: 44px; padding: 7px 14px; font-size: 15px; }
 .book { display: flex; flex-direction: column; gap: 10px; }
 .book-all { align-self: flex-start; }
-.muted { color: var(--muted); font-size: 14px; line-height: 1.6; }
-.small { font-size: 13px; }
-.field-error { color: var(--error); font-size: 14px; }
+/* 2026-12-16：本页 14px 以下的字清零（原 11 处）。`.muted` 走到 15px、`.small`
+   落在 14px，两档都在 PRODUCT.md 的硬下限之上，而且仍分得出主次——`.small` 原来
+   是 13px，和 `.muted` 叠在一起用（class="muted small"），压到 14px 就不剩层级了。 */
+.muted { color: var(--muted); font-size: 15px; line-height: 1.6; }
+.small { font-size: 14px; }
+.field-error { color: var(--error); font-size: 15px; line-height: 1.5; }
 .history-note { padding: 12px; border-radius: 6px; background: #fff5e9; color: #704007;
-  font-size: 13px; line-height: 1.5; }
+  font-size: 15px; line-height: 1.55; }
 @media (max-width: 600px) { .browse-button { flex: 1 1 100%; } }
 </style>

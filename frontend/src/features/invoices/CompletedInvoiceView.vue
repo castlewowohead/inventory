@@ -87,15 +87,37 @@ function quantity(purchase: Purchase): string {
   return `${grouped(purchase.quantity)}${purchase.purchase_unit ? ` ${purchase.purchase_unit}` : ''}`
 }
 
+/**
+ * 对账对不上时，这一块摆在**整张原件上面**（2026-12-16 用户拍板，Q4）。
+ *
+ * ⚠️ 它原先在原件**后面**，而原件是不限高、整张铺在回执里的（2026-12-06 的展示
+ * 方式，本次不动）。于是「请核对原件」这句话落在一屏到几屏之后，而它要人做的事
+ * 正是对照上面那张原件。现在警示和**实际入库金额**一起前置到原件之前，人先知道
+ * 差多少、再往下看原件。
+ *
+ * ⚠️ 原来那句「单据总额与完成时入库金额不一致，请核对原件」只说了「不一致」，
+ * 没说差多少，人得自己滚到回执底部去找两个数。这里把数字写进话里。
+ */
+const reconciliationTitle = computed(() =>
+  props.invoice.reconciliation.status === 'mismatch' ? '这张单据的金额对不上' : '这张单据算不出差额')
+
 const reconciliationMessage = computed(() => {
-  switch (props.invoice.reconciliation.status) {
+  const result = props.invoice.reconciliation
+  const currency = receiptCurrency.value
+  // 「完成入库时实际记进去的」= 完成那一刻服务端的对账结果，和回执底部那一行同源。
+  const booked = result.confirmed_amount === null
+    ? '' : `完成入库时实际记进去的是 ${money(result.confirmed_amount, currency)}。`
+  switch (result.status) {
     case 'balanced': return ''
-    case 'mismatch': return '单据总额与完成时入库金额不一致，请核对原件。'
-    case 'no_total': return '单据未填写总额，无法计算差额。'
-    case 'mixed_currencies': return '明细含多种币种，无法合计金额。'
-    case 'currency_required': return '这张旧单据完成时未记录币种，无法计算差额；此处金额按默认美元展示。'
-    case 'currency_mismatch': return '明细币种与单据币种不同，无法计算差额。'
-    default: return '当前无法计算单据差额。'
+    case 'mismatch': return `单据上写的总额是 ${money(result.invoice_total ?? props.invoice.invoice_total, currency)}，`
+      + `完成入库时实际记进去的是 ${money(result.confirmed_amount, currency)}，`
+      + `差 ${money(result.difference, currency)}。请对照下面的原件核对：可能漏了一行，或者哪一行的金额填错了。`
+    case 'no_total': return `这张单据没有填总额，所以算不出差额。${booked}请对照下面的原件核对。`
+    case 'mixed_currencies': return '这张单据的明细里有多种币种，金额不能直接相加，所以算不出差额。'
+      + '请对照下面的原件，按币种分别核对下面的采购明细。'
+    case 'currency_required': return `这张旧单据完成时没有记币种，所以算不出差额；这里的金额按默认的美元显示。${booked}`
+    case 'currency_mismatch': return `明细的币种和单据上写的不一样，所以算不出差额。${booked}请对照下面的原件核对。`
+    default: return `现在算不出这张单据的差额。${booked}`
   }
 })
 
@@ -205,8 +227,8 @@ async function removeInvoice() {
       <view class="receipt-header">
         <view class="supplier-block">
           <text class="eyebrow">采购回执 · 单据 #{{ invoice.id }}</text>
-          <text class="field-label">采购来源</text>
-          <text class="supplier">{{ invoice.source_name || '采购来源待填' }}</text>
+          <text class="field-label">供应商</text>
+          <text class="supplier">{{ invoice.source_name || '供应商待填' }}</text>
           <view class="metadata">
             <text>日期 {{ invoice.invoice_date || '待填' }}</text>
           </view>
@@ -235,6 +257,14 @@ async function removeInvoice() {
         <button v-if="fileCount" class="original-button" :aria-expanded="originalExpanded" @click="originalExpanded = !originalExpanded">{{ originalExpanded ? '收起原件 ↑' : '展开原件 ↓' }}</button>
       </view>
 
+      <!-- ⚠️ 差额警示和实际入库金额在**原件之前**（2026-12-16 用户拍板，Q4）：
+           人先知道差多少，再往下对照整张原件。原件本身仍然完整展开，不限高、跟着
+           页面一起滚（2026-12-06 的展示方式没有被推翻）。 -->
+      <view v-if="reconciliationMessage" class="reconciliation-alert" role="alert">
+        <text class="alert-title">{{ reconciliationTitle }}</text>
+        <text class="alert-body">{{ reconciliationMessage }}</text>
+      </view>
+
       <view v-if="originalExpanded && fileCount && invoice.entry_source !== 'import'" class="inline-original">
         <OriginalDocumentViewer :invoice-id="invoice.id" :files="invoice.files" :sources="invoice.intake_sources" :is-fake="invoice.recognition.is_fake" :focus="null" :visible="originalExpanded" fit-content />
       </view>
@@ -250,7 +280,6 @@ async function removeInvoice() {
         <button v-for="id in invoice.possible_duplicate_invoice_ids" :key="id" class="retry-button" @click="emit('openExisting', id)">查看单据 #{{ id }}</button>
       </view>
 
-      <view v-if="reconciliationMessage" class="reconciliation-alert" role="status">{{ reconciliationMessage }}</view>
       <view v-if="hasRevisions" class="revision-note" role="status">下方明细显示当前采购记录；完成时的入库金额保留在回执底部。</view>
 
       <view class="items-heading"><text>采购明细</text><text class="item-count">{{ confirmed.length }} 项</text></view>
@@ -303,7 +332,7 @@ async function removeInvoice() {
       <text class="danger-note">
         删掉这张单据，上传的原件会一起删掉，删了找不回来。<text v-if="confirmed.length">这张单据有 {{ confirmed.length }} 行已经入库，这些采购记录会作废，不再计入价格统计。</text>要改供应商、日期或金额，用上面的「修改」，不用删。
       </text>
-      <button class="danger-button" :aria-label="`删除这张单据：${invoice.source_name || '采购来源待填'}${invoice.invoice_date ? ` ${invoice.invoice_date}` : ''}`"
+      <button class="danger-button" :aria-label="`删除这张单据：${invoice.source_name || '供应商待填'}${invoice.invoice_date ? ` ${invoice.invoice_date}` : ''}`"
         :disabled="deleting || reopening || currencySaving" @click="removeInvoice">{{ deleting ? '删除中…' : '删除这张单据' }}</button>
       <text v-if="deleteError" class="load-error" role="alert">{{ deleteError }}</text>
     </view>
@@ -318,33 +347,41 @@ async function removeInvoice() {
 .receipt-header { display: flex; justify-content: space-between; gap: 32px; padding: 28px 36px 24px; }
 .supplier-block, .total-block { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
 .supplier-block { flex: 1; }
-.eyebrow { margin-bottom: 12px; }
-.field-label { color: var(--muted); font-size: 13px; }
+/* ⚠️ 就地把 `.eyebrow` 提到 14px。规则本身在全产品共用的 `tokens.css`（12px），
+   动它会同时改另外六个组件，所以留给第 7 次通查；本页的硬要求是任何文字 ≥14px，
+   所以这里先覆盖掉自己这一处。 */
+.eyebrow { margin-bottom: 12px; font-size: 14px; }
+.field-label { color: var(--muted); font-size: 14px; }
 .supplier { font-size: clamp(23px, 2.4vw, 29px); font-weight: 750; line-height: 1.25; overflow-wrap: anywhere; }
 .metadata { display: flex; flex-wrap: wrap; gap: 8px 22px; margin-top: 10px; color: var(--muted); font-size: 15px; }
 .total-block { align-items: flex-end; text-align: right; }
 .badges { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 7px; margin-bottom: 13px; }
-.status, .demo { padding: 5px 10px; border-radius: 99px; background: #e7f3eb; color: var(--green); font-size: 13px; font-weight: 700; }
+.status, .demo { padding: 5px 10px; border-radius: 99px; background: #e7f3eb; color: var(--green); font-size: 14px; font-weight: 700; }
 .demo { background: #fff2d8; color: #7b4a03; }
-.edit-receipt { width: auto; min-height: 40px; margin: -6px -8px 0 8px; padding: 6px 8px; border: 0; background: transparent; color: var(--green); font-size: 16px; font-weight: 700; cursor: pointer; }
+.edit-receipt { width: auto; min-height: 44px; margin: -6px -8px 0 8px; padding: 6px 8px; border: 0; background: transparent; color: var(--green); font-size: 16px; font-weight: 700; cursor: pointer; }
 .edit-receipt::after { border: 0; }
 .reopen-error { margin: 0; text-align: left; }
 .grand-total { font-size: clamp(30px, 3.5vw, 43px); font-weight: 750; line-height: 1.15; white-space: nowrap; }
 .currency-edit { min-height: 44px; margin: 0 -8px 0 0; padding: 8px; border: 0; background: transparent; color: var(--green); font-size: 14px; cursor: pointer; }
 .currency-edit::after { border: 0; }
-.currency-form { display: flex; flex-direction: column; align-items: flex-end; gap: 9px; max-width: 300px; color: var(--muted); font-size: 13px; line-height: 1.5; }
+.currency-form { display: flex; flex-direction: column; align-items: flex-end; gap: 9px; max-width: 300px; color: var(--muted); font-size: 14px; line-height: 1.5; }
 .currency-picker { min-width: 116px; text-align: left; color: var(--ink); }
 .currency-actions { display: flex; gap: 8px; }
 .currency-form .load-error { margin: 0; }
 .summary-bar { display: flex; align-items: center; flex-wrap: wrap; gap: 10px 28px; min-height: 60px; padding: 10px 36px; background: #edf5ed; color: var(--ink); font-size: 15px; }
 .summary-bar strong { font-size: 18px; }
-.original-button { margin: 0 0 0 auto; padding: 8px 0; border: 0; background: transparent; color: var(--green); font-size: 16px; font-weight: 700; cursor: pointer; }
+.original-button { min-height: 44px; margin: 0 0 0 auto; padding: 8px 0; border: 0; background: transparent; color: var(--green); font-size: 16px; font-weight: 700; cursor: pointer; }
 /* 不设高度：原件整张铺在回执里，跟着页面一起滚。原来这里是 min(72vh, 760px)，
    于是一张立着的收据只能露出上面三分之一，想看下半张要先在这个小格子里滚一遍。 */
 .inline-original { margin: 20px 36px 0; overflow: hidden; border: 1px solid var(--line); border-radius: 8px; }
 .import-files { display: flex; flex-wrap: wrap; gap: 8px; padding: 20px 36px 0; }
 .import-files .ui-button { max-width: 100%; overflow-wrap: anywhere; }
 .reconciliation-alert, .revision-note, .load-error { margin: 20px 36px 0; padding: 11px 14px; border-radius: 7px; background: #fff4df; color: #704007; font-size: 14px; line-height: 1.5; }
+/* 前置的那一块自己带标题：状态不能只靠颜色，黄底之外还要有一句写出来的话
+   （PRODUCT.md 无障碍硬要求、DESIGN.md「颜色加文字」）。 */
+.reconciliation-alert { display: flex; flex-direction: column; gap: 4px; padding: 14px; }
+.alert-title { font-size: 17px; font-weight: 700; }
+.alert-body { font-size: 16px; line-height: 1.55; }
 .duplicate-note { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 12px; margin: 20px 36px 0; padding: 11px 14px; border-radius: 7px; background: #fff4df; color: #704007; font-size: 14px; }
 .revision-note { background: #edf5ed; color: var(--muted); }
 .items-heading { display: flex; justify-content: space-between; align-items: baseline; padding: 30px 36px 14px; font-size: 21px; font-weight: 700; }
@@ -358,12 +395,12 @@ async function removeInvoice() {
 .item-name { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
 .product { font-size: 20px; font-weight: 650; line-height: 1.3; overflow-wrap: anywhere; }
 .description { color: var(--muted); font-size: 15px; line-height: 1.4; overflow-wrap: anywhere; }
-.row-note { color: var(--warning); font-size: 13px; }
+.row-note { color: var(--warning); font-size: 14px; }
 .item-quantity, .item-price, .item-amount { font-size: 18px; line-height: 1.35; overflow-wrap: anywhere; }
 .item-amount { text-align: right; font-size: 21px; font-weight: 700; }
 .per-unit { color: var(--muted); font-size: 14px; }
 .loading-row { padding: 30px 50px; color: var(--muted); }
-.retry-button { margin: 0 0 0 7px; padding: 2px 4px; border: 0; background: transparent; color: var(--green); font-weight: 700; cursor: pointer; }
+.retry-button { min-height: 44px; margin: 0 0 0 7px; padding: 2px 8px; border: 0; background: transparent; color: var(--green); font-size: 16px; font-weight: 700; cursor: pointer; }
 .skipped-section { margin: 28px 36px 0; padding: 20px 14px 6px; border-top: 1px solid var(--line); }
 .skipped-title { display: block; margin-bottom: 8px; color: var(--muted); font-size: 16px; font-weight: 700; }
 .skipped-row { display: flex; justify-content: space-between; gap: 20px; padding: 10px 0; color: var(--muted); font-size: 15px; }

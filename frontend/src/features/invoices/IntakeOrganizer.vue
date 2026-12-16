@@ -902,9 +902,9 @@ onUnmounted(() => {
           <view v-if="canMove" class="ui-card finish">
             <view class="finish-row">
               <text v-if="finishBlocked" class="muted finish-note">{{ finishBlocked }}</text>
-              <text v-else class="muted finish-note">这个上传任务的 {{ itemCount }} 项全部填完了。确认之后它不再接收新文件，侧栏会显示「多张单据整理」。</text>
+              <text v-else class="muted finish-note">这个上传任务的 {{ itemCount }} 项全部填完了。完成之后它不再接收新文件，页面回到单据库。</text>
               <button class="ui-button finish-all" :disabled="!!finishBlocked || finishing"
-                :title="finishBlocked || undefined" @click="finishBatch">确认完成所有填写</button>
+                :title="finishBlocked || undefined" @click="finishBatch">完成上传任务</button>
             </view>
             <text v-if="finishError" class="conflict-text" role="alert">{{ finishError }}</text>
           </view>
@@ -992,14 +992,22 @@ onUnmounted(() => {
     <view v-if="refillAsk" class="overlay" @click.self="closeRefill">
       <view class="ui-card sheet" role="dialog" aria-modal="true" aria-label="重新填写">
         <text class="sheet-title">重新填写这张单据？</text>
-        <text class="muted">确认清空数据，重新填写吗？</text>
+        <!-- 标题已经问了一遍「要不要重新填写」，原来这里还有一句「确认清空数据，
+             重新填写吗？」，是同一句话说两遍（2026-12-16 删）。留下的这一段说的是
+             点下去会丢什么，那才是人做这个决定要看的东西。 -->
         <text class="muted">
           这张单据已经完成。清空之后它填过的行没有了，已经入库的采购记录会一并撤销，价格历史里不再计入；
           日期和供应商保留，同一张单据里的其它页一起重来。
         </text>
         <text v-if="refillError" class="conflict-text" role="alert">{{ refillError }}</text>
         <view class="sheet-actions">
-          <button class="ui-button" :disabled="refilling" @click="confirmRefill">
+          <!-- ⚠️ 这一下是**红底实心**（2026-12-16 用户拍板，Q2a）。卡片上的主次不动：
+               主按钮仍是蓝色的「重新填写」（2026-11-24 的决定保留）。但按原来的写法，
+               这个对话框里真正执行清空的那一下用的是绿色主按钮——绿色在这个产品里
+               表示「确认 / 主操作」，而它撤销的是已经入库的采购记录，按
+               DESIGN.md「红色只给删除」和「轻重跟着邻居走」，对话框那一排的主操作
+               就是它，所以红底实心。 -->
+          <button class="ui-button danger" :disabled="refilling" @click="confirmRefill">
             {{ refilling ? '正在清空…' : '继续，清空并重新填写' }}
           </button>
           <button class="ui-button secondary" :disabled="refilling" @click="closeRefill">取消</button>
@@ -1316,7 +1324,7 @@ onUnmounted(() => {
 .droppable { border: 1px dashed var(--green); background: #f6faf6; }
 .over { border: 2px solid var(--green); background: #e6f1e9; }
 /* ⚠️ `padding` 不能省：`.ui-card` 自己不带（`tokens.css`），漏了这一行，页尾那段话和
-   「确认完成所有填写」就直接贴在卡片边框上。取值与下面的 `.archived` 一致。
+   「完成上传任务」就直接贴在卡片边框上。取值与下面的 `.archived` 一致。
    （2026-12-15 改动后 critique，检测器报 cramped-padding；这是旧漏，不是这一轮改出来的。） */
 .finish { display: flex; flex-direction: column; gap: 8px; padding: 14px 18px; }
 .finish-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 12px; }
