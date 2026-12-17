@@ -80,7 +80,7 @@ const renameText = ref('')
 const renamingBusy = ref(false)
 const renameError = ref('')
 const exportMode = ref(false)
-/** 「导出清单」只开格式对话框，不展开导入面板（2026-12-14 用户拍板拆按钮）。 */
+/** 「导出单据」只开格式对话框，不展开导入面板（2026-12-14 用户拍板拆按钮；2026-12-17 按用户反馈由「导出清单」改名）。 */
 const exportPicker = ref(false)
 const exportFormat = ref<'csv' | 'xlsx'>('xlsx')
 const selectedInvoiceIds = ref<number[]>([])
@@ -108,6 +108,32 @@ const PICK_CHUNK = 100
 const groupIds = ref<Record<string, number[]>>({})
 /** 正在取哪一段（按钮上显示「正在选…」）。 */
 const groupBusy = ref('')
+/**
+ * 见过的每一张单据的「身份证」，按 id 存（2026-12-17 加）。
+ *
+ * ⚠️ 勾选是**跨页、跨筛选**活着的（`selectedInvoiceIds` 从不因为换一页就清空，
+ * 「全选本月」更是直接去服务端取别的页），而 `items` 只有当前这一页。于是任何
+ * 「对勾选了的东西说句话」的功能，只要去 `items` 里找，就会在换一页或换一个筛选
+ * 之后找不到自己刚才勾的那些——重复提示因此会凭空消失，「看看选了哪些」更是
+ * 一行都列不出来。
+ *
+ * 所以每次拿到单据就把这几个字段记下来，**只记导出这件事要用的那几项**，不留整个
+ * `Invoice`（里面还挂着 lines，勾 200 张就是 200 份行明细）。
+ */
+type RowStub = Pick<Invoice, 'id' | 'invoice_date' | 'invoice_total' | 'currency' | 'source_name'>
+const knownRows = ref<Record<number, RowStub>>({})
+function rememberRows(rows: RowStub[]) {
+  const next = { ...knownRows.value }
+  for (const row of rows) {
+    next[row.id] = {
+      id: row.id, invoice_date: row.invoice_date, invoice_total: row.invoice_total,
+      currency: row.currency, source_name: row.source_name,
+    }
+  }
+  knownRows.value = next
+}
+/** 勾选清单是否展开（F5）。 */
+const pickedOpen = ref(false)
 /** 这份缓存是按哪一套筛选/排序取的；换了就作废。 */
 let groupQueryKey = ''
 
@@ -293,7 +319,9 @@ const pageMonths = computed(() => {
   return groups
 })
 
-function totalLabel(invoice: Invoice): string {
+// 参数收成 `RowStub`：勾选清单和重复提示读的是 `knownRows` 里的摘要，不是整张
+// `Invoice`（`Invoice` 本来就满足这个形状，调用处一个都不用改）。
+function totalLabel(invoice: Pick<Invoice, 'invoice_total' | 'currency'>): string {
   if (invoice.invoice_total === null) return ''
   const negative = invoice.invoice_total.startsWith('-')
   const amount = (negative ? invoice.invoice_total.slice(1) : invoice.invoice_total)
@@ -329,10 +357,11 @@ function missingCurrency(invoice: Invoice): boolean {
  * 代价是两家真不同的供应商同一天开出同样金额时也会被点一下——所以话只说「同一天、
  * 同一个金额」这个事实，不替人断定它们是同一张。
  *
- * ⚠️ **只看现在这一页。** 跨页勾选时 `items` 里没有别页的单据对象，所以这条提示
- * 不保证找全；它只对自己看得见的东西说话。
+ * ⚠️ **卡片上那枚标签只看现在这一页**（`duplicateKeys` 读的是 `items`）：它说的是
+ * 「你眼前这批里有两张长得一样」，换一页就该重算。导出栏上那条提示不一样，它算的是
+ * **勾选集合本身**（`knownRows`），跨页、换筛选都不会丢——见 `duplicateNotice`。
  */
-function duplicateKey(invoice: Invoice): string | null {
+function duplicateKey(invoice: Pick<Invoice, 'invoice_date' | 'invoice_total' | 'currency'>): string | null {
   if (!invoice.invoice_date || invoice.invoice_total === null) return null
   return `${invoice.invoice_date}|${invoice.invoice_total}|${invoice.currency ?? ''}`
 }
@@ -348,15 +377,34 @@ function looksDuplicated(invoice: Invoice): boolean {
   const key = duplicateKey(invoice)
   return key !== null && duplicateKeys.value.has(key)
 }
-/** 勾选里撞上这种组合时，在导出栏上说出来，并把那几组点名。 */
+/**
+ * 这次勾了哪些（按单据日期倒序）。F5：导出栏原来只报一个数字，勾了 23 张之后
+ * 没有任何办法知道是哪 23 张——尤其是「全选本月」勾进来的那些根本不在这一页上。
+ */
+const pickedRows = computed<RowStub[]>(() => selectedInvoiceIds.value
+  .map((id) => knownRows.value[id])
+  .filter((row): row is RowStub => row !== undefined)
+  .sort((a, b) => (b.invoice_date ?? '').localeCompare(a.invoice_date ?? '')))
+
+/**
+ * 勾选里撞上这种组合时，在导出栏上说出来，并把那几组点名。
+ *
+ * ⚠️ **算的是勾选集合本身，不是当前这一页**（2026-12-17 修）。原来它从 `items`
+ * 里挑出「既被勾上、又在本页有重复」的那些——两个前提都绑在当前这一页上，于是：
+ * 勾完九月那两对（提示出现），翻到下一页或者换个供应商筛一下，提示整条消失，
+ * 而那几张**还在勾选里，还会被导出去**。一个说「先确认不是同一张纸记了两遍」的
+ * 提示，在人去确认的过程中自己不见了。
+ *
+ * 换成 `knownRows` 之后还顺带修好了跨页的情况：九月第 1 页一张、第 2 页一张的
+ * 同额单据，以前永远凑不成一组，现在凑得成。
+ */
 const duplicateNotice = computed(() => {
   if (!exportMode.value || !selectedInvoiceIds.value.length) return ''
-  const picked = new Set(selectedInvoiceIds.value)
-  const groups = new Map<string, Invoice[]>()
-  for (const invoice of items.value) {
-    if (!picked.has(invoice.id) || !looksDuplicated(invoice)) continue
-    const key = duplicateKey(invoice)!
-    groups.set(key, [...(groups.get(key) ?? []), invoice])
+  const groups = new Map<string, RowStub[]>()
+  for (const row of pickedRows.value) {
+    const key = duplicateKey(row)
+    if (!key) continue
+    groups.set(key, [...(groups.get(key) ?? []), row])
   }
   const hits = [...groups.values()].filter((group) => group.length > 1)
   if (!hits.length) return ''
@@ -416,6 +464,8 @@ async function load() {
     // ⚠️ 口径先于数据落下：`activeMonth` 下面就要用 `groupOf`，它读的是 `shown`。
     shown.value = asked
     items.value = page.items
+    // 勾选活得比「这一页」久，所以见过的单据要记下摘要（见 `knownRows`）。
+    rememberRows(page.items)
     batches.value = intake ? intake.batches : []
     batchTotal.value = intake ? intake.batch_total : 0
     batchLimit.value = intake ? intake.limit : 20
@@ -745,6 +795,40 @@ function chooseSource(key: string) {
   void load()
 }
 
+/**
+ * 供应商多到一定数量就不再把标签全铺出来（2026-12-17 用户拍板的新界面）。
+ *
+ * ⚠️ 这一页原来**无条件**把 `sources` 里的每一家都渲染成一枚标签。用户库里是 11 家，
+ * 铺开来两行，看着没问题；可这是一家常年合作四五十家供应商的餐厅要用的东西——
+ * 40 家铺下来是七八行标签，把下面的单据整个挤出屏幕，而且要找某一家只能拿眼睛
+ * 在四十枚形状一样的圆角标签里扫。
+ *
+ * 所以超过 `SOURCE_TAG_MAX` 家就换一套：只留「全部供应商」和「现在只看：某某」，
+ * 具体要挑哪一家，展开一个带搜索框的面板去挑。⚠️ **20 这个数不是技术上限**，是
+ * 「两行标签」这个版面上限：再多就不是『扫一眼』而是『找』了，而『找』要的是
+ * 搜索框，不是更多标签。
+ */
+const SOURCE_TAG_MAX = 20
+const manySources = computed(() => sources.value.length > SOURCE_TAG_MAX)
+const sourcePanelOpen = ref(false)
+const sourceQuery = ref('')
+const sourceMatches = computed(() => {
+  const query = sourceQuery.value.trim().toLowerCase()
+  if (!query) return sources.value
+  return sources.value.filter((source) => source.name.toLowerCase().includes(query))
+})
+function toggleSourcePanel() {
+  sourcePanelOpen.value = !sourcePanelOpen.value
+  sortMenuOpen.value = false
+  if (!sourcePanelOpen.value) sourceQuery.value = ''
+}
+/** 面板里挑完就收起来：挑供应商是一下的事，不是一个要一直开着的模式。 */
+function pickSourceFromPanel(key: string) {
+  sourcePanelOpen.value = false
+  sourceQuery.value = ''
+  chooseSource(key)
+}
+
 function toggleRangePanel() {
   rangeOpen.value = !rangeOpen.value
   sortMenuOpen.value = false
@@ -889,6 +973,9 @@ async function toggleGroup(key: string) {
       for (let read = 0; read < slice.count; read += PICK_CHUNK) {
         const page = await getInvoices(
           buildSliceQuery(slice.offset + read, Math.min(PICK_CHUNK, slice.count - read)))
+        // ⚠️ 这一段多半**不在当前这一页上**，所以摘要必须在这儿记下来，否则
+        // 「看看选了哪些」列不出它们，重复提示也配不成对。
+        rememberRows(page.items)
         for (const invoice of page.items) {
           if (invoice.status === 'completed') found.push(invoice.id)
         }
@@ -912,6 +999,44 @@ async function toggleGroup(key: string) {
   selectedInvoiceIds.value = union
 }
 
+/**
+ * 「导出这个月（6 张）」：浏览的时候一下进到「这个月全勾上」的状态
+ * （2026-12-17 用户拍板加的，「这正是老板每月要做的事」）。
+ *
+ * 原来走到同一个地方要四步：点「导出单据」→ 在对话框里选版式 → 点「下一步：去勾选
+ * 单据」→ 回到列表找到那个月 → 点「全选本月」。而月底要做的事就只有一件：把上个月
+ * 全导出去。现在月份标题旁边直接给这一下。
+ *
+ * ⚠️ **取数完全复用 `toggleGroup`，不新增接口**（用户点名的约束）。段的边界还是
+ * 时间轴索引那一套 `offset` / `count`，超过 200 张照样由 `toggleGroup` 里的上限
+ * 拦住并报出三个数字。
+ *
+ * ⚠️ 这条路**不问文件格式**，用的是 `exportFormat` 当前的值（默认 XLSX，和对话框
+ * 的默认一致），导出栏上写着「导出成 XLSX」。要 CSV 还是走工具栏那个「导出单据」。
+ * 一个为「少按几下」而存在的入口，不该再弹一个对话框。
+ */
+async function exportMonth(key: string) {
+  if (exportMode.value || groupBusy.value || refreshing.value) return
+  if (!await confirmLeave()) return
+  exportMode.value = true
+  exportError.value = ''
+  exportDone.value = ''
+  importing.value = false
+  exportPicker.value = false
+  rangeOpen.value = false
+  sortMenuOpen.value = false
+  selectedInvoiceIds.value = []
+  pickedOpen.value = false
+  await toggleGroup(key)
+}
+
+/** 月份标题旁那个按钮上的字：张数知道就写出来。 */
+function exportMonthLabel(key: string): string {
+  if (groupBusy.value === key) return '正在选…'
+  const count = groupCount(key)
+  return count === null ? '导出这个月' : `导出这个月（${count} 张）`
+}
+
 function toggleExport(invoice: Invoice) {
   if (!exportMode.value || invoice.status !== 'completed') return
   const ids = selectedInvoiceIds.value
@@ -924,10 +1049,25 @@ function toggleExport(invoice: Invoice) {
   exportError.value = ''
 }
 
+/** 从勾选清单里拿掉一张（F5：既然列得出来，就该当场能去掉）。 */
+function unpick(id: number) {
+  selectedInvoiceIds.value = selectedInvoiceIds.value.filter((pickedId) => pickedId !== id)
+  exportError.value = ''
+  if (!selectedInvoiceIds.value.length) pickedOpen.value = false
+}
+
+/** 勾选清单里一行上的那句话：「2026-11-03 · $787.60」。 */
+function pickedMeta(row: RowStub): string {
+  const when = row.invoice_date || '日期待填'
+  const money = row.invoice_total === null ? '金额待填' : totalLabel(row)
+  return `${when} · ${money}`
+}
+
 function cancelExport() {
   exportMode.value = false
   selectedInvoiceIds.value = []
   exportError.value = ''
+  pickedOpen.value = false
 }
 
 async function downloadSelected() {
@@ -1091,7 +1231,7 @@ defineExpose({ refresh: load, showCompleted })
     <SpreadsheetImport v-if="importing" @created="uploaded" @open-existing="uploaded" @select-export="beginExport" @close="importing = false" />
     <!-- 「导出清单」走的是另一条路：它挂在「已完成」的工具栏上，点下去只开格式
          对话框，不展开导入面板（2026-12-14 用户拍板拆按钮，2026-12-16 实施）。 -->
-    <SpreadsheetImport v-if="exportPicker" export-only @select-export="beginExport" @close="exportPicker = false" />
+    <SpreadsheetImport v-if="exportPicker" export-only @select-export="beginExport" @exported="exportDone = $event" @close="exportPicker = false" />
 
     <!-- 重取时不再把整页换掉，只在这儿说一声；卡片留在原地，人可以接着看。 -->
     <text v-if="refreshing" class="refreshing-note" role="status" aria-live="polite">正在更新…</text>
@@ -1110,9 +1250,31 @@ defineExpose({ refresh: load, showCompleted })
       <button class="ui-button secondary" :disabled="exporting" @click="cancelExport">取消</button>
       <text v-if="duplicateNotice" class="export-dupe" role="status" aria-live="polite">{{ duplicateNotice }}</text>
       <text v-if="exportError" class="card-error" role="alert">{{ exportError }}</text>
+      <!-- F5：栏上原来只有一个数字。「全选本月」一下勾进来 6 张、翻两页再勾 3 张，
+           然后呢？23 这个数字不说是哪 23 张，而其中多半根本不在眼前这一页上——
+           想核对就只能退出勾选、一页页翻回去看哪些打了勾，退出那一下勾选还全没了。 -->
+      <button v-if="selectedInvoiceIds.length" class="ui-button secondary small picked-toggle"
+        :aria-expanded="pickedOpen" @click="pickedOpen = !pickedOpen">{{ pickedOpen ? '收起这份清单' : `看看选了哪些（${selectedInvoiceIds.length}）` }}</button>
+      <view v-if="pickedOpen && pickedRows.length" class="picked-list" role="group" aria-label="这次要导出的单据">
+        <view v-for="row in pickedRows" :key="`picked-${row.id}`" class="picked-row">
+          <view class="picked-text">
+            <text class="picked-name">{{ row.source_name || '供应商待填' }}</text>
+            <text class="picked-meta">{{ pickedMeta(row) }}</text>
+          </view>
+          <button class="card-link picked-drop" :aria-label="`从这次导出里去掉 ${row.source_name || '供应商待填'} ${pickedMeta(row)}`" @click="unpick(row.id)">去掉</button>
+        </view>
+      </view>
     </view>
 
-    <!-- 下载成功之后留下的那句话。原来成功和取消在屏幕上长得一模一样：什么都不剩。 -->
+    <!-- 下载成功之后留下的那句话。原来成功和取消在屏幕上长得一模一样：什么都不剩。
+
+         ⚠️ **这张卡必须和导出栏一样是 sticky 的**（2026-12-17 修；它正是我 12-16
+         声称已经修好、还写进 README 的那一条）。它长在页面顶部的流里，而人按下
+         「下载所选」的地方通常在页底——实测在 scrollY 3372 处勾完六月再下载，卡片
+         渲染在 `top = -2802`、`inView = false`，屏幕上**什么都没变**：导出栏连同
+         17 个勾选框一起消失，回执在三千像素之外。这和「它取消了」仍然没有区别，
+         F3 等于没修。导出栏和这张卡从不同时出现（`downloadSelected` 先写 `exportDone`
+         再 `cancelExport`），所以两个都占 `top: 0` 不会打架。 -->
     <view v-if="exportDone" class="ui-card export-done" role="status" aria-live="polite">
       <text>{{ exportDone }}</text>
       <button class="ui-button secondary small" @click="exportDone = ''">知道了</button>
@@ -1142,7 +1304,12 @@ defineExpose({ refresh: load, showCompleted })
       <text v-if="state === 'ready'" class="list-count" role="status" aria-live="polite">共 {{ total }} 张</text>
 
       <!-- 导出入口（2026-12-16 拆出来的那一半）。导出模式里不再显示：人已经在里面了。 -->
-      <button v-if="!exportMode" class="ui-button secondary toolbar-export" :disabled="offline" @click="openExportPicker">导出清单</button>
+      <!-- ⚠️ 一张已完成单据都没有时**不渲染这个按钮**（2026-12-17 补）。实测空库：
+           页面中间写着「暂无已完成单据」，右上角却摆着一个实心绿的「导出单据」，点下去
+           是格式对话框 →「下一步」→ 一条没有东西可勾的导出栏。这和用户当天拍板的
+           「挡住空导出」是同一条规则，只是换了个入口。筛到空时按钮要留着——那时空的是
+           筛选结果，不是这个页签，空状态卡里自己有「看全部」。 -->
+      <button v-if="!exportMode && !(total === 0 && !rangeActive && !selectedSource)" class="ui-button toolbar-export" :disabled="offline" @click="openExportPicker">导出单据</button>
     </view>
 
     <view v-if="showFilters && rangeOpen" class="range-panel">
@@ -1155,7 +1322,8 @@ defineExpose({ refresh: load, showCompleted })
 
     <view v-if="showFilters && shown.tab === 'completed' && (sources.length || selectedSource)" class="source-filter" role="group" aria-label="按供应商筛选单据">
       <text class="source-filter-title">供应商</text>
-      <view class="source-tags">
+      <!-- 20 家以内照旧全铺出来：这种数量扫一眼就找得到，多一层展开反而更慢。 -->
+      <view v-if="!manySources" class="source-tags">
         <button class="source-tag" :class="{ active: shown.source === '' }" :aria-pressed="shown.source === ''" @click="chooseSource('')">全部供应商</button>
         <button v-for="source in sources" :key="source.key" class="source-tag"
           :class="{ active: shown.source === source.key }" :aria-pressed="shown.source === source.key"
@@ -1164,6 +1332,29 @@ defineExpose({ refresh: load, showCompleted })
           class="source-tag" :class="{ active: shown.source === selectedSource }"
           :aria-pressed="shown.source === selectedSource" @click="chooseSource(selectedSource)">{{ selectedSourceName }}</button>
       </view>
+      <!-- 超过 20 家：标签收起来，改成「全部供应商」+ 一个带搜索框的面板
+           （2026-12-17 用户拍板的新界面，见 `SOURCE_TAG_MAX`）。 -->
+      <template v-else>
+        <view class="source-tags">
+          <button class="source-tag" :class="{ active: shown.source === '' }" :aria-pressed="shown.source === ''" @click="chooseSource('')">全部供应商</button>
+          <!-- 正在筛哪一家，在收起状态下也要写在脸上——否则把面板一关，屏幕上就
+               只剩一个没被选中的「全部供应商」，看起来像没在筛。 -->
+          <button v-if="selectedSource" class="source-tag active" :aria-pressed="true"
+            :aria-label="`现在只看 ${selectedSourceName || '这家供应商'}，点开换一家`"
+            @click="toggleSourcePanel">现在只看：{{ selectedSourceName || '这家供应商' }}</button>
+          <button class="ui-button secondary source-open" :aria-expanded="sourcePanelOpen"
+            @click="toggleSourcePanel">{{ sourcePanelOpen ? '收起供应商列表' : `挑一家供应商（共 ${sources.length} 家）` }}</button>
+        </view>
+        <view v-if="sourcePanelOpen" class="source-panel">
+          <input v-model="sourceQuery" class="ui-input source-search" aria-label="按名字找供应商" placeholder="输入名字里的几个字" />
+          <text class="muted source-found" role="status" aria-live="polite">{{ sourceMatches.length ? `这里有 ${sourceMatches.length} 家` : '没有名字里带这几个字的供应商。' }}</text>
+          <view class="source-panel-list">
+            <button v-for="source in sourceMatches" :key="`panel-${source.key}`" class="source-row"
+              :class="{ active: shown.source === source.key }" :aria-pressed="shown.source === source.key"
+              @click="pickSourceFromPanel(source.key)">{{ source.name }}</button>
+          </view>
+        </view>
+      </template>
     </view>
 
     <view v-if="batchNotice" class="ui-card batch-notice" role="status" aria-live="polite">
@@ -1286,6 +1477,14 @@ defineExpose({ refresh: load, showCompleted })
             :aria-pressed="groupAllPicked(group.key) ? 'true' : 'false'"
             :aria-label="`${groupAllPicked(group.key) ? '取消全选' : '全选'} ${groupLabel(group.key)} 的全部已完成单据`"
             @click="toggleGroup(group.key)">{{ groupPickLabel(group.key) }}</button>
+          <!-- 浏览的时候这里是「导出这个月（6 张）」：月底要做的那件事，一下就进到
+               「这个月全勾上」（2026-12-17 用户拍板）。取数复用「全选本月」那条路，
+               不新增接口；见 `exportMonth`。 -->
+          <button v-else-if="showMonthGroups && selected === 'completed' && group.key !== 'undated'"
+            class="ui-button secondary group-pick"
+            :disabled="groupBusy !== '' || refreshing || offline"
+            :aria-label="`把 ${groupLabel(group.key)} 的已完成单据全部勾上，去导出`"
+            @click="exportMonth(group.key)">{{ exportMonthLabel(group.key) }}</button>
           <view aria-hidden="true"></view>
         </view>
         <view class="icon-grid" aria-label="单据">
@@ -1316,10 +1515,13 @@ defineExpose({ refresh: load, showCompleted })
           <text v-if="missingCurrency(invoice)" class="icon-review-note">币种待填</text>
           <!-- 同一天、同一个金额的那几张，在卡片上也点一下——只写在导出栏里的话，
                人知道有重复却不知道是哪几张。
-               ⚠️ **只在勾选导出时出现**：实测用户库里 17 张已完成有 5 组这样的组合，
-               平时就挂着 10 枚黄标签，整页看上去像出了事，而要人分辨的那一刻其实
-               是「这张要不要进交给记账员的那个文件」。 -->
-          <text v-if="exportMode && looksDuplicated(invoice)" class="icon-review-note">可能重复</text>
+               ⚠️ **平时浏览也显示**（2026-12-17 用户拍板，推翻前一天我自己加的
+               `exportMode &&` 限制）。我当时的理由是「他库里 17 张有 5 组命中，
+               平时挂 10 枚黄标签像出了事」——理由不成立：**那是因为测试时反复上传
+               同一批素材**，真实店里同一家同一天开两张同额单据几乎不存在，所以这个
+               标签在实际使用中是稀有事件，而重复录入发现得越早越好，不该等到月底
+               导出那一刻才说。 -->
+          <text v-if="looksDuplicated(invoice)" class="icon-review-note">可能重复</text>
           <text v-if="invoice.reconciliation.pending_count" class="icon-review-note">待核对 {{ invoice.reconciliation.pending_count }}</text>
           <view v-if="renamingId === invoice.id" class="icon-rename">
             <input v-model="renameText" class="ui-input" aria-label="单据来源名称" placeholder="输入单据名称" maxlength="120" @confirm="saveRename(invoice.id)" />
@@ -1464,14 +1666,32 @@ defineExpose({ refresh: load, showCompleted })
 .export-bar .card-error { flex-basis: 100%; }
 /* 待核黄：这是「要人看一眼」，不是错误，也不拦着谁。 */
 .export-dupe { flex-basis: 100%; padding: 8px 12px; border-radius: 6px; color: #704007; background: #fff5e9; font-size: 15px; line-height: 1.55; }
-.export-done { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; padding: 12px 16px; border-color: var(--green); background: #f3f8f3; color: var(--ink); font-size: 16px; line-height: 1.6; }
+/* 「看看选了哪些」：它开的是一份清单，不是一个动作，所以排在两个动作按钮之后、
+   自己占一行。 */
+.picked-toggle { flex-basis: 100%; align-self: start; min-height: 44px; margin: 0; padding: 10px 16px; font-size: 15px; }
+/* ⚠️ 勾 200 张时这份清单会很长，所以它自己滚，不把导出栏撑成半屏。 */
+.picked-list { display: flex; flex-direction: column; flex-basis: 100%; max-height: 268px; overflow-y: auto; border: 1px solid var(--line); border-radius: 7px; background: #fff; }
+.picked-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 8px 12px; border-bottom: 1px solid var(--line); }
+.picked-row:last-child { border-bottom: 0; }
+.picked-text { display: flex; min-width: 0; flex-direction: column; gap: 2px; }
+.picked-name { color: var(--ink); font-size: 15px; font-weight: 650; overflow-wrap: anywhere; }
+.picked-meta { color: var(--muted); font-size: 14px; }
+.picked-drop { flex: none; min-height: 44px; padding: 10px 12px; }
+/* ⚠️ sticky：回执要出现在**人按下按钮的那个位置**，不是页面顶端三千像素之外
+   （见模板里那段说明）。和 `.export-bar` 同一个 `top: 0`，两者从不同时出现。 */
+.export-done { position: sticky; z-index: 16; top: 0; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; padding: 12px 16px; border-color: var(--green); background: #f3f8f3; color: var(--ink); font-size: 16px; line-height: 1.6; box-shadow: 0 6px 18px #153b2b1f; }
 .export-done > text { flex: 1 1 240px; min-width: 0; }
 .export-done .small { flex: none; min-height: 44px; padding: 10px 16px; font-size: 15px; }
 
 .list-toolbar { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; margin-bottom: -6px; }
-.list-count { color: var(--muted); font-size: 15px; }
+/* 工具栏统一 gap: 10px，于是「共 17 张」贴在「选定时间范围」右边，读起来像筛选器的一部分。
+   它不是筛选器，是筛选的**结果**——多给 8px 把它和前面那一组分开。 */
+.list-count { margin-left: 8px; color: var(--muted); font-size: 15px; }
 /* 导出推到工具栏最右：它不是一个筛选条件，是看完之后要做的事。 */
-.toolbar-export { margin-left: auto; }
+/* ⚠️ 2026-12-17 用户反馈：「找得到，但是按钮太小了」。它是这个页签上唯一的主动作
+   （其余都是筛选和排序），原来却用的是和「选定时间范围」同一档的次按钮。改成实心主
+   按钮并加大，字也从「导出清单」改成「导出单据」——导出的是单据，不是一份清单。 */
+.toolbar-export { margin-left: auto; min-height: 52px; padding: 12px 26px; font-size: 17px; }
 .sort { position: relative; }
 .sort-toggle { min-height: 44px; margin: 0; padding: 9px 14px; display: flex; align-items: center; gap: 8px; border: 1px solid var(--line); border-radius: 8px; background: #fff; color: var(--ink); font-size: 15px; font-weight: 650; cursor: pointer; }
 .sort-toggle::after { border: 0; }
@@ -1494,6 +1714,20 @@ defineExpose({ refresh: load, showCompleted })
 .source-tag::after { border: 0; }
 .source-tag.active { border-color: var(--green); background: #eef5ef; color: var(--green); font-weight: 700; }
 .source-tag:focus-visible { outline: 3px solid var(--focus); outline-offset: 2px; }
+/* --- 供应商超过 20 家时的那套（2026-12-17）--------------------------------- */
+.source-open { min-height: 44px; margin: 0; padding: 9px 16px; font-size: 15px; }
+.source-panel { display: flex; flex-direction: column; gap: 8px; max-width: 460px; padding: 12px; border: 1px solid var(--line); border-radius: 9px; background: #fff; }
+/* 搜索框 16px：这是要打字的地方，不能用标签那档 14px（PRODUCT.md 的字号底线）。 */
+.source-search { min-height: 44px; font-size: 16px; }
+.source-found { color: var(--muted); font-size: 14px; }
+/* ⚠️ 面板自己滚。40 家供应商铺下来比整屏还高，而它只是个筛选器——下面的单据
+   才是这一页的正事。 */
+.source-panel-list { display: flex; flex-direction: column; max-height: 288px; overflow-y: auto; }
+.source-row { display: flex; align-items: center; min-height: 44px; margin: 0; padding: 10px 12px; border: 0; border-bottom: 1px solid var(--line); border-radius: 0; background: #fff; color: var(--ink); font-size: 15px; line-height: 1.45; text-align: left; overflow-wrap: anywhere; cursor: pointer; }
+.source-row::after { border: 0; }
+.source-row:last-child { border-bottom: 0; }
+.source-row.active { background: #eef5ef; color: var(--green); font-weight: 700; }
+.source-row:focus-visible { outline: 3px solid var(--focus); outline-offset: -3px; }
 
 .state-card { min-height: 140px; display: flex; align-items: center; justify-content: center; flex-direction: column; gap: 12px; padding: 24px; border: 1px dashed var(--line); border-radius: 9px; text-align: center; }
 .state-title { color: var(--ink); font-size: 18px; font-weight: 700; line-height: 1.4; }

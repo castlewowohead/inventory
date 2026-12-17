@@ -29,7 +29,7 @@ const props = withDefaults(defineProps<{
 }>(), {
   batchId: null, initialFile: null, exportOnly: false
 })
-const emit = defineEmits<{ created: [id: number]; openExisting: [id: number]; stored: []; close: []; selectExport: [format: 'csv' | 'xlsx'] }>()
+const emit = defineEmits<{ created: [id: number]; openExisting: [id: number]; stored: []; close: []; selectExport: [format: 'csv' | 'xlsx']; exported: [message: string] }>()
 const file = ref<PickedFile | null>(props.initialFile)
 const preview = ref<ImportPreview | null>(null)
 const previewValid = ref(false)
@@ -226,9 +226,26 @@ async function create() {
   if (createdId !== null) emit('created', createdId)
 }
 
-function download() {
+/**
+ * 关掉对话框**并告诉宿主它关了**。
+ *
+ * ⚠️ **三条下载路径都必须走这里**（2026-12-17 用户实测报出来的 bug）。原来
+ * `downloadExpenses` / `downloadWeekly` 直接写 `exportDialog.value = false`：
+ * 对话框看上去是关了，但 `exportOnly` 这条路的宿主（`InvoiceList`）还以为它开着
+ * ——`exportPicker` 仍是 `true`。再点「导出单据」只是把 `true` 又赋成 `true`，
+ * 没有变化就没有重新渲染，**按钮从此是死的**，必须刷新整页才能再导一次。
+ *
+ * 不能复用 `closeExportDialog()`：那个函数在 `expenseBusy / weeklyBusy` 为真时
+ * 会早退（导出中不许关），而这里正是在 `finally` 把 busy 放掉之前调用的。
+ */
+function dismissExportDialog() {
   exportDialog.value = false
   closeDialogFocus()
+  if (props.exportOnly) emit('close')
+}
+
+function download() {
+  dismissExportDialog()
   emit('selectExport', exportFormat.value)
 }
 
@@ -246,8 +263,21 @@ function download() {
  * 守卫用的是列表和时间轴**本来就在用**的那条索引（`GET /api/invoices/months`），
  * 不加接口、不动后端：同一个区间里有几张已完成单据，它早就知道。
  */
-type RangeProbe = { state: 'idle' | 'checking' | 'ready' | 'failed'; count: number; latest: string }
-const emptyProbe = (): RangeProbe => ({ state: 'idle', count: 0, latest: '' })
+/**
+ * ⚠️ `invalid` 和 `idle` 是两件事（2026-12-17 补）。
+ *
+ * 原来只有 `idle`：框里的字解析不出月份就把探针**整个归零**，于是「这段时间有 N 张」
+ * 和「导出来会是一张空表」一起消失，下载按钮也跟着亮回来。实测在起始月里打
+ * `2026-13`，守卫（正是 2026-12-16 用户点名要的那个）当场失效——**一个错字就能把
+ * 它关掉**，而它本来是用来防「把空表发给记账员」的。
+ *
+ * 现在分开：两头留空是「还没填完」（`idle`），填了但读不出月份是「填错了」
+ * （`invalid`）。两种都不让按，但说的话不一样。
+ * `bad` 记的是哪个框出的问题，这样那句话能贴在出错的那一个底下。
+ */
+type ProbeState = 'idle' | 'checking' | 'ready' | 'failed' | 'invalid'
+type RangeProbe = { state: ProbeState; count: number; latest: string; bad: '' | 'from' | 'to' | 'both' }
+const emptyProbe = (): RangeProbe => ({ state: 'idle', count: 0, latest: '', bad: '' })
 
 /** `2026-09` → `2026-09-01`；月末按下个月 0 号算，闰年不用自己判。 */
 function monthStart(month: string): string | null {
@@ -277,7 +307,27 @@ async function probeRange(from: string, to: string): Promise<RangeProbe> {
   const count = inRange.months.reduce((sum, month) => sum + month.count, 0)
   // months 按 invoice_date 倒序，offset 0 就是最新的那一段；'undated' 不算。
   const latest = all.months.find((month) => month.key !== 'undated')?.key ?? ''
-  return { state: 'ready', count, latest }
+  return { state: 'ready', count, latest, bad: '' }
+}
+
+/**
+ * 两个框里的字能不能读成日期：返回坏掉的是哪一个。
+ *
+ * 空着不算坏——那是「还没填」。`ok` 由调用方给（月份用 `monthStart`，周成本用
+ * `isDay`），这样两个面板共用同一条判断。
+ */
+function badSides(from: string, to: string, ok: (value: string) => boolean): '' | 'from' | 'to' | 'both' {
+  const badFrom = from !== '' && !ok(from)
+  const badTo = to !== '' && !ok(to)
+  if (badFrom && badTo) return 'both'
+  if (badFrom) return 'from'
+  if (badTo) return 'to'
+  return ''
+}
+/** 「月份要写成 2026-11 这样」——点名出问题的那个框。 */
+function badRangeText(bad: '' | 'from' | 'to' | 'both', unit: '月份' | '日期', sample: string, names: [string, string]): string {
+  const which = bad === 'both' ? `${names[0]}和${names[1]}` : (bad === 'from' ? names[0] : names[1])
+  return `${which}读不出来。${unit}要写成 ${sample} 这样。`
 }
 
 // --- 按类别费用导出（E04 版式）---
@@ -295,14 +345,40 @@ const expenseBusy = ref(false)
 const expenseError = ref('')
 const expenseProbe = ref<RangeProbe>(emptyProbe())
 
+const isMonth = (value: string) => monthStart(value) !== null
+/** 这个面板里哪个框填错了；填对了就是空字符串。 */
+const expenseBad = computed(() => badSides(expenseFrom.value.trim(), expenseTo.value.trim(), isMonth))
+
 async function checkExpenseRange() {
-  const from = monthStart(expenseFrom.value.trim())
-  const to = monthEnd(expenseTo.value.trim())
+  // ⚠️ 先把上一次的报错清掉（2026-12-17 修）。原来只在 `downloadExpenses` 开头清，
+  // 于是「多币种，请指定」这种报错会一直挂在那儿：人照着提示把币种改成 USD、
+  // 再改月份重数一遍，红字还在原地，看起来像是又失败了一次。报错只对发出它的
+  // 那一次下载有效，参数一动它就过期了。
+  expenseError.value = ''
+  const rawFrom = expenseFrom.value.trim()
+  const rawTo = expenseTo.value.trim()
+  const bad = expenseBad.value
+  // 填错了就停在这儿，**不要归零**——归零等于把守卫关掉（见 RangeProbe 上的说明）。
+  if (bad) { expenseProbe.value = { state: 'invalid', count: 0, latest: '', bad }; return }
+  const from = monthStart(rawFrom)
+  const to = monthEnd(rawTo)
   if (!from || !to) { expenseProbe.value = emptyProbe(); return }
-  expenseProbe.value = { ...expenseProbe.value, state: 'checking' }
+  expenseProbe.value = { ...expenseProbe.value, state: 'checking', bad: '' }
   try { expenseProbe.value = await probeRange(from, to) }
   // 数不出来就别挡路：守卫是帮人看一眼，不是新的一道闸。
-  catch { expenseProbe.value = { state: 'failed', count: 0, latest: '' } }
+  catch { expenseProbe.value = { state: 'failed', count: 0, latest: '', bad: '' } }
+}
+/**
+ * 边打字边放行：把字改对了，红字当场就撤。
+ *
+ * ⚠️ **只往回撤，不往前判。** 打「2026-11」的过程中会路过「2026-1」，那一刻按
+ * 「填错了」处理就是在打断一个正在好好打字的人。真正要挡住的是「打完了错的还去
+ * 点下载」——而点按钮之前浏览器一定先把输入框 blur 掉，`@blur` 里的 `checkExpenseRange`
+ * 就是那道闸。
+ */
+function relaxExpenseShape() {
+  expenseError.value = ''
+  if (expenseProbe.value.state === 'invalid' && !expenseBad.value) expenseProbe.value = emptyProbe()
 }
 
 /** 「改成最近有单据的那个月」：一下子把两个框都填好。 */
@@ -314,16 +390,39 @@ function useLatestExpenseMonth() {
   void checkExpenseRange()
 }
 
+/**
+ * 按不动的三种理由，按钮和底下那句话共用这一个判断。
+ *
+ * ⚠️ 不包含 `failed`：探针自己坏了的时候要放行（见 `checkExpenseRange` 里那句
+ * 「数不出来就别挡路」）。
+ */
+/**
+ * ⚠️ `idle` 有两种来历，只有一种该挡：
+ * · **有一个框是空的**——挡住，没有区间就没有东西可导。
+ * · 刚把填错的字改对、还没失去焦点（`relaxExpenseShape` 把状态退回了 idle）
+ *   ——**不能挡**。那一刻两个框都是好的，只是还没数。挡住的话，人点「下载」
+ *   那一下浏览器先 blur、再 click，而重新渲染赶不上这两下之间，按钮还是灰的：
+ *   第一下白点，第二下才管用。
+ */
+const expenseBlank = computed(() => !expenseFrom.value.trim() || !expenseTo.value.trim())
+const expenseBlocked = computed(() => expenseProbe.value.state === 'invalid'
+  || (expenseProbe.value.state === 'idle' && expenseBlank.value)
+  || (expenseProbe.value.state === 'ready' && expenseProbe.value.count === 0))
+
 async function downloadExpenses() {
-  if (expenseBusy.value || expenseProbe.value.state === 'ready' && expenseProbe.value.count === 0) return
+  if (expenseBusy.value || expenseBlocked.value) return
   expenseBusy.value = true
   expenseError.value = ''
   try {
     const response = await exportExpensesByCategory(
       expenseFrom.value.trim(), expenseTo.value.trim(), expenseCurrency.value || null,
     )
-    downloadAttachment(response, `expenses-by-category-${expenseFrom.value}_${expenseTo.value}.xlsx`)
-    exportDialog.value = false
+    const name = `expenses-by-category-${expenseFrom.value}_${expenseTo.value}.xlsx`
+    downloadAttachment(response, name)
+    // 文件一落地对话框就收掉，屏幕上必须留下一句话说这件事发生过，
+    // 否则和「点了取消」长得一模一样（2026-12-17 用户正是在这条路上没看到任何回执）。
+    emit('exported', `已导出按类别费用报表 · ${name}`)
+    dismissExportDialog()
   } catch (error) {
     // 多币种时后端会 400 并在 details.available 里列出可选币种——照着说，不替他挑一个。
     const available = error instanceof ApiError ? error.details?.available : undefined
@@ -349,13 +448,23 @@ const weeklyBusy = ref(false)
 const weeklyError = ref('')
 const weeklyProbe = ref<RangeProbe>(emptyProbe())
 
+const weeklyBad = computed(() => badSides(weeklyFrom.value.trim(), weeklyTo.value.trim(), isDay))
+
 async function checkWeeklyRange() {
+  weeklyError.value = ''
   const from = weeklyFrom.value.trim()
   const to = weeklyTo.value.trim()
+  const bad = weeklyBad.value
+  if (bad) { weeklyProbe.value = { state: 'invalid', count: 0, latest: '', bad }; return }
   if (!isDay(from) || !isDay(to)) { weeklyProbe.value = emptyProbe(); return }
-  weeklyProbe.value = { ...weeklyProbe.value, state: 'checking' }
+  weeklyProbe.value = { ...weeklyProbe.value, state: 'checking', bad: '' }
   try { weeklyProbe.value = await probeRange(from, to) }
-  catch { weeklyProbe.value = { state: 'failed', count: 0, latest: '' } }
+  catch { weeklyProbe.value = { state: 'failed', count: 0, latest: '', bad: '' } }
+}
+
+function relaxWeeklyShape() {
+  weeklyError.value = ''
+  if (weeklyProbe.value.state === 'invalid' && !weeklyBad.value) weeklyProbe.value = emptyProbe()
 }
 
 /** 「改成最近有单据的那四周」：拿最新那个月的整月当区间，后端会向外补成自然周。 */
@@ -369,16 +478,23 @@ function useLatestWeeklyRange() {
   void checkWeeklyRange()
 }
 
+const weeklyBlank = computed(() => !weeklyFrom.value.trim() || !weeklyTo.value.trim())
+const weeklyBlocked = computed(() => weeklyProbe.value.state === 'invalid'
+  || (weeklyProbe.value.state === 'idle' && weeklyBlank.value)
+  || (weeklyProbe.value.state === 'ready' && weeklyProbe.value.count === 0))
+
 async function downloadWeekly() {
-  if (weeklyBusy.value || weeklyProbe.value.state === 'ready' && weeklyProbe.value.count === 0) return
+  if (weeklyBusy.value || weeklyBlocked.value) return
   weeklyBusy.value = true
   weeklyError.value = ''
   try {
     const response = await exportWeeklyCosts(
       weeklyFrom.value.trim(), weeklyTo.value.trim(), weeklyCurrency.value || null,
     )
-    downloadAttachment(response, `weekly-food-vs-supplies-${weeklyFrom.value}_${weeklyTo.value}.xlsx`)
-    exportDialog.value = false
+    const name = `weekly-food-vs-supplies-${weeklyFrom.value}_${weeklyTo.value}.xlsx`
+    downloadAttachment(response, name)
+    emit('exported', `已导出每周食材 vs 杂货成本 · ${name}`)
+    dismissExportDialog()
   } catch (error) {
     const available = error instanceof ApiError ? error.details?.available : undefined
     weeklyError.value = Array.isArray(available)
@@ -407,6 +523,16 @@ type PreviewTable = { caption?: string; headers: string[]; rows: string[][]; res
  *
  * ⚠️ 三份样表仍然用**同一批虚构采购**，数字仍然互相对得上：周报与费用表总计都是
  * 197.00，采购清单合计 212.00，差的正是那张不进采购清单的退货单。改样表时要一起改。
+ *
+ * ⚠️ **2026-12-17：上面那条「挑几列」当时只对采购清单做到了。** 实测 1280 宽的
+ * 对话框里 `.preview-scroll` 的 `clientWidth` 是 573，而费用表第一页 `scrollWidth`
+ * 629、周报 625——两张都正好把**最后一列裁掉，那一列是合计**。一份样表存在的理由
+ * 就是让人看见「导出来长什么样」，裁掉总计之后它反而在教人一件错事。这一轮把
+ * 费用表的 类别/小类 并成一列、周报的 起/止 并成一列（都去掉英文），列数从 6/7 降到
+ * 5/6，两张都落回 573 以内；被并掉、被省掉的东西写进各自的 `rest`。
+ *
+ * ⚠️ **改这里的时候要重新量一遍 `.preview-scroll` 的 scrollWidth/clientWidth**，
+ * 别只看着「好像装得下」。加一列中文就是 ~90px，在 573 这个宽度上一列定生死。
  */
 const PREVIEWS: Record<'ledger' | 'expenses' | 'weekly', PreviewTable[]> = {
   ledger: [{
@@ -422,14 +548,15 @@ const PREVIEWS: Record<'ledger' | 'expenses' | 'weekly', PreviewTable[]> = {
   }],
   expenses: [{
     caption: '第一页 · 按类别汇总',
-    headers: ['类别', '小类', '2026-10', '2026-11', '合计', '环比'],
+    headers: ['类别 / 小类', '2026-10', '2026-11', '合计', '环比'],
     rows: [
-      ['食材 Food', '肉类与禽类 Meat & Poultry', '80.00', '97.00', '177.00', '21.25%'],
-      ['食材 Food', '蔬菜 Vegetables', '20.00', '22.00', '42.00', '10.00%'],
-      ['杂货 Supplies', '餐盒包装 Packaging', '0.00', '93.00', '93.00', ''],
-      ['调整 Adjustment', '运费 / 折让 / 税', '0.00', '-15.00', '-15.00', ''],
-      ['合计 Total', '', '100.00', '197.00', '297.00', '97.00%'],
+      ['食材 · 肉类与禽类', '80.00', '97.00', '177.00', '21.25%'],
+      ['食材 · 蔬菜', '20.00', '22.00', '42.00', '10.00%'],
+      ['杂货 · 餐盒包装', '0.00', '93.00', '93.00', ''],
+      ['调整 · 运费/折让/税', '0.00', '-15.00', '-15.00', ''],
+      ['合计 Total', '100.00', '197.00', '297.00', '97.00%'],
     ],
+    rest: '真实文件把 类别 和 小类 分成两列，名字还各带一段英文（食材 Food / 肉类与禽类 Meat & Poultry）。样表并成一列、去掉英文，是为了让「合计」和「环比」这两列留在屏幕里。',
   }, {
     caption: '第二页 · 交易明细',
     headers: ['日期', '类型', '供应商', '小类', '金额'],
@@ -437,19 +564,19 @@ const PREVIEWS: Record<'ledger' | 'expenses' | 'weekly', PreviewTable[]> = {
       ['2026-11-20', 'Bill 进货', 'Market 1', '肉类与禽类', '97.00'],
       ['2026-11-20', 'Bill 进货', 'Market 1', '蔬菜', '22.00'],
       ['2026-11-24', 'Bill 进货', 'Market 2', '餐盒包装', '93.00'],
-      ['2026-11-26', 'Vendor Credit 退货/折让', 'Market 2', '运费 / 折让 / 税', '-15.00'],
+      ['2026-11-26', 'Credit 退货', 'Market 2', '运费/折让/税', '-15.00'],
     ],
-    rest: '真实文件这一页还有 单号、摘要、类别 三列，一行就是一张单据在一个小类上的小计，能对回原始单据。',
+    rest: '真实文件这一页还有 单号、摘要、类别 三列，退货那行的类型写全是「Vendor Credit 退货/折让」。一行就是一张单据在一个小类上的小计，能对回原始单据。',
   }],
   weekly: [{
     caption: '每周成本（示例数据）',
-    headers: ['周 Week', '起 From', '止 To', '食材小计', '杂货小计', '调整', '进货合计'],
+    headers: ['周 Week', '这一周', '食材小计', '杂货小计', '调整', '进货合计'],
     rows: [
-      ['2026-W47', '2026-11-16', '2026-11-22', '119.00', '0.00', '0.00', '119.00'],
-      ['2026-W48', '2026-11-23', '2026-11-29', '0.00', '93.00', '-15.00', '78.00'],
-      ['合计 Total', '', '', '119.00', '93.00', '-15.00', '197.00'],
+      ['2026-W47', '11-16～11-22', '119.00', '0.00', '0.00', '119.00'],
+      ['2026-W48', '11-23～11-29', '0.00', '93.00', '-15.00', '78.00'],
+      ['合计 Total', '', '119.00', '93.00', '-15.00', '197.00'],
     ],
-    rest: '两个小计前面还各有一组分类列（示例里是 肉类与禽类 97.00、蔬菜 22.00、餐盒包装 93.00）。这些列按这段时间里实际出现的分类生成，所以可能比样表多，也可能一列都没有。',
+    rest: '真实文件把「这一周」分成 起 From / 止 To 两列，写的是完整日期。两个小计前面还各有一组分类列（示例里是 肉类与禽类 97.00、蔬菜 22.00、餐盒包装 93.00），这些列按这段时间里实际出现的分类生成，所以可能比样表多，也可能一列都没有。',
   }],
 }
 
@@ -463,8 +590,36 @@ const FORMAT_OPTIONS = [
 
 const previewKind = ref<'ledger' | 'expenses' | 'weekly' | null>(null)
 
+/**
+ * 样表有没有被右边切掉一截（2026-12-17）。
+ *
+ * 并列之后三张表在 1280 / 1440 的对话框里都装得下，但手机上（390 宽，对话框贴底
+ * 占满）必然还是要横着滑。⚠️ 这件事**不能只靠「看上去像被切了」表达**：产品硬性
+ * 要求是状态不靠颜色/视觉单独承载。所以切到了就多写一句话，右边那层渐变只是陪衬。
+ */
+const previewClipped = ref(false)
+function measurePreview() {
+  // #ifdef H5
+  const nodes = Array.from(document.querySelectorAll<HTMLElement>('.export-dialog .preview-scroll'))
+  previewClipped.value = nodes.some((node) => node.scrollWidth - node.clientWidth > 1)
+  // #endif
+}
+
+/**
+ * 样表的列轨道。每列按内容撑开，**最后一列吃掉剩下的宽度**。
+ *
+ * 不让最后一列铺满的话，表格右边会空出一段白：外面那个带边框的框是满宽的，里面的
+ * 格子只到内容为止，看上去像「环比」这一列没有右边界，又像后面还藏着什么。
+ */
+function gridColumns(count: number): string {
+  if (count < 2) return 'minmax(88px, 1fr)'
+  return `repeat(${count - 1}, minmax(88px, max-content)) minmax(88px, 1fr)`
+}
+
 function togglePreview(kind: 'ledger' | 'expenses' | 'weekly') {
   previewKind.value = previewKind.value === kind ? null : kind
+  if (previewKind.value === null) { previewClipped.value = false; return }
+  void nextTick(measurePreview)
 }
 
 /**
@@ -477,6 +632,7 @@ function togglePreview(kind: 'ledger' | 'expenses' | 'weekly') {
 function chooseKind(kind: 'ledger' | 'expenses' | 'weekly') {
   exportKind.value = kind
   if (previewKind.value !== kind) previewKind.value = null
+  else void nextTick(measurePreview)
   probeFor(kind)
 }
 
@@ -486,14 +642,8 @@ function probeFor(kind: 'ledger' | 'expenses' | 'weekly') {
   if (kind === 'weekly') void checkWeeklyRange()
 }
 
-function openExportDialog() {
-  previewKind.value = null
-  expenseError.value = ''
-  weeklyError.value = ''
-  exportDialog.value = true
-  probeFor(exportKind.value)
-  openDialogFocus()
-}
+// 2026-12-16 把「导出清单」从导入面板搬到「已完成」工具栏之后，这个对话框只剩
+// `exportOnly` 一条进路（`onMounted` 里开），原来的 `openExportDialog()` 没人调了，删掉。
 
 function closeExportDialog() {
   // 导出中不关：文件还没落地就把对话框收掉，人会以为没点中。
@@ -589,8 +739,17 @@ onMounted(() => {
   if (file.value) void runPreview()
   // exportOnly 这条路进来时对话框一上来就是开的，焦点也得跟着进去。
   if (props.exportOnly) openDialogFocus()
+  // #ifdef H5
+  // 窗口一窄，原来装得下的样表就装不下了，那句「右边还有一截」要跟着出现。
+  window.addEventListener('resize', measurePreview, { passive: true })
+  // #endif
 })
-onUnmounted(() => { stopGuard(); active?.abort(); closeDialogFocus() })
+onUnmounted(() => {
+  stopGuard(); active?.abort(); closeDialogFocus()
+  // #ifdef H5
+  window.removeEventListener('resize', measurePreview)
+  // #endif
+})
 </script>
 
 <template>
@@ -688,16 +847,28 @@ onUnmounted(() => { stopGuard(); active?.abort(); closeDialogFocus() })
              选中的那张可以不是同一种：展开采购清单的 13 列表再改选费用报表，表格
              留在上方，所选版式的起止月被顶出可视区（1440×900 实测）。 -->
         <view class="format-preview-slot">
-          <button class="preview-link" :aria-expanded="previewKind === exportKind" @click="togglePreview(exportKind)">{{ previewKind === exportKind ? '收起样表' : '看看这种表长什么样' }}</button>
+          <button class="ui-button secondary preview-link" :aria-expanded="previewKind === exportKind" @click="togglePreview(exportKind)">{{ previewKind === exportKind ? '收起样表' : '看看这种表长什么样' }}</button>
           <view v-if="previewKind === exportKind" class="format-preview">
             <view v-for="table in PREVIEWS[exportKind]" :key="table.caption" class="preview-table">
               <text class="preview-caption">{{ table.caption }}</text>
+              <!-- ⚠️ 列必须真的是**同一列**（2026-12-17 修）。原来每一行各是一个
+                   `display:flex` 的容器，每个格子 `flex:0 0 auto` 按自己的内容撑
+                   宽——于是同一列的格子在每一行各有各的宽度，实测费用表那五个金额
+                   （177.00 / 42.00 / 93.00 / −15.00 / 297.00）落在五个不同的 x 上，
+                   「合计」表头悬在一片空白上方，「环比」被挤成「21.2…」。一张教人
+                   「导出来长什么样」的样表，自己把列画歪了，比不给样表更糟。
+                   现在整张表是**一个 grid**，列数由表头给（每张表列数不同，所以写在
+                   行内 style 上），行退成 `display: contents` 只留分组和斑马线。 -->
               <view class="preview-scroll">
-                <view class="preview-row head"><text v-for="head in table.headers" :key="head" class="preview-cell">{{ head }}</text></view>
-                <view v-for="(row, index) in table.rows" :key="index" class="preview-row"><text v-for="(cell, column) in row" :key="column" class="preview-cell">{{ cell }}</text></view>
+                <view class="preview-grid" :style="`grid-template-columns: ${gridColumns(table.headers.length)};`">
+                  <view class="preview-row head"><text v-for="head in table.headers" :key="head" class="preview-cell">{{ head }}</text></view>
+                  <view v-for="(row, index) in table.rows" :key="index" class="preview-row"><text v-for="(cell, column) in row" :key="column" class="preview-cell">{{ cell }}</text></view>
+                </view>
               </view>
               <text v-if="table.rest" class="muted">{{ table.rest }}</text>
             </view>
+            <!-- 窄屏上表还是会被切掉一截，那就说出来，不靠「看上去像被切了」。 -->
+            <text v-if="previewClipped" class="muted preview-clip-note" role="status">→ 表格右边还有一截，按住往左拖可以看完。</text>
             <text class="muted">上面是编出来的例子，不是你的单据。</text>
           </view>
         </view>
@@ -710,12 +881,19 @@ onUnmounted(() => { stopGuard(); active?.abort(); closeDialogFocus() })
 
         <view v-else-if="exportKind === 'expenses'" class="format-body">
           <view class="options">
-            <label>起始月<input v-model="expenseFrom" class="ui-input" placeholder="2026-09" aria-label="费用导出起始月" @blur="checkExpenseRange" /></label>
-            <label>结束月<input v-model="expenseTo" class="ui-input" placeholder="2026-11" aria-label="费用导出结束月" @blur="checkExpenseRange" /></label>
+            <!-- `@blur` 是那道闸（点按钮之前浏览器一定先 blur），`@input` 只负责
+                 「改对了就把红字撤掉」，见 `relaxExpenseShape`。 -->
+            <label>起始月<input v-model="expenseFrom" class="ui-input" :class="{ bad: expenseProbe.state === 'invalid' && expenseProbe.bad !== 'to' }" placeholder="2026-09" aria-label="费用导出起始月" @input="relaxExpenseShape" @blur="checkExpenseRange" /></label>
+            <label>结束月<input v-model="expenseTo" class="ui-input" :class="{ bad: expenseProbe.state === 'invalid' && expenseProbe.bad !== 'from' }" placeholder="2026-11" aria-label="费用导出结束月" @input="relaxExpenseShape" @blur="checkExpenseRange" /></label>
             <label>币种<select v-model="expenseCurrency" aria-label="费用导出币种"><option value="">自动</option><option value="USD">USD</option><option value="CNY">CNY</option></select></label>
           </view>
           <!-- 区间里有几张单据，按下去之前就说出来；一张都没有就不让按。 -->
-          <text v-if="expenseProbe.state === 'checking'" class="muted" role="status">正在数这段时间有多少张单据…</text>
+          <!-- ⚠️ 填错了要**自己说一句**，不能悄悄把上面那几句话撤掉（2026-12-17）：
+               守卫消失和守卫放行在屏幕上长得一模一样。 -->
+          <text v-if="expenseProbe.state === 'invalid'" class="error" role="alert">{{ badRangeText(expenseProbe.bad, '月份', '2026-11', ['起始月', '结束月']) }}</text>
+          <text v-else-if="expenseProbe.state === 'idle' && expenseBlank" class="error" role="alert">起始月和结束月都要填。</text>
+          <text v-else-if="expenseProbe.state === 'idle'" class="muted" role="status">光标离开输入框之后，会重新数一遍这段时间有多少张单据。</text>
+          <text v-else-if="expenseProbe.state === 'checking'" class="muted" role="status">正在数这段时间有多少张单据…</text>
           <text v-else-if="expenseProbe.state === 'ready' && expenseProbe.count" class="muted" role="status">这段时间有 {{ expenseProbe.count }} 张已入库的单据。</text>
           <view v-else-if="expenseProbe.state === 'ready'" class="range-empty" role="status">
             <text>这段时间没有已入库的单据，导出来会是一张空表。{{ expenseProbe.latest ? `最近有单据的是 ${expenseProbe.latest}。` : '' }}</text>
@@ -723,16 +901,19 @@ onUnmounted(() => { stopGuard(); active?.abort(); closeDialogFocus() })
           </view>
           <text class="muted">科目号留空，由记账员自己加。没填日期的采购不进任何月份，表里会写明有几条。</text>
           <text v-if="expenseError" class="error" role="alert">{{ expenseError }}</text>
-          <button class="ui-button" :disabled="expenseBusy || (expenseProbe.state === 'ready' && expenseProbe.count === 0)" @click="downloadExpenses">{{ expenseBusy ? '正在导出…' : '下载费用报表（XLSX）' }}</button>
+          <button class="ui-button" :disabled="expenseBusy || expenseBlocked" @click="downloadExpenses">{{ expenseBusy ? '正在导出…' : '下载费用报表（XLSX）' }}</button>
         </view>
 
         <view v-else class="format-body">
           <view class="options">
-            <label>起始日<input v-model="weeklyFrom" class="ui-input" placeholder="2026-11-02" aria-label="每周成本起始日" @blur="checkWeeklyRange" /></label>
-            <label>结束日<input v-model="weeklyTo" class="ui-input" placeholder="2026-11-29" aria-label="每周成本结束日" @blur="checkWeeklyRange" /></label>
+            <label>起始日<input v-model="weeklyFrom" class="ui-input" :class="{ bad: weeklyProbe.state === 'invalid' && weeklyProbe.bad !== 'to' }" placeholder="2026-11-02" aria-label="每周成本起始日" @input="relaxWeeklyShape" @blur="checkWeeklyRange" /></label>
+            <label>结束日<input v-model="weeklyTo" class="ui-input" :class="{ bad: weeklyProbe.state === 'invalid' && weeklyProbe.bad !== 'from' }" placeholder="2026-11-29" aria-label="每周成本结束日" @input="relaxWeeklyShape" @blur="checkWeeklyRange" /></label>
             <label>币种<select v-model="weeklyCurrency" aria-label="每周成本币种"><option value="">自动</option><option value="USD">USD</option><option value="CNY">CNY</option></select></label>
           </view>
-          <text v-if="weeklyProbe.state === 'checking'" class="muted" role="status">正在数这段时间有多少张单据…</text>
+          <text v-if="weeklyProbe.state === 'invalid'" class="error" role="alert">{{ badRangeText(weeklyProbe.bad, '日期', '2026-11-02', ['起始日', '结束日']) }}</text>
+          <text v-else-if="weeklyProbe.state === 'idle' && weeklyBlank" class="error" role="alert">起始日和结束日都要填。</text>
+          <text v-else-if="weeklyProbe.state === 'idle'" class="muted" role="status">光标离开输入框之后，会重新数一遍这段时间有多少张单据。</text>
+          <text v-else-if="weeklyProbe.state === 'checking'" class="muted" role="status">正在数这段时间有多少张单据…</text>
           <text v-else-if="weeklyProbe.state === 'ready' && weeklyProbe.count" class="muted" role="status">这段时间有 {{ weeklyProbe.count }} 张已入库的单据。</text>
           <view v-else-if="weeklyProbe.state === 'ready'" class="range-empty" role="status">
             <text>这段时间没有已入库的单据，导出来会是一张空表。{{ weeklyProbe.latest ? `最近有单据的是 ${weeklyProbe.latest}。` : '' }}</text>
@@ -742,7 +923,7 @@ onUnmounted(() => { stopGuard(); active?.abort(); closeDialogFocus() })
                （费用面板早就写了同样的话，周成本面板漏了）。 -->
           <text class="muted">起止日落在周中会向外补成完整的一周。没填日期的采购进不了任何一周，表里会写明有几条。不出营业额与占比——系统里没有销售数据。</text>
           <text v-if="weeklyError" class="error" role="alert">{{ weeklyError }}</text>
-          <button class="ui-button" :disabled="weeklyBusy || (weeklyProbe.state === 'ready' && weeklyProbe.count === 0)" @click="downloadWeekly">{{ weeklyBusy ? '正在导出…' : '下载每周成本（XLSX）' }}</button>
+          <button class="ui-button" :disabled="weeklyBusy || weeklyBlocked" @click="downloadWeekly">{{ weeklyBusy ? '正在导出…' : '下载每周成本（XLSX）' }}</button>
         </view>
       </view>
     </view>
@@ -756,6 +937,10 @@ onUnmounted(() => { stopGuard(); active?.abort(); closeDialogFocus() })
 .title { font-size: 21px; font-weight: 700; }.section-title { display: block; font-size: 16px; font-weight: 700; }.muted { display: block; color: var(--muted); font-size: 14px; line-height: 1.55; }.muted .strong { color: var(--ink); font-weight: 650; }
 .options,.mapping-grid { display: grid; grid-template-columns: repeat(auto-fit,minmax(185px,1fr)); gap: 12px; }.options label,.mapping-grid label { display: flex; flex-direction: column; gap: 5px; font-size: 14px; }
 input,select { box-sizing: border-box; width: 100%; min-height: 44px; padding: 10px 12px; border: 1px solid #aebeb3; border-radius: 7px; background: #fff; color: var(--ink); font: inherit; font-size: 16px; }
+/* 读不出来的那个框自己也标一下。⚠️ 红边只是陪衬，真正说清楚的是底下那句话——
+   状态不靠颜色单独承载（PRODUCT.md）。用 inset 阴影加粗，不动 border-width，
+   免得加粗那一刻整行跟着跳。 */
+input.bad { border-color: var(--error); box-shadow: inset 0 0 0 1px var(--error); }
 /* exportOnly 这条路只渲染对话框，宿主不占版面。 */
 .export-host { display: contents; }
 .mapping,.preview,.export { display: flex; flex-direction: column; gap: 10px; }.row { display: flex; flex-direction: column; gap: 4px; padding: 10px 0; border-top: 1px solid var(--line); font-size: 15px; line-height: 1.55; }.row-title { font-weight: 700; }.issue,.error { color: var(--error); font-size: 14px; line-height: 1.55; }.choice { min-height: 44px; margin: 0; padding: 10px 12px; border: 1px solid var(--line); border-radius: 8px; background: #fff; color: var(--ink); text-align: left; font-size: 15px; cursor: pointer; }.choice::after,.link::after { border: 0; }.link { min-height: 44px; border: 0; background: transparent; color: var(--green); text-decoration: underline; }.export { padding-top: 18px; border-top: 1px solid var(--line); }
@@ -774,16 +959,23 @@ input,select { box-sizing: border-box; width: 100%; min-height: 44px; padding: 1
 .format-mark { margin-right: 8px; }
 .format-preview-slot { display: flex; flex-direction: column; gap: 8px; }
 /* 绿色的「看看这种表长什么样」：它开的是样表，不是导出，所以做成链接而不是第二个按钮。 */
-.preview-link { align-self: start; min-height: 44px; margin: 0; padding: 10px 0; border: 0; background: transparent; color: var(--green); font-size: 15px; font-weight: 650; text-decoration: underline; cursor: pointer; }
+/* ⚠️ 2026-12-17 用户反馈：原来这里是一条加下划线的绿字，「不醒目，而且不像那种能点击的
+   按钮」。样表是这个对话框里最有用的东西，入口却是全屏最不像按钮的一个元素。改成和
+   「关闭」同一套的次按钮（白底、绿字、绿边框），不再用下划线假装自己是链接。 */
+.preview-link { align-self: start; min-height: 44px; margin: 0; font-size: 15px; color: var(--green); border-color: var(--green); font-weight: 650; }
 .format-preview { display: flex; flex-direction: column; gap: 10px; }
 .preview-table { display: flex; flex-direction: column; gap: 6px; }
 .preview-caption { font-size: 14px; font-weight: 700; color: var(--muted); }
 .preview-scroll { overflow-x: auto; border: 1px solid var(--line); border-radius: 6px; }
-.preview-row { display: flex; }
-.preview-row.head { background: #f3f1ea; font-weight: 700; }
-.preview-cell { flex: 0 0 auto; min-width: 88px; padding: 8px 10px; border-right: 1px solid var(--line); border-bottom: 1px solid var(--line); font-size: 14px; line-height: 1.4; white-space: nowrap; }
+/* 整张表一个 grid；列宽由 `grid-template-columns` 统一定，行不再各算各的。 */
+.preview-grid { display: grid; width: max-content; min-width: 100%; }
+/* 行只留下来做分组和「最后一行不画下边框」，布局交给上面那个 grid。 */
+.preview-row { display: contents; }
+.preview-row.head .preview-cell { background: #f3f1ea; font-weight: 700; }
+.preview-cell { padding: 8px 10px; border-right: 1px solid var(--line); border-bottom: 1px solid var(--line); font-size: 14px; line-height: 1.4; white-space: nowrap; }
 .preview-row:last-child .preview-cell { border-bottom: 0; }
 .preview-cell:last-child { border-right: 0; }
+.preview-clip-note { color: #704007; font-weight: 650; }
 .format-body { display: flex; flex-direction: column; gap: 10px; }
 /* 待核黄：这是「这样导出来是空的」，要人看一眼，不是报错。 */
 .range-empty { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; padding: 10px 12px; border-radius: 6px; color: #704007; background: #fff5e9; font-size: 15px; line-height: 1.55; }
