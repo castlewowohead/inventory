@@ -130,54 +130,55 @@ def gram_item(ingredient_service: IngredientService) -> FoodItemView:
 
 @pytest.fixture
 def bottle_item(ingredient_service: IngredientService) -> FoodItemView:
-    """按「瓶」计量的食材：可乐。U21 之前这条食材**建不出来**。"""
+    """可乐：**按毫升计价**，靠一条「1 箱 = 24 瓶」+「1 瓶 = 355 毫升」的链换算。
+
+    ⚠️ 这条 fixture 的基础单位改过两次：原先只能是 `ml`（算得出来但没人看得懂），
+    U21 改成 `瓶`（看得懂但抓不到换包装的涨价），U24（2026-12-17）改回 `ml`
+    ——这次配了**显示口径**，库里存毫升、界面主显「$1.20/瓶」。
+    """
     return ingredient_service.create_food_item(
         name="Coca-Cola 355ml", name_zh="可乐", category_id=1,
-        specification="355ml x 24", base_unit="瓶",
+        specification="355ml x 24", base_unit="ml",
     )
 
 
-# --- U21 按件计量的商品（2026-12-07 用户反馈） -------------------------------
+# --- U24 按件买、按计量单位比价（2026-12-17 用户反馈） ---------------------
 #
-# 用户原话：「现在食材库里的食材不能用瓶、箱做单位，这个设计要改。如果遇到比如说
-# 可乐这种商品入账，肯定不能用 ml 来做计算」。
+# 这一组的来历要连起来看，它翻过两次：
 #
-# 下面四条是那句话的全部落点，按「这一条挡住的是哪种失败」排：买瓶、买箱、
-# 两种混着买、以及**不能因此放过去的那一条**。
+# - U21（2026-12-07）用户原话：「现在食材库里的食材不能用瓶、箱做单位，这个设计要
+#   改。如果遇到比如说可乐这种商品入账，肯定不能用 ml 来做计算」。于是计件单位
+#   被放开成合法的基础单位。
+# - U24（2026-12-17）用户原话：「填表允许填[袋]这种单位，但是食材的计算必须填基本
+#   单位，把[袋]作为食材的基本单位是有问题的」「如果填表填了箱（e.g. 可乐），
+#   这里必须让用户填 1 箱 = 多少[用户自选另一个单位，比如罐]，但是罐仍然不是可计算
+#   的单位，于是又要用户填 1 罐 = 多少 ml」。
+#
+# 两次要的是同一件事的两面：**存的时候要能比价，看的时候要是人话**。U24 的做法是
+# 把这两件事拆开——基础单位只能是计量单位，另外派生一个「平时怎么数」的显示单位。
+#
+# 下面按「这一条挡住的是哪种失败」排。
 
 
-def test_u21_a_bottle_item_prices_per_bottle(
+def test_u24_a_chain_prices_per_ml_and_displays_per_bottle(
     price_service: PriceService, purchase_service: PurchaseService, bottle_item
 ) -> None:
-    """买 24 瓶 $28.80 → $1.20/瓶。
+    """买 2 箱 $57.60，1 箱 24 瓶、1 瓶 355 毫升 → 存 $/ml，显示 $1.20/瓶。
 
-    ⚠️ 这一条之前的样子不是「算错」，是**这条食材建不出来**：基础单位只能填 ml，
-    于是老板得先自己算出一箱 8520 ml，而算出来之后看到的价格是 `$0.0034/ml`。
+    ⚠️ **这一条是 U24 的全部要点**。同一笔钱有两个说法，两个都要对：
+
+    - 入账口径 `$0.0034/ml`——能和别的饮料比，也能在供应商把一箱从 24 瓶改成
+      12 瓶时如实涨一倍。
+    - 显示口径 `$1.20/瓶`——人看得懂的那个数。
+
+    ⚠️ 显示价**不是**拿 `$0.0034/ml` 乘 355 得来的：那样会得到 $1.207，差 7 厘，
+    而且差在给人看的主数字上。理由见 `DisplayUnitView.price_per_display_unit()`。
     """
-    record(purchase_service, bottle_item, quantity="24", purchase_unit="瓶",
-           unit_price="1.20", line_amount="28.80")
-
-    report = price_service.price_history(bottle_item.id)
-
-    assert report.base_unit == "bottle"
-    row = report.items[0]
-    assert row.conversion.status == CONVERSION_AVAILABLE
-    assert row.conversion.base_quantity == Decimal("24.0000")
-    assert row.conversion.normalized_unit_price == Decimal("1.2000")
-
-
-def test_u21_a_case_purchase_prices_per_bottle_once_the_pack_spec_exists(
-    price_service: PriceService, purchase_service: PurchaseService, bottle_item
-) -> None:
-    """买 2 箱 $57.60，一箱 24 瓶 → $1.20/瓶。
-
-    ⚠️ **这是放开计件单位真正换来的东西**：「1 箱 = 24 瓶」以前**写不进箱规**
-    （内部单位必须是计量单位），所以可乐只能写成「1 箱 = 8520 ml」——一个纸面上
-    没有、要老板自己乘出来的数。现在这句话是他从箱子上读得出来的。
-    """
-    price_service.save_pack_spec(
+    price_service.save_pack_chain(
         food_item_id=bottle_item.id, purchase_unit="箱",
-        pack_size="24", pack_unit="瓶", spec_text="355ml x 24",
+        levels=[{"pack_size": "24", "pack_unit": "瓶"},
+                {"pack_size": "355", "pack_unit": "ml"}],
+        spec_text="355ml x 24",
     )
     record(purchase_service, bottle_item, quantity="2", purchase_unit="箱",
            unit_price="28.80", line_amount="57.60")
@@ -185,23 +186,116 @@ def test_u21_a_case_purchase_prices_per_bottle_once_the_pack_spec_exists(
     report = price_service.price_history(bottle_item.id)
     row = report.items[0]
 
+    assert report.base_unit == "ml"
     assert row.conversion.status == CONVERSION_AVAILABLE
-    assert row.conversion.base_quantity == Decimal("48.0000")
-    assert row.conversion.normalized_unit_price == Decimal("1.2000")
+    # 2 箱 × 24 瓶 × 355 ml = 17040 ml
+    assert row.conversion.base_quantity == Decimal("17040.0000")
+    assert row.conversion.normalized_unit_price == Decimal("0.0034")
+
+    # 显示单位是从链子最内层那一级派生出来的：1 瓶 = 355 毫升。
+    assert report.display_unit is not None
+    assert report.display_unit.unit == "bottle"
+    assert report.display_unit.label == "瓶"
+    assert report.display_unit.per_base == Decimal("355.0000")
+    assert "1 瓶 = 355 毫升" in report.display_unit.text
+
+    # ⚠️ 真值 $1.20，不是 $0.0034 × 355 = $1.207。
+    assert report.display_unit.price_per_display_unit(
+        Decimal("57.60"), row.conversion.base_quantity
+    ) == Decimal("1.2000")
 
 
-def test_u21_buying_by_the_case_and_by_the_bottle_lands_in_one_average(
+def test_u24_the_display_unit_is_the_innermost_level_not_the_case(
+    price_service: PriceService, purchase_service: PurchaseService, bottle_item
+) -> None:
+    """链子上「箱」也是计件单位，但显示单位取「瓶」——取最内层那一级。
+
+    ⚠️ 这一条挡的是把 U21 的毛病原样搬进显示层。取「箱」的话，供应商把一箱从
+    24 瓶改成 12 瓶时 `$/箱` 一动不动，人在界面上主看的那个数又看不见涨价了。
+    取「瓶」则会如实涨一倍。
+
+    另一个理由是稳定性：一箱装几瓶是供应商的包装方式（会变），一瓶 355 毫升是
+    这个商品是什么（基本不变）。显示单位跟着会变的那一头走，单位名就会跳动。
+    """
+    price_service.save_pack_chain(
+        food_item_id=bottle_item.id, purchase_unit="箱",
+        levels=[{"pack_size": "24", "pack_unit": "瓶"},
+                {"pack_size": "355", "pack_unit": "ml"}],
+    )
+    record(purchase_service, bottle_item, quantity="1", purchase_unit="箱",
+           unit_price="28.80", line_amount="28.80")
+
+    report = price_service.price_history(bottle_item.id)
+
+    assert report.display_unit is not None
+    assert report.display_unit.unit == "bottle"
+
+
+def test_u24_shrinking_the_case_shows_up_as_a_price_rise(
+    price_service: PriceService, purchase_service: PurchaseService, bottle_item
+) -> None:
+    """一箱从 24 瓶缩到 12 瓶、箱价不变 → 每瓶的价格如实翻倍。
+
+    ⚠️ **这一条是推翻 U21 的全部理由**，所以它必须是一条测试而不是一句注释。
+    U21 期间这条食材的基础单位是「箱」，两笔采购的 `$/箱` 都是 $28.80，
+    报表上一条平线——而钱实际上贵了一倍。
+
+    冻结语义在这里受力：改「1 箱 = 多少瓶」只影响**以后**的采购，第一笔仍然按
+    当时冻结的 24 瓶算。所以两笔并排看才看得出涨价。
+    """
+    price_service.save_pack_chain(
+        food_item_id=bottle_item.id, purchase_unit="箱",
+        levels=[{"pack_size": "24", "pack_unit": "瓶"},
+                {"pack_size": "355", "pack_unit": "ml"}],
+    )
+    record(purchase_service, bottle_item, quantity="1", purchase_unit="箱",
+           unit_price="28.80", line_amount="28.80",
+           purchase_date=date(2026, 1, 10))
+
+    # 供应商改了包装：同样一箱，现在只有 12 瓶，箱价一分没变。
+    price_service.save_pack_chain(
+        food_item_id=bottle_item.id, purchase_unit="箱",
+        levels=[{"pack_size": "12", "pack_unit": "瓶"},
+                {"pack_size": "355", "pack_unit": "ml"}],
+    )
+    record(purchase_service, bottle_item, quantity="1", purchase_unit="箱",
+           unit_price="28.80", line_amount="28.80",
+           purchase_date=date(2026, 2, 10))
+
+    report = price_service.price_history(bottle_item.id)
+    assert report.display_unit is not None
+    by_date = {
+        row.purchase.purchase_date: row.conversion for row in report.items
+    }
+
+    first = by_date[date(2026, 1, 10)]
+    second = by_date[date(2026, 2, 10)]
+    assert first.base_quantity == Decimal("8520.0000")   # 24 × 355
+    assert second.base_quantity == Decimal("4260.0000")  # 12 × 355
+
+    # 每瓶：$1.20 → $2.40。箱价一分没变，而这里如实翻倍。
+    assert report.display_unit.price_per_display_unit(
+        Decimal("28.80"), first.base_quantity
+    ) == Decimal("1.2000")
+    assert report.display_unit.price_per_display_unit(
+        Decimal("28.80"), second.base_quantity
+    ) == Decimal("2.4000")
+
+
+def test_u24_buying_by_the_case_and_by_the_bottle_lands_in_one_average(
     price_service: PriceService, purchase_service: PurchaseService, bottle_item
 ) -> None:
     """同一条食材上「2 箱」与「24 瓶」要进同一个均价。
 
     ⚠️ 这一条挡的是最贵的那种失败：两种买法各自都算得出价格，但落在**不同的
     单位**上，于是均价是两个不可比的数平均出来的——不报错，而且看起来完全正常。
-    48 瓶 × $1.20 + 24 瓶 × $1.50 = $93.60 / 72 瓶 = $1.30/瓶。
+
+    48 瓶 × $1.20 + 24 瓶 × $1.50 = $93.60，共 72 瓶 = 25560 ml → $1.30/瓶。
     """
-    price_service.save_pack_spec(
+    price_service.save_pack_chain(
         food_item_id=bottle_item.id, purchase_unit="箱",
-        pack_size="24", pack_unit="瓶",
+        levels=[{"pack_size": "24", "pack_unit": "瓶"},
+                {"pack_size": "355", "pack_unit": "ml"}],
     )
     record(purchase_service, bottle_item, quantity="2", purchase_unit="箱",
            unit_price="28.80", line_amount="57.60")
@@ -211,46 +305,41 @@ def test_u21_buying_by_the_case_and_by_the_bottle_lands_in_one_average(
     report = price_service.monthly_prices(bottle_item.id, months=1)
     current = report.comparison.current
 
-    assert report.base_unit == "bottle"
+    assert report.base_unit == "ml"
     assert current.purchase_count == 2
-    assert current.total_base_quantity == Decimal("72.0000")
-    assert current.weighted_average_unit_price == Decimal("1.3000")
+    assert current.total_base_quantity == Decimal("25560.0000")  # 72 × 355
+
+    assert report.display_unit is not None
+    assert report.display_unit.price_per_display_unit(
+        current.total_amount, current.total_base_quantity
+    ) == Decimal("1.3000")
 
 
-def test_u21_a_case_base_unit_prices_per_case_and_says_what_it_cannot_see(
-    price_service: PriceService,
-    purchase_service: PurchaseService,
-    ingredient_service: IngredientService,
+def test_u24_without_any_pack_spec_there_is_no_display_unit(
+    price_service: PriceService, purchase_service: PurchaseService, food_item
 ) -> None:
-    """基础单位就是「箱」时按箱比价，**而且响应里说明看不见什么**。
+    """没有可派生的规格时 `display_unit` 是 `None`，界面就只显示基础单位。
 
-    ⚠️ 这一条是放开计件单位的**代价**，不是它的好处。按箱比价的食材，供应商把
-    一箱从 24 瓶改成 12 瓶时 `$/箱` 看起来一点没涨——而那正是这个应用唯一要抓的
-    事。所以它跟着同一个响应一起说出来，口径与本模块第 3、7 条一致：不可比的
-    东西不静默混算，**数出来摆在同一个响应里**。
+    ⚠️ 这里**不能兜底成基础单位自己**（「1 磅 = 1 磅」）：那会让界面以为有个显示
+    单位要印，于是同一个数被印两遍。按磅买的肉本来就没有这个问题——`$6.00/磅`
+    已经是人话了。
     """
-    item = ingredient_service.create_food_item(
-        name="Sprite Case", name_zh="雪碧整箱", category_id=1, base_unit="箱"
-    )
-    record(purchase_service, item, quantity="20", purchase_unit="箱",
-           unit_price="26.00", line_amount="520.00")
+    record(purchase_service, food_item, quantity="10", unit_price="6.00",
+           line_amount="60.00")
 
-    report = price_service.price_history(item.id)
+    report = price_service.price_history(food_item.id)
 
-    assert report.base_unit == "case"
-    assert report.items[0].conversion.status == CONVERSION_AVAILABLE
-    assert report.items[0].conversion.normalized_unit_price == Decimal("26.0000")
-    assert any("装多少没有登记" in note for note in report.notes)
+    assert report.display_unit is None
 
 
-def test_u21_a_pack_spec_cannot_define_a_unit_in_terms_of_itself(
+def test_u24_a_pack_spec_cannot_define_a_unit_in_terms_of_itself(
     price_service: PriceService, bottle_item
 ) -> None:
-    """「1 箱 = 6 箱」仍然拦住——放开的是计件单位，不是循环定义。
+    """「1 箱 = 6 箱」仍然拦住——放开的是跨计件单位，不是循环定义。
 
     ⚠️ 这条防护原先靠「内部单位不能是包装单位」实现，那道闸门同时挡掉了
     「1 箱 = 24 瓶」。现在按**同一个 token**拦，拦得准确得多：它只挡真正算不出
-    任何东西的那一种。
+    任何东西的那一种。U24 没有碰这一半。
     """
     with pytest.raises(ValidationError) as caught:
         price_service.save_pack_spec(
@@ -259,6 +348,42 @@ def test_u21_a_pack_spec_cannot_define_a_unit_in_terms_of_itself(
         )
 
     assert caught.value.details["field"] == "pack_unit"
+
+
+def test_u24_a_legacy_countable_base_unit_still_prices_but_says_it_is_void(
+    price_service: PriceService,
+    purchase_service: PurchaseService,
+    ingredient_service: IngredientService,
+    migrated_database,
+) -> None:
+    """U21 期间建下的旧食材：价格照出，但响应里说明这个口径已经作废。
+
+    ⚠️ 这一条守的是**不能靠「新数据建不出来」就当旧数据不存在**。库里确实有 15 条
+    这样的食材（用户自己的测试库，2026-12-17 清点），在人重新设一遍之前统计照样要
+    出——但必须把话说死，不能让它看起来和别的食材一样可信。
+
+    ⚠️ 建这条食材得绕过 `normalize_base_unit()`（它现在就是拦这个的），所以这里
+    直接写库。这不是在测后门，是在模拟**迁移前就已经躺在库里的那一行**。
+    """
+    item = ingredient_service.create_food_item(
+        name="Sprite Case", name_zh="雪碧整箱", category_id=1, base_unit="ml"
+    )
+    with migrated_database.unit_of_work() as session:
+        from src.models import FoodItem
+
+        session.get(FoodItem, item.id).base_unit = "case"
+
+    record(purchase_service, item, quantity="20", purchase_unit="箱",
+           unit_price="26.00", line_amount="520.00")
+
+    report = price_service.price_history(item.id)
+
+    assert report.base_unit == "case"
+    assert report.items[0].conversion.status == CONVERSION_AVAILABLE
+    assert report.items[0].conversion.normalized_unit_price == Decimal("26.0000")
+    assert any("已经作废" in note for note in report.notes)
+    # 旧食材没有「1 箱 = 多少箱」这种规格，所以没有显示单位可派生。
+    assert report.display_unit is None
 
 
 # --- 09.10 验收算例 ---------------------------------------------------------
@@ -398,7 +523,11 @@ def test_unknown_packaging_does_not_enter_standardized_comparison(
     assert "包装规格" in (conversion.reason or "")
     assert page.convertible_count == 0
     assert page.excluded.pending_pack_spec == 1
-    assert any("采购单位" in note for note in page.notes)
+    # ⚠️ 这句话 2026-12-17 改过措辞。原来写的是「请检查这些记录的采购单位」——
+    # 那是指错了路：单位本身没问题（`CS` 认得出来是箱），缺的是「一箱里装多少」。
+    # 照原话去检查单位的人会把单位改来改去，而那一格怎么改都不对。
+    assert any("装多少" in note for note in page.notes)
+    assert any("更正本笔包装规格" in note for note in page.notes)
 
 
 def test_pending_lines_never_reach_the_statistics(

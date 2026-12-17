@@ -3,6 +3,8 @@ import { computed, ref, watch } from 'vue'
 import { errorMessage, getAlertSettings, getPriceAlerts, putAlertSettings } from '../../shared/api'
 import type { AlertSettings, PriceAlerts, PricePeriod } from '../../shared/api'
 import { exclusionMessages } from './priceCopy'
+import { loadUnitCatalog, unitPriceText } from '../ingredients/unitCatalog'
+import type { DisplayUnit, PriceUnits } from '../../shared/api'
 
 const emit = defineEmits<{ select: [id: number] }>()
 const settings = ref<AlertSettings | null>(null)
@@ -13,6 +15,25 @@ const temporaryThreshold = ref('')
 const period = ref<'week' | 'month'>('week')
 const loading = ref(false)
 const saving = ref(false)
+/** 单位目录。读不到不拦住这一页——涨幅本身是对的，顶多单位名字退回成 token。 */
+const unitCatalog = ref<PriceUnits | null>(null)
+void loadUnitCatalog().then(catalog => { unitCatalog.value = catalog }).catch(() => {})
+
+/**
+ * 「$1.20/瓶（$0.0034/毫升）」——主显人话单位，副显可比单位（U24，2026-12-17）。
+ *
+ * ⚠️ 这一页原先直接印 `{{ price }}/{{ base_unit }}`：既没有币种符号，单位也是
+ * `ml` 这种库里的写法。
+ */
+function priceText(
+  base: string | null, display: string | null, baseUnit: string,
+  displayUnit: DisplayUnit | null, code: string,
+): string {
+  const symbol = code === 'USD' ? '$' : code === 'CNY' ? '¥' : `${code} `
+  return unitPriceText(unitCatalog.value, {
+    base, baseUnit, display, displayUnit, currencySymbol: symbol,
+  }) || '—'
+}
 const errorText = ref('')
 const resultText = ref('')
 let sequence = 0
@@ -104,7 +125,7 @@ void load()
         <text v-if="report.alerts.length === 0">没有达到提醒涨幅的采购价格上涨。</text>
         <button v-for="row in report.alerts" :key="`${row.food_item.id}-${row.currency}`" class="alert-row" @click="emit('select', row.food_item.id)">
           <text class="section-title">{{ row.food_item.name_zh || row.food_item.name }} · {{ row.currency }} · 上涨 {{ row.comparison.change_percent }}%</text>
-          <text>{{ period === 'week' ? '本周' : '本月' }} {{ row.comparison.current.weighted_average_unit_price }}/{{ row.base_unit }}；{{ period === 'week' ? '上周同期' : '上月同期' }} {{ row.comparison.base.weighted_average_unit_price }}/{{ row.base_unit }}</text>
+          <text>{{ period === 'week' ? '本周' : '本月' }} {{ priceText(row.comparison.current.weighted_average_unit_price, row.comparison.current.weighted_average_unit_price_in_display_unit, row.base_unit, row.display_unit, row.currency) }}；{{ period === 'week' ? '上周同期' : '上月同期' }} {{ priceText(row.comparison.base.weighted_average_unit_price, row.comparison.base.weighted_average_unit_price_in_display_unit, row.base_unit, row.display_unit, row.currency) }}</text>
         </button>
       </view>
       <view v-if="skippedRows.length" class="skipped"><text class="section-title">暂时无法比较</text><text v-for="[reason, count] in skippedRows" :key="reason">{{ statusLabels[reason] || '暂无足够的采购记录' }}：{{ count }} 项</text></view>

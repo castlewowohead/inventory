@@ -42,8 +42,10 @@ import { computed, nextTick, onUnmounted, ref, watch } from 'vue'
 import {
   ApiError, deleteInvoiceLine, errorMessage,
   getInvoice, unconfirmInvoiceLine, updateInvoiceLine, userMessage,
-  type Invoice, type InvoiceLine
+  type Invoice, type InvoiceLine, type PriceUnits
 } from '../../shared/api'
+import UnitPicker from '../ingredients/UnitPicker.vue'
+import { isCatalogUnit, loadUnitCatalog, resetUnitCatalog, unitLabel } from '../ingredients/unitCatalog'
 import { registerLeaveGuard } from '../../shared/platform/leaveGuard'
 import { suggestedValue } from './evidence'
 import DateFieldInput from './DateFieldInput.vue'
@@ -242,6 +244,63 @@ function derivedPrice(name: DraftField): string | null {
 
 /** 这一格还有没有待人点头的候选——两种来源算一种事。 */
 const hasCandidate = (name: DraftField) => Boolean(suggestion(name) || derivedPrice(name))
+
+/**
+ * 采购单位：**从单位目录里选，不再自由填写**（2026-12-17 用户拍板，第 7 次网页端 UX）。
+ *
+ * ⚠️ **改之前**这一格是个自由输入框，placeholder 写着「例如：lb」。原件写 `pacs`
+ * 的那种行照样存得下去、也照样入得了库，错要等到价格那一页才说一句「采购单位
+ * 'pacs' 既不是计量单位也不是包装单位，无法换算」——**错在填表那一刻，提示在几步
+ * 之后的另一页**。
+ *
+ * ⚠️ **原文不丢**：`purchase_unit` 这一列照旧存人确认的值，而原件读出来的那个写法
+ * 在 `raw_fields` 里，界面把它原样印在这一格旁边（`UnitPicker` 的 `rawText`）。
+ * 系统**不替人对应**：目录里对得上的预先选上并注明「原件写的是『CS』」，对不上的
+ * 一个都不选，由人挑。
+ */
+const unitCatalog = ref<PriceUnits | null>(null)
+const unitsLoading = ref(true)
+const unitsError = ref('')
+async function loadUnits() {
+  unitsLoading.value = true
+  unitsError.value = ''
+  try {
+    unitCatalog.value = await loadUnitCatalog()
+  } catch (reason) {
+    unitsError.value = errorMessage(reason)
+  } finally {
+    unitsLoading.value = false
+  }
+}
+void loadUnits()
+function retryUnits() { resetUnitCatalog(); unitCatalog.value = null; void loadUnits() }
+
+/**
+ * 网格上该高亮哪一个。
+ *
+ * 草稿里存的可能仍是原件原文（`CS`），那不是目录 token，直接拿去比对一个都不会亮。
+ * 所以：草稿已经是目录里的写法就用它；还是原文就用服务端归一出来的 token
+ * （`purchase_unit_token`，`lbs.` 这类带标点的写法前端自己认不出来）。
+ */
+const chosenUnit = computed(() => {
+  const value = draft.value.purchase_unit.trim()
+  if (isCatalogUnit(unitCatalog.value, value)) return value
+  if (value === (props.line.purchase_unit ?? '').trim()) return props.line.purchase_unit_token
+  return null
+})
+const chosenUnitLabel = computed(() => unitLabel(unitCatalog.value, chosenUnit.value))
+/** 原件读出来的那个写法：优先用识别候选，没有就用这一行现在存着的原文。 */
+const unitRawText = computed(() => suggestion('purchase_unit') || props.line.purchase_unit || '')
+
+function chooseUnit(unit: string) {
+  if (readOnly.value || actionBusy.value) return
+  draft.value.purchase_unit = unit
+  // 点了一个格子就是「这一项我核对过了」，和别的格子上点「此数据正确」同一件事。
+  dismissed.value = new Set([...dismissed.value, 'purchase_unit' as DraftField])
+  activeCandidate.value = candidateFields.find(hasCandidate) ?? null
+  // ⚠️ 这一下**不经过输入框**（这一格已经没有输入框了），所以必须自己存一次。
+  saveCell()
+}
 
 /**
  * 「此数据正确」：把算出来的单价落进草稿。
@@ -755,16 +814,20 @@ watch(() => props.line.id, () => {
           </text>
           <text v-if="fieldErrors[name]" class="error-text" role="alert">{{ fieldErrors[name] }}</text>
         </view>
-        <view class="field">
-          <view class="field-label-row"><text class="field-label">{{ FIELD_LABEL.purchase_unit }}</text><text v-if="suggestion('purchase_unit')" class="ai-badge">AI 识别 · 待核对</text></view>
-        <input v-model="draft.purchase_unit" class="ui-input" :disabled="readOnly || actionBusy"
-            :focus="focusField === 'purchase_unit'" @focus="activeCandidate = 'purchase_unit'" @blur="saveCell()" @confirm="focusNextField('purchase_unit')"
-            :aria-label="FIELD_LABEL.purchase_unit" placeholder="例如：lb" />
-          <text v-if="suggestion('purchase_unit')" class="suggestion-chip">系统建议：{{ suggestion('purchase_unit') }}</text>
-          <view v-if="suggestion('purchase_unit') && activeCandidate === 'purchase_unit'" class="ai-review">
-            <text>请对照原件核对</text>
-            <view class="ai-actions"><button class="accept" @click="acceptSuggestion('purchase_unit')">此数据正确</button><button class="edit" @click="editSuggestion('purchase_unit')">修改</button></view>
-          </view>
+        <!--
+          ⚠️ 2026-12-17（第 7 次）：自由输入框换成单位目录（`UnitPicker.vue`）。
+          这一格没有「此数据正确 / 修改」那一对按钮——**点中一个格子本身就是确认**，
+          也没有输入框可以「修改」。别的格子上那一对按钮一个没动（它是 2026-11-17
+          的带日期决定，要改先问用户）。
+        -->
+        <view class="field unit-field">
+          <view class="field-label-row"><text class="field-label">{{ FIELD_LABEL.purchase_unit }}</text><text v-if="suggestion('purchase_unit') && !chosenUnit" class="ai-badge">AI 识别 · 待核对</text></view>
+          <UnitPicker :model-value="chosenUnit" :catalog="unitCatalog" :label="FIELD_LABEL.purchase_unit"
+            :raw-text="unitRawText" :raw-token="line.purchase_unit_token"
+            :disabled="readOnly || actionBusy" :loading="unitsLoading" :failure="unitsError || null"
+            @update:model-value="chooseUnit" @retry="retryUnits" />
+          <text v-if="chosenUnit" class="unit-chosen" role="status">这一行按「{{ chosenUnitLabel }}」记。</text>
+          <text v-else class="unit-todo" role="status">还没挑单位，这一行入不了库。</text>
           <text v-for="(issue, index) in issues.get('purchase_unit') ?? []" :key="index" class="issue-text">{{ userMessage(issue.message || '请核对采购单位。') }}</text>
           <text v-if="fieldErrors.purchase_unit" class="error-text" role="alert">{{ fieldErrors.purchase_unit }}</text>
         </view>
@@ -924,6 +987,10 @@ watch(() => props.line.id, () => {
 .save-failure { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; }
 .undo-edit { align-self: flex-start; }
 .error-text { color: var(--error); font-size: 14px; line-height: 1.5; }
+/* 采购单位那一格 2026-12-17 从输入框换成单位网格，占两列。 */
+.unit-field { grid-column: 1 / -1; }
+.unit-chosen { color: #176b4d; font-size: 15px; font-weight: 650; }
+.unit-todo { color: #704007; font-size: 15px; font-weight: 650; }
 .small { font-size: 14px; line-height: 1.5; }
 .picker-text { display: flex; align-items: center; }
 .override-toggle { align-self: flex-start; padding-left: 0; text-align: left; }

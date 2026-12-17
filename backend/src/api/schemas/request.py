@@ -85,8 +85,8 @@ def book_body(request: Request) -> tuple[bool, dict[int, dict[str, Any]]]:
         if not isinstance(key, str) or not key.isdecimal() or not isinstance(decision, dict):
             raise ValidationError("包装规格的行号或选择格式无效。", details={"field": "pack_specs"})
         reject_unknown_fields(decision, (
-            "mode", "purchase_unit", "pack_size", "pack_unit", "spec_text", "remember",
-            "change_kind", "reason",
+            "mode", "purchase_unit", "pack_size", "pack_unit", "levels", "spec_text",
+            "remember", "change_kind", "reason",
         ))
         decisions[int(key)] = decision
     return accept, decisions

@@ -167,7 +167,7 @@ from src.repositories.invoicing.invoices import InvoiceRepository
 from src.repositories.intake.reviews import IntakeReviewRepository
 from src.repositories.purchasing.purchases import PurchaseRepository
 from src.services.catalog.ingredients import (
-    BASE_UNITS,
+    FOOD_ITEM_BASE_UNITS,
     UNCATEGORIZED_NAME_NORMALIZED,
     IngredientService,
     normalize_name,
@@ -706,9 +706,21 @@ class ExtractionService:
             if uncategorized is None:
                 uncategorized = self._uncategorized_id(categories)
             guessed = self._guess_category_id(categories, keywords, uncategorized)
-            if unit_token not in BASE_UNITS:
-                # 单位定不出来就**不建**：建出来的那条食材的基础单位只能是编的，
-                # 而它会一直被用来算标准化价格。改成把表单预填好，让老板点一下。
+            if unit_token not in FOOD_ITEM_BASE_UNITS:
+                # 单位当不了基础单位就**不建**：建出来的那条食材的基础单位只能是
+                # 编的，而它会一直被用来算标准化价格。改成把表单预填好，让老板点
+                # 一下。
+                #
+                # ⚠️ **判据是 `FOOD_ITEM_BASE_UNITS` 而不是 `BASE_UNITS`**
+                # （U24，2026-12-17）。差别就是那九个计件单位：单据上写「20 箱」
+                # 时，U21 期间会照纸面建一条 `base_unit = case` 的食材，现在走这个
+                # 分支。这一条必须跟着 `normalize_base_unit()` 一起改——两边不一致
+                # 的后果是自动建食材那一步抛 `ValidationError`，而它在整单识别的
+                # 中途，等于一行坏单位毁掉整张单据的识别。
+                #
+                # `unit_token` 一并带出去：界面要说「填表的时候，写的是按「袋」记」，
+                # 而 `unit_raw` 里可能是 `BAG` / `bags` / `袋`。归一在这里做过一次，
+                # 不该让界面再做第二次（同 `units_catalog` 的 `aliases` 那条）。
                 draft.review["food_item_match"] = {
                     "reason": "needs_base_unit",
                     "keyword": keywords.name or keywords.name_zh,
@@ -716,6 +728,7 @@ class ExtractionService:
                     "suggested_name_zh": keywords.name_zh,
                     "suggested_category_id": guessed,
                     "unit_raw": draft.values.get("purchase_unit"),
+                    "unit_token": unit_token or None,
                 }
                 continue
 

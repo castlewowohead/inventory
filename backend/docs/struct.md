@@ -410,7 +410,33 @@ intake`，再加一个不属于任何 feature 的 `request.py`（请求体、必
   总额就会在某次口径调整之后**慢慢对不上**——而「两张报表差 94 块」是最难查的那类问题。
   ⚠️ 两张表都**不出系统里没有的数**：E04 不出科目号，E03 不出营业额与两列占比。
 - **`services/catalog/units.py` 只做换算，不做业务判断**：它回答「这两个单位能不能换、换过去是多少」；哪条箱规适用于哪一行、换不出来的行怎么呈现属于 `services/purchasing/prices.py`。包装单位（case / pack / can / cup…）**不在**换算表里——「一箱等于多少」是人确认过一次的事实（`pack_specs` 表），不是单位体系能回答的问题。
-- **「不是计量单位」与「不能当基础单位」是两件事**（2026-12-07，U21，用户反馈）：
+- ⛔ **U21 已被 U24 推翻（2026-12-17）：计件单位不能当 `base_unit`。**
+  下面整条 U21 的记录保留，因为 U24 不是把它回滚回 U21 之前——它接住了 U21 当时指出的
+  那三件真问题，只是换了别的办法。读下面那条时，把「计件单位可以当基础单位」这一句
+  换成「计件单位只能当采购单位和 `pack_specs` 的内部单位」。
+  - 为什么收回：**按箱存抓不到换包装的涨价**。供应商把一箱从 24 瓶改成 12 瓶、箱价一分不动，
+    `$/箱` 在报表上是一条平线——而那恰恰是这个应用唯一要抓的东西。U21 的 `notes` 那句
+    「供应商改了包装规格的话每箱的价格看起来不会变」已经把这件事写下来了，只是当时
+    当成可接受的代价。
+  - U21 的三条理由各自被接住：数字看不懂 → `display_unit`（存毫升、主显 `$0.79/瓶`）；
+    要自己算 24×355 → 多级包装链；要补完箱规才看得到第一个价格 → 还是立刻算得出，
+    只是链子要一路填到计量单位。
+  - 白名单从此分两张：`BASE_UNITS`（含计件单位，管采购单位与 `pack_specs` 内部单位）
+    与 `FOOD_ITEM_BASE_UNITS`（= `MEASUREMENT_BASE_UNITS` + `each` / `dozen`，只管
+    `food_items.base_unit`）。⚠️ **`each` / `dozen` 留在里面**（用户同一天确认）：
+    一个「个」永远是一个，而一「箱」有大有小。
+  - ⚠️ U21 那条「放开它顺手删掉了一个开关」仍然成立：`normalize_base_unit()` 还是唯一
+    那道闸门，U24 只是把它的白名单换窄了。接口上的 `use_purchase_unit_as_base` 也还在，
+    但它遇到计件单位现在直接报错，不替人猜。
+  - ⚠️ `UNIT_LABELS` / `UNIT_SYMBOLS` / `unit_label()` **因此搬进了 `ingredients.py`**：
+    `normalize_base_unit()` 的报错要说「价格不能按「袋」算」而不是「bag」，而 `units.py`
+    反过来 import `ingredients.py` 会成环。这不是新破例，是把词表放回它唯一的那个家
+    ——和上一条 `PACKAGING_UNIT_SYNONYMS` 搬家同一个理由。`units.py` re-export 一份。
+  - ⚠️ 旧数据**不自动改**（用户拍板：「只清基础单位，食材和采购都留着」）：
+    `base_unit` 是 NOT NULL 列，置空要先改表。清单跑
+    `backend/scripts/audit_countable_base_units.py`（只读）。
+
+- **「不是计量单位」与「不能当基础单位」是两件事**（2026-12-07，U21，用户反馈，**已被 U24 推翻**）：
   食材的 `base_unit` 白名单分两段——**计量单位**（`MEASUREMENT_BASE_UNITS`，有系数、
   同量纲互转）与**计件单位**（`COUNTABLE_PACKAGE_UNITS`：bottle / can / jar / cup /
   bag / box / carton / case / pack，即瓶 / 罐 / 杯 / 袋 / 箱 / 包；从

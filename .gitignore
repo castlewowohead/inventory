@@ -21,3 +21,7 @@
 
 # dev server stderr logs
 /frontend/dev-server.log.err
+
+# deep-research scratch (notes + generated reports, not part of the product)
+/research_notes/
+/reports/

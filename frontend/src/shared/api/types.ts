@@ -199,6 +199,17 @@ export interface FoodItemRef {
 }
 
 export interface FoodItem extends FoodItemRef {
+  /**
+   * 「平时怎么数」（U24，2026-12-17）。
+   *
+   * ⚠️ **只有单条详情（`GET /api/food-items/{id}`）会填**，列表里一律是 `null`：
+   * 派生它要查一次 `pack_specs`，列表上逐行查就是 N 次查询，而食材库那张表上本来
+   * 也不显示价格。两种响应的**键一样**，所以前端不用分两种类型。
+   *
+   * ⚠️ 这个字段在 `FoodItem` 上而不是 `FoodItemRef` 上：采购记录里内嵌的那个食材
+   * （`food_item_ref_payload`）**没有这个键**，放上去就是让类型说谎。
+   */
+  display_unit: DisplayUnit | null
   created_at: string
   updated_at: string
 }
@@ -298,6 +309,15 @@ export interface InvoiceLine {
   description: string | null
   quantity: DecimalText
   purchase_unit: string | null
+  /**
+   * 采购单位原文归一到单位目录的 token（`CS` → `case`、`lbs.` → `lb`），认不出是
+   * `null`（2026-12-17，第 7 次网页端 UX）。
+   *
+   * ⚠️ **不要在前端拿 `aliases` 自己认一遍**：`lbs.` 这种带标点的写法在别名表里
+   * 没有，归一逻辑（`normalize_purchase_unit`）只有一个 owner。认不出时
+   * `missing_fields` 里也会出现 `purchase_unit`，这一行就不算填完。
+   */
+  purchase_unit_token: string | null
   unit_price: DecimalText
   line_amount: DecimalText
   purchase_date: string | null
@@ -584,8 +604,8 @@ export interface PriceUnits {
   volume_system: string
   /**
    * `label` 是分组的中文显示名，`aliases` 是原件上可能出现的写法（`箱` / `CS` →
-   * `case`）。两者都由服务端给（U21）：这一格在食材库表单与入库前那一页上各有
-   * 一个，前端各翻译一份、各认一遍中文写法的后果是同一个单位在两页上表现不同。
+   * `case`）。两者都由服务端给：这一格在四个地方各有一个，前端各翻译一份、
+   * 各认一遍中文写法的后果是同一个单位在几页上表现不同。
    *
    * ⚠️ `per_reference_unit` 对**计件单位是 null**：一瓶等于多少不是单位体系能
    * 回答的问题，摆一个 1 在那里会让人读成「1 瓶 = 1 个」。
@@ -593,10 +613,56 @@ export interface PriceUnits {
   dimensions: Array<{
     name: string
     label: string
-    units: Array<{ unit: string; label: string; per_reference_unit: string | null; aliases: string[] }>
+    units: Array<{
+      unit: string
+      label: string
+      /**
+       * 国际符号（`kg`、`fl oz`），**只有重量和体积有**；`each` / `dozen` 和计件
+       * 单位是 `null`（用户 2026-12-17 第 1 条：「把单位标在中文旁边，比如千克（kg）」）。
+       *
+       * ⚠️ 「个 (ea)」「箱 (CS)」这种缩写是行业黑话，写出来只会让人以为那是另一个
+       * 单位。加符号的理由是帮人把界面上的中文和**原件上印的英文**对上，对不上的
+       * 就别加——这条判断在服务端做，前端不要自己补。
+       */
+      symbol: string | null
+      /** 拼好的「千克 (kg)」。用这个，别自己拼——四处拼法会不一致。 */
+      display_label: string
+      /**
+       * 这个单位能不能当食材的「价格按什么单位算」（U24，2026-12-17）。
+       * 计件单位一律 `false`。
+       *
+       * ⚠️ **判这个要看这个字段，不要看 `name` 是不是 `package:` 开头**：
+       * 那等于把业务规则抄一份到界面上，下次放开某个单位时两边会不一致。
+       */
+      can_be_base_unit: boolean
+      per_reference_unit: string | null
+      aliases: string[]
+    }>
   }>
   packaging_units: string[]
   rules: string[]
+}
+
+/**
+ * 「平时怎么数」——给人看的那个单位（U24，2026-12-17）。
+ *
+ * 库里存的是能比价的基础单位（毫升 / 克 / 个），但界面主显「$0.58/罐」，
+ * 毫升降成副显的小灰字。`per_base` 是「1 罐 = 355 毫升」里的 355。
+ *
+ * ⚠️ **不要拿 `per_base` 去乘价格**。每一处价格旁边已经附了算好的
+ * `*_in_display_unit`；自己乘会和后端的舍入差一分钱——实测 `$0.0034/ml × 355`
+ * 得到 `$1.207`，而真值是 `$1.20`。
+ *
+ * 没有可派生的包装规格时整块是 `null`，界面就只显示基础单位（按磅买的肉本来就
+ * 不需要这一层，`$6.00/磅` 已经是人话了）。
+ */
+export interface DisplayUnit {
+  unit: string
+  label: string
+  base_unit: string
+  per_base: string
+  /** 拼好的「1 罐 = 355 毫升」。 */
+  text: string
 }
 
 export interface PackSpec {
@@ -614,11 +680,22 @@ export interface PackSpec {
   updated_at: string
 }
 
+/** 包装链上的一级：「1 个上一级 = `pack_size` 个 `pack_unit`」。 */
+export interface PackLevel {
+  pack_size: string
+  pack_unit: string
+}
+
 export interface PackDecision {
   mode: 'confirmed' | 'unknown' | 'existing'
   purchase_unit: string
+  /**
+   * ⚠️ `pack_size` / `pack_unit` 与 `levels` **二选一，不能一起送**（后端会 400）。
+   * 新界面一律送 `levels`（哪怕只有一级）：乘法在服务端做，前端不做乘除。
+   */
   pack_size?: string
   pack_unit?: string
+  levels?: PackLevel[]
   spec_text?: string | null
   remember?: boolean
   change_kind?: 'product_change' | 'correction'
@@ -626,11 +703,35 @@ export interface PackDecision {
   source_name?: string | null
 }
 
+/**
+ * 一条填到一半的包装链折出来的结果（`POST /api/prices/pack-chain/preview`）。
+ *
+ * ⚠️ 换不出来时是 **200 + `ok:false`**，不是错误：人正一格一格地填，填到一半当然
+ * 还换不出来。`needs_more_levels` 为真表示链子停在一个计件单位上，界面该把
+ * 「再加一级」摆出来。
+ */
+export interface PackChainPreview {
+  ok: boolean
+  text: string | null
+  pack_size: string | null
+  pack_unit: string | null
+  pack_unit_label?: string
+  reason: string | null
+  needs_more_levels: boolean
+  max_levels: number
+}
+
 export interface PackSpecContext {
   purchase_unit: string | null
   base_unit: string | null
   is_packaging: boolean
   existing: { id: number; pack_size: string; pack_unit: string; spec_text: string | null; source_name: string | null } | null
+  /**
+   * 以前记过的那条链，一级一条，供界面预填（2026-12-17）。没记过就是空数组。
+   * ⚠️ 只是预填：算价格用的是冻结在每一笔采购上的那个乘积。
+   */
+  existing_levels: PackLevel[]
+  max_levels: number
   candidate: { pack_size: string; pack_unit: string; spec_text: string } | null
   needs_confirmation: boolean
   change_suspected: boolean
@@ -639,6 +740,7 @@ export interface PackSpecContext {
 export interface PriceHistory {
   food_item: FoodItemRef
   base_unit: string
+  display_unit: DisplayUnit | null
   currency: string | null
   items: Array<{
     purchase: Purchase
@@ -647,6 +749,8 @@ export interface PriceHistory {
       base_unit: string
       base_quantity: string | null
       normalized_unit_price: string | null
+      /** 同一笔钱按「平时怎么数」那个单位算一遍。`display_unit` 为 null 时也是 null。 */
+      normalized_unit_price_in_display_unit: string | null
       pack_spec: PackSpec | null
       pack_spec_match: string | null
       reason: string | null
@@ -688,6 +792,7 @@ export interface PricePeriod {
 export interface PricePeriodStats {
   period: PricePeriod
   weighted_average_unit_price: string | null
+  weighted_average_unit_price_in_display_unit: string | null
   total_amount: string
   total_base_quantity: string
   purchase_count: number
@@ -702,6 +807,11 @@ export interface PriceComparison {
   current: PricePeriodStats
   base: PricePeriodStats
   change_amount: string | null
+  /**
+   * 差额按「平时怎么数」那个单位算。
+   * ⚠️ 涨跌**幅**（`change_percent`）不换单位：比例换算前后是同一个数。
+   */
+  change_amount_in_display_unit: string | null
   change_percent: string | null
 }
 
@@ -709,6 +819,7 @@ export interface MonthlyPrices {
   food_item: FoodItemRef
   currency: string
   base_unit: string
+  display_unit: DisplayUnit | null
   months: PricePeriodStats[]
   comparison: PriceComparison
   excluded: PriceExclusions
@@ -720,6 +831,7 @@ export interface WeeklyPrices {
   food_item: FoodItemRef
   currency: string
   base_unit: string
+  display_unit: DisplayUnit | null
   weeks: PricePeriodStats[]
   comparison: PriceComparison
   excluded: PriceExclusions
@@ -731,11 +843,13 @@ export interface SourcePrices {
   food_item: FoodItemRef
   currency: string
   base_unit: string
+  display_unit: DisplayUnit | null
   period: PricePeriod
   sources: Array<{
     source_name: string | null
     source_name_normalized: string | null
     weighted_average_unit_price: string
+    weighted_average_unit_price_in_display_unit: string | null
     total_amount: string
     total_base_quantity: string
     purchase_count: number
@@ -746,6 +860,7 @@ export interface SourcePrices {
   }>
   cheapest_source_normalized: string | null
   spread_amount: string | null
+  spread_amount_in_display_unit: string | null
   spread_percent: string | null
   excluded: PriceExclusions
   available_currencies: string[]
@@ -763,7 +878,13 @@ export interface PriceAlerts {
   threshold_percent: string
   current_period: PricePeriod
   base_period: PricePeriod
-  alerts: Array<{ food_item: FoodItemRef; currency: string; base_unit: string; comparison: PriceComparison }>
+  alerts: Array<{
+    food_item: FoodItemRef
+    currency: string
+    base_unit: string
+    display_unit: DisplayUnit | null
+    comparison: PriceComparison
+  }>
   compared_count: number
   skipped: Record<string, number>
   excluded: PriceExclusions

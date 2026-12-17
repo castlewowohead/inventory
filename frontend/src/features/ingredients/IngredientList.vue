@@ -4,9 +4,25 @@ import { ApiError, deleteFoodItem, errorMessage, getCategories, getFoodItem, get
 import type { Category, CategoryRef, FoodItem, MergePlan } from '../../shared/api'
 import IngredientForm from './IngredientForm.vue'
 import CategoryManager from './CategoryManager.vue'
+import PackSpecEditor from './PackSpecEditor.vue'
 import IngredientMerge from './IngredientMerge.vue'
+import { loadUnitCatalog, unitLabel } from './unitCatalog'
+import type { PriceUnits } from '../../shared/api'
 
 const emit = defineEmits<{ openPrices: [] }>()
+
+/**
+ * 这一列**写中文，不写 token**（2026-12-17，第 7 次网页端 UX）。
+ *
+ * ⚠️ 改之前这张表直接印 `base_unit` 的原值：`lb`、`case`、`each`。那是数据库里的
+ * 写法，不是员工的说法（`PRODUCT.md` 产品原则 3「说大白话」，界面上不出现系统内部
+ * 用语）。同一张目录在表单那边早就有中文名了（`UNIT_LABELS`，服务端给），这一列
+ * 只是没去查它。读不到目录时退回原值——有总比空着强。
+ */
+const unitCatalog = ref<PriceUnits | null>(null)
+function unitText(token: string | null | undefined): string {
+  return unitLabel(unitCatalog.value, token) || (token ?? '')
+}
 
 const PAGE_SIZE = 20
 const categories = ref<Category[]>([])
@@ -233,6 +249,8 @@ function blockedDeleteMessage(error: ApiError): string {
 onMounted(() => {
   void loadCategories()
   void loadFirstPage()
+  // 读不到就保持原值，不拦住整张表：单位的中文名是锦上添花，列表本身要先出来。
+  void loadUnitCatalog().then(catalog => { unitCatalog.value = catalog }).catch(() => {})
 })
 onUnmounted(() => {
   disposed = true
@@ -256,7 +274,7 @@ onUnmounted(() => {
     <view class="filters ui-card">
       <view class="filter-field">
         <text class="filter-label">搜索食材</text>
-        <input class="ui-input" :value="keyword" placeholder="搜索英文名、中文名或规格" aria-label="搜索食材" @input="onKeywordInput" />
+        <input class="ui-input" :value="keyword" placeholder="搜索英文名、中文名或备注" aria-label="搜索食材" @input="onKeywordInput" />
       </view>
       <view class="filter-field category-field">
         <text class="filter-label">分类</text>
@@ -280,7 +298,7 @@ onUnmounted(() => {
     </view>
 
     <view class="ui-card list-card">
-      <view class="list-head"><text>食材名称</text><text>分类</text><text>基础单位</text></view>
+      <view class="list-head"><text>食材名称</text><text>分类</text><text>价格按什么单位算</text></view>
       <view v-if="listState === 'loading'" class="state-panel" role="status">正在读取食材…</view>
       <view v-else-if="listState === 'error'" class="state-panel error-state" role="alert">
         <text>食材读取失败：{{ listError }}</text>
@@ -292,10 +310,10 @@ onUnmounted(() => {
           <view class="name-cell">
             <text class="item-title">{{ item.name }}</text>
             <text v-if="item.name_zh" class="item-secondary">{{ item.name_zh }}</text>
-            <text v-if="item.specification" class="item-secondary">规格：{{ item.specification }}</text>
+            <text v-if="item.specification" class="item-secondary">备注：{{ item.specification }}</text>
           </view>
           <text class="cell-text"><text class="mobile-label">分类 · </text>{{ categoryDisplay(item.category) }}</text>
-          <text class="cell-text"><text class="mobile-label">基础单位 · </text>{{ item.base_unit }}</text>
+          <text class="cell-text"><text class="mobile-label">价格按什么单位算 · </text>{{ unitText(item.base_unit) }}</text>
         </button>
       </template>
     </view>
@@ -318,8 +336,20 @@ onUnmounted(() => {
           <text class="detail-name">{{ detail.name }}</text>
           <view><text class="detail-label">中文名</text><text>{{ detail.name_zh || '未填写' }}</text></view>
           <view><text class="detail-label">分类</text><text>{{ categoryDisplay(detail.category) }}</text></view>
-          <view><text class="detail-label">基础单位</text><text>{{ detail.base_unit }}</text></view>
-          <view><text class="detail-label">规格</text><text>{{ detail.specification || '未填写' }}</text></view>
+          <view><text class="detail-label">价格按什么单位算</text><text>{{ unitText(detail.base_unit) }}</text></view>
+          <!--
+            ⚠️ 「平时怎么数」（U24，2026-12-17）：库里按毫升存，人数的是罐。
+            这一行从包装规格里派生，没有规格时整行不出现——按磅买的肉不需要这一层。
+            只有**单条详情**带这个字段，列表里是 `null`（逐行派生就是 N 次查询）。
+          -->
+          <view v-if="detail.display_unit"><text class="detail-label">平时怎么数</text><text>{{ detail.display_unit.text }}</text></view>
+          <view><text class="detail-label">备注</text><text>{{ detail.specification || '未填写' }}</text></view>
+          <!--
+            ⚠️ 「改过去定下的规格」就在这儿，**不用退出去再找**（用户 2026-12-17 Q9：
+            「必须退出去，前往食材详情页改，太麻烦了」）。改完只影响以后的采购，
+            那句话印在保存按钮旁边。
+          -->
+          <PackSpecEditor :key="detail.id" :food-item-id="detail.id" :base-unit="detail.base_unit" />
           <view class="detail-actions">
             <button class="ui-button secondary" @click="openPanel('edit')">编辑食材</button>
             <button class="ui-button secondary" @click="openPanel('merge')">合并重复食材</button>

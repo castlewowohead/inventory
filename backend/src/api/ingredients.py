@@ -54,6 +54,11 @@ from src.factory import get_database
 from src.services.catalog.ingredients import DEFAULT_LIMIT, IngredientService
 from src.services.catalog.merging import MergeService
 from src.services.catalog.suggestions import DEFAULT_SUGGEST_LIMIT, SuggestionService
+# ⚠️ 本模块的路由只在**单条详情**上多拼一个 "display_unit"，所以这里要跨包取两样
+# 东西。理由见 `get_food_item()` 的 docstring：schemas/catalog 不 import 别的 schemas，
+# services/catalog 不依赖 purchasing，两条约定都不为这一个字段破例。
+from src.api.schemas.purchasing import display_unit_payload
+from src.services.purchasing.prices import PriceService
 
 ingredients_bp = Blueprint("ingredients", __name__, url_prefix="/api")
 
@@ -164,7 +169,23 @@ def create_food_item() -> tuple[Response, int]:
 
 @ingredients_bp.get("/food-items/<int:food_item_id>")
 def get_food_item(food_item_id: int) -> tuple[Response, int]:
-    return jsonify(food_item_payload(service().get_food_item(food_item_id))), 200
+    """单条详情。**比列表多一样东西**：「平时怎么数」那个单位（U24，2026-12-17）。
+
+    ⚠️ **为什么在路由这一层拼，而不是放进 `food_item_payload()`**：那个单位要查
+    `pack_specs` 才能派生，而派生它的是 `PriceService`。`schemas/catalog.py` 的约定
+    是不 import 别的 schemas 模块（见那个文件的 docstring），`services/catalog/`
+    的约定是不依赖 `purchasing`（见包 docstring）——两条都不该为这一个字段破例。
+    路由本来就是组装响应的地方，两个 Service 在这里碰头是正常的。
+
+    ⚠️ **只有这一条路由多查这一次**。列表里 `display_unit` 一律是 `null`：逐行派生
+    就是 N 次查询，而食材库那张表上本来也不显示价格。
+    """
+    view = service().get_food_item(food_item_id)
+    display_unit = PriceService(get_database(current_app)).display_unit(food_item_id)
+    return jsonify({
+        **food_item_payload(view),
+        "display_unit": display_unit_payload(display_unit),
+    }), 200
 
 
 @ingredients_bp.patch("/food-items/<int:food_item_id>")

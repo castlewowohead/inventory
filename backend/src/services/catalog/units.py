@@ -45,16 +45,22 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from decimal import Decimal, localcontext
-from typing import Final
+from collections.abc import Sequence
+from typing import Any, Final
 
 from src.errors import ValidationError
 from src.services.catalog.ingredients import (
     BASE_UNITS,
     COUNTABLE_PACKAGE_UNITS,
+    FOOD_ITEM_BASE_UNITS,
     MEASUREMENT_BASE_UNITS,
     PACKAGING_UNIT_SYNONYMS,
+    UNIT_LABELS,
+    UNIT_SYMBOLS,
     normalize_name,
     normalize_unit_token,
+    unit_display_label,
+    unit_label,
 )
 
 # --- 量纲与换算系数 ---------------------------------------------------------
@@ -156,15 +162,6 @@ DIMENSION_LABELS: Final[dict[str, str]] = {
     DIMENSION_VOLUME: "按体积",
     DIMENSION_COUNT: "按个数",
     PACKAGE_DIMENSION_PREFIX: "按件计数（瓶 / 罐 / 箱……）",
-}
-
-# 单位目录的显示名；token 仍用于存储和换算。case 与 box 必须区分，中文「箱」归 case。
-UNIT_LABELS: Final[dict[str, str]] = {
-    "lb": "磅", "oz": "盎司", "g": "克", "kg": "千克",
-    "gallon": "加仑", "qt": "夸脱", "pt": "品脱", "fl_oz": "液量盎司",
-    "l": "升", "ml": "毫升", "each": "个", "dozen": "打",
-    "bag": "袋", "bottle": "瓶", "box": "盒", "can": "罐",
-    "carton": "纸盒", "case": "箱", "cup": "杯", "jar": "罐子", "pack": "包",
 }
 
 # 中间运算的精度。除不尽的那几步（例如 g → lb）需要足够多的有效位，使得最终
@@ -387,23 +384,254 @@ def _incompatible_reason(source: str, target: str) -> str:
     target_package = target in PACKAGING_UNIT_TOKENS
     if source_package and target_package:
         return (
-            f"一{source} 等于多少{target} 不是单位体系能回答的问题，"
-            f"要先有一条「1 {source} = 多少 {target}」的包装规格。"
+            f"一{unit_label(source)}等于多少{unit_label(target)}不是单位体系能回答的"
+            f"问题，要先有一条「1 {unit_label(source)} = 多少 {unit_label(target)}」"
+            "的包装规格。"
         )
     if source_package or target_package:
         package, measurement = (
             (source, target) if source_package else (target, source)
         )
         return (
-            f"一{package} 装多少 {measurement} 要人说一次，"
-            f"所以 {source} 与 {target} 之间不能直接换："
-            f"请补一条「1 {package} = 多少 {measurement}」的包装规格。"
+            f"一{unit_label(package)}装多少{unit_label(measurement)}要人说一次，"
+            f"所以{unit_label(source)}与{unit_label(target)}之间不能直接换："
+            f"请补一条「1 {unit_label(package)} = 多少 {unit_label(measurement)}」"
+            "的包装规格。"
         )
     return (
-        f"{source} 与 {target} 不是同一类计量"
+        f"{unit_label(source)}与{unit_label(target)}不是同一类计量"
         f"（{dimension_of(source)} vs {dimension_of(target)}）："
         "没有密度就不能把体积换成重量，反之亦然。"
-        "请把食材的基础单位改成同一类，或按实际称重录入。"
+        "请把食材的价格单位改成同一类，或按实际称重录入。"
+    )
+
+
+# --- 多级包装规格（2026-12-17，第 7 次网页端 UX）-----------------------------
+
+# 一条包装链最多几级。四级足够覆盖「箱 → 盒 → 瓶 → 毫升」这种最深的真实写法；
+# 再深的写法在真实单据里没有出现过，而没有上限会让一条写错的链在界面上变成一串
+# 填不完的格子。
+MAX_PACK_CHAIN_LEVELS: Final[int] = 4
+
+
+@dataclass(frozen=True, slots=True)
+class PackChainLevel:
+    """链上的一级：「1 个 `outer_unit` = `pack_size` 个 `pack_unit`」。"""
+
+    outer_unit: str
+    pack_size: Decimal
+    pack_unit: str
+
+
+@dataclass(frozen=True, slots=True)
+class PackChain:
+    """一条折算完的包装链。
+
+    `pack_size` / `pack_unit` 是**乘出来的那一个数**，也就是要冻结到这一笔采购上的
+    值（`purchases.pack_size` / `pack_unit`）。`levels` 保留每一级，供界面回显，也供
+    「每一级各存一条可复用的规格」那一步使用。`text` 是写给人看的那句话。
+    """
+
+    purchase_unit: str
+    levels: tuple[PackChainLevel, ...]
+    pack_size: Decimal
+    pack_unit: str
+    text: str
+
+
+def trim_scale(value: Decimal) -> Decimal:
+    """去掉尾随零，但不滑进科学计数法。值不变，只是小数位数变少。
+
+    ⚠️ **乘积必须过一遍这个函数**。链上每一级的数字都是从库里读回来的，
+    带着那一列的 4 位小数（`Decimal("24.0000")`），于是两级相乘得到
+    `8520.00000000`——8 位小数，四级链就是 16 位。值是对的，但写不回
+    `pack_specs.pack_size` / `purchases.pack_size`（都只有 4 位），而那一列**刻意
+    拒绝四舍五入**而不是默默截断（`models.py` 的 `DecimalAsInteger`）。
+    所以要在算完的那一刻把虚假的精度去掉，而不是到了写库那一步再说。
+
+    `normalize()` 单用会把 `8520.00000000` 变成 `8.52E+3`，写进库和印给人看都不对，
+    所以指数为正时再 `quantize` 回整数。
+    """
+    trimmed = value.normalize()
+    exponent = trimmed.as_tuple().exponent
+    if isinstance(exponent, int) and exponent > 0:
+        trimmed = trimmed.quantize(Decimal(1))
+    return trimmed
+
+
+def _plain(value: Decimal) -> str:
+    """把 `Decimal` 写成人看的样子：去尾随零，不用科学计数法。
+
+    ⚠️ 不复用 `services/purchasing/purchases.py::format_decimal`：那是服务层，本模块
+    是底层纯计算，反向 import 会把「换算模块依赖服务层」这个环加回来——
+    `PACKAGING_UNIT_SYNONYMS` 当初正是因为那个环才搬到 `catalog/ingredients.py`。
+    """
+    return str(trim_scale(value))
+
+
+def describe_pack_chain(
+    purchase_unit: str,
+    levels: tuple[PackChainLevel, ...],
+    total: Decimal,
+    final_unit: str,
+) -> str:
+    """把一条链写成人话。
+
+    一级：`1 箱 = 30 磅`。两级：`1 箱 = 24 瓶 × 355 毫升/瓶 = 8520 毫升`。乘积只在
+    两级以上才写出来——一级的时候 `= 30 磅` 再写一遍 `= 30 磅` 是废话。
+    """
+    head = (
+        f"1 {unit_label(purchase_unit)} = "
+        f"{_plain(levels[0].pack_size)} {unit_label(levels[0].pack_unit)}"
+    )
+    middle = "".join(
+        f" × {_plain(level.pack_size)} {unit_label(level.pack_unit)}"
+        f"/{unit_label(level.outer_unit)}"
+        for level in levels[1:]
+    )
+    tail = f" = {_plain(total)} {unit_label(final_unit)}" if len(levels) > 1 else ""
+    return head + middle + tail
+
+
+def collapse_pack_chain(
+    purchase_unit: str | None,
+    levels: Sequence[tuple[Any, Any]],
+    *,
+    target_unit: str | None = None,
+) -> PackChain:
+    """把「1 箱 = 24 瓶」+「1 瓶 = 355 毫升」折成「1 箱 = 8520 毫升」。
+
+    这是需求③「支持多级换算」的受力点。**乘法只发生在这里**：界面提交的是每一级的
+    原始数字（`levels`），不是乘积——前端的契约是「数值全程是字符串、不在前端做乘
+    除」，让界面自己乘等于把那条契约破在最容易出错的地方，而且界面上显示的数和库里
+    冻结的数一旦差一位，没有人会发现。
+
+    ⚠️ **折出来的乘积才是要冻结到采购记录上的值**（2026-12-17 用户拍板）。每一级另外
+    各存一条可复用的规格供下次预填，但这一笔采购上冻结的是乘积，所以以后谁改
+    「1 瓶 = 355 毫升」都不会改动已经入库的旧账——这正是 `pack_specs` 那条「每笔采购
+    保存当时确认的规格快照」的原意。
+
+    拒绝的四种情况，都带人话：
+
+    1. 一级都没有，或者超过 `MAX_PACK_CHAIN_LEVELS` 级。
+    2. 链上出现重复的单位（`1 箱 = 6 箱`，或者隔一级绕回来的 `1 箱 = 4 盒` +
+       `1 盒 = 2 箱`）：循环定义算不出任何价格。`save_pack_spec()` 原来只拦相邻的
+       那一种，隔一级绕回来的拦不住。
+    3. 中间某一级的内部单位已经是**计量单位**却还往下接（`1 箱 = 30 磅` + `1 磅 = …`）：
+       磅已经能和基础单位比了，再往下接只会让人以为还差一步。
+    4. 最后一级的单位和 `target_unit` 不是同一类计量：没有密度就不能把体积换成重量。
+    """
+    unit = canonical_base_unit(purchase_unit)
+    if unit is None:
+        shown = "" if purchase_unit is None else str(purchase_unit)
+        raise UnknownUnitError(
+            f"{shown!r} 不是支持的单位，说不出一{shown}里有多少。",
+            details={"field": "purchase_unit", "unit": shown},
+        )
+    if not levels:
+        raise UnitError(
+            f"请至少填一级：一{unit_label(unit)}里有多少。",
+            details={"field": "levels"},
+        )
+    if len(levels) > MAX_PACK_CHAIN_LEVELS:
+        raise UnitError(
+            f"一条包装链最多 {MAX_PACK_CHAIN_LEVELS} 级（收到 {len(levels)} 级）。",
+            details={"field": "levels", "max_levels": MAX_PACK_CHAIN_LEVELS},
+        )
+
+    seen = [unit]
+    parsed: list[PackChainLevel] = []
+    outer = unit
+    for index, entry in enumerate(levels):
+        size_raw, unit_raw = entry
+        if isinstance(size_raw, bool) or not isinstance(size_raw, Decimal):
+            raise UnitError(
+                f"第 {index + 1} 级的数量必须是 Decimal，收到 "
+                f"{type(size_raw).__name__}：float 会引入精度损失，"
+                "请在服务层先解析成 Decimal。",
+                details={"field": f"levels.{index}.pack_size"},
+            )
+        if not size_raw.is_finite() or size_raw <= 0:
+            raise UnitError(
+                f"第 {index + 1} 级要填一个大于 0 的数字。",
+                details={"field": f"levels.{index}.pack_size"},
+            )
+        if index > 0 and outer not in PACKAGING_UNIT_TOKENS:
+            raise UnitError(
+                f"「1 {unit_label(outer)} = ？」这一级多余："
+                f"{unit_label(outer)}本身就是能比价的计量单位，到上一级就够了。",
+                details={"field": f"levels.{index}", "unit": outer},
+            )
+        inner = require_base_unit(unit_raw, field=f"levels.{index}.pack_unit")
+        if inner in seen:
+            raise UnitError(
+                f"「1 {unit_label(outer)} = {_plain(size_raw)} {unit_label(inner)}」"
+                f"把{unit_label(inner)}绕回了链子上游，这是循环定义，算不出任何价格。"
+                "请改成一个这条链上还没出现过的单位。",
+                details={
+                    "field": f"levels.{index}.pack_unit",
+                    "unit": inner,
+                    "chain": list(seen),
+                },
+            )
+        parsed.append(
+            PackChainLevel(outer_unit=outer, pack_size=size_raw, pack_unit=inner)
+        )
+        seen.append(inner)
+        outer = inner
+
+    final_unit = parsed[-1].pack_unit
+    if target_unit is not None:
+        target = canonical_base_unit(target_unit)
+        if target is None:
+            raise UnknownUnitError(
+                f"{target_unit!r} 不是支持的单位。",
+                details={"field": "target_unit"},
+            )
+        if dimension_of(final_unit) != dimension_of(target):
+            # 这句话**不走 `_incompatible_reason()`**：那一句的出口是「请补一条包装
+            # 规格」，而在这里人正站在包装规格的表单上——该说的是「再加一级」，
+            # 不是让他去补一条他已经在填的东西。
+            if final_unit in PACKAGING_UNIT_TOKENS:
+                raise IncompatibleUnitError(
+                    f"这条链最后停在{unit_label(final_unit)}，而价格要按"
+                    f"{unit_label(target)}算：一{unit_label(final_unit)}装多少"
+                    f"{unit_label(target)}要人说一次。请再加一级"
+                    f"「1 {unit_label(final_unit)} = 多少 {unit_label(target)}」。",
+                    details={
+                        "field": "levels",
+                        "from_unit": final_unit,
+                        "to_unit": target,
+                        "needs_more_levels": True,
+                    },
+                )
+            raise IncompatibleUnitError(
+                f"这条链最后停在{unit_label(final_unit)}，而价格要按"
+                f"{unit_label(target)}算，这两个换算不过来："
+                "没有密度就不能把体积换成重量，反之亦然。"
+                "请改掉最后一级的单位，或者把这个食材的价格单位改成同一类。",
+                details={
+                    "field": "levels",
+                    "from_unit": final_unit,
+                    "to_unit": target,
+                },
+            )
+
+    with localcontext() as context:
+        context.prec = CALCULATION_PRECISION
+        total = parsed[0].pack_size
+        for level in parsed[1:]:
+            total = total * level.pack_size
+    # 乘积的小数位数会随链长膨胀（24.0000 × 355.0000 = 8520.00000000），
+    # 而它要写进只有 4 位小数的那一列。理由见 `trim_scale()`。
+    total = trim_scale(total)
+
+    return PackChain(
+        purchase_unit=unit,
+        levels=tuple(parsed),
+        pack_size=total,
+        pack_unit=final_unit,
+        text=describe_pack_chain(unit, tuple(parsed), total, final_unit),
     )
 
 
@@ -592,6 +820,7 @@ def find_pack_spec_in_description(description: str | None) -> PackSpecReading | 
 __all__ = [
     "CALCULATION_PRECISION",
     "DIMENSIONS",
+    "MAX_PACK_CHAIN_LEVELS",
     "DIMENSION_LABELS",
     "DIMENSION_COUNT",
     "DIMENSION_MASS",
@@ -600,21 +829,30 @@ __all__ = [
     "IncompatibleUnitError",
     "PACKAGE_DIMENSION_PREFIX",
     "PACKAGING_UNIT_TOKENS",
+    "PackChain",
+    "PackChainLevel",
     "PackSpecReading",
     "UNIT_FACTORS",
+    "FOOD_ITEM_BASE_UNITS",
     "UNIT_LABELS",
+    "UNIT_SYMBOLS",
     "UnitError",
     "UnknownUnitError",
     "VOLUME_SYSTEM",
     "canonical_base_unit",
     "canonical_packaging_unit",
     "canonical_unit",
+    "collapse_pack_chain",
     "convert",
+    "describe_pack_chain",
     "dimension_of",
     "find_pack_spec_in_description",
     "is_packaging_unit",
     "package_dimension",
     "parse_pack_spec_text",
     "require_base_unit",
+    "trim_scale",
+    "unit_display_label",
+    "unit_label",
     "units_of_dimension",
 ]

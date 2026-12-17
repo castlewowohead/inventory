@@ -23,13 +23,16 @@
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import {
   assignFoodItemIntake, bookFoodItemIntake, createCategory, errorMessage,
-  getCategories, getFoodItemIntake, getPriceUnits, getPriceHistory, createAndAssignFoodItemIntake,
+  getCategories, getFoodItemIntake, getPriceHistory, createAndAssignFoodItemIntake,
   unassignFoodItemIntake,
   type Category, type CategoryKind, type FoodItem, type FoodItemIntake, type FoodItemIntakeEntry,
   type PackDecision
 } from '../../shared/api'
 import IngredientPicker from '../ingredients/IngredientPicker.vue'
+import type { PriceUnits } from '../../shared/api'
 import PackSpecConfirm from '../ingredients/PackSpecConfirm.vue'
+import UnitPicker from '../ingredients/UnitPicker.vue'
+import { canBeBaseUnit, loadUnitCatalog, resetUnitCatalog, unitDisplayLabel, unitLabel } from '../ingredients/unitCatalog'
 
 const props = defineProps<{ batchId?: number; invoiceId?: number }>()
 const emit = defineEmits<{
@@ -100,7 +103,7 @@ const savedPrices = ref<string[]>([])
  * 所以用 `.category-select` 这一个类名判断「点的是不是自己人」就够了，
  * 不用给每个下拉挂 ref。
  */
-const openMenu = ref<'category' | 'unit' | null>(null)
+const openMenu = ref<'category' | null>(null)
 /** 顶层类型。采购清单导出的「类别」那一列取的就是它，所以建分类时必须选一次：
  *  把清洁用品算成食材，导出的食材小计会悄悄偏高（与 `CategoryManager` 同一条）。 */
 const KIND_LABELS: Record<CategoryKind, string> = { food: '食材', supplies: '杂货' }
@@ -134,11 +137,33 @@ const unitGroups = ref<Array<{
   units: Array<{ unit: string; label: string; aliases: string[] }>
 }>>([])
 const packagingUnits = ref<string[]>([])
+/** 共享的那一份目录（`features/ingredients/unitCatalog.ts`），给 `UnitPicker` 用。 */
+const unitCatalog = ref<PriceUnits | null>(null)
 const unitsError = ref('')
 /** 原件上的采购单位用不了时记在这儿，用来说明「箱」去哪了。 */
 const droppedUnit = ref('')
-const newBaseUnitLabel = computed(() => unitGroups.value.flatMap(group => group.units)
-  .find(unit => unit.unit === newBaseUnit.value)?.label || newBaseUnit.value)
+/**
+ * 原件上写的是哪种包装单位（箱 / 袋 / 瓶……）——**认得出来，但当不了基础单位**。
+ *
+ * ⚠️ 这和 `droppedUnit` 是两回事，提示的话完全不同：
+ *
+ * - `droppedUnit`（`件/2`、`pacs`）：系统**根本不认识**这个写法，只能请人自己挑。
+ * - `paperPackUnit`（`袋`、`箱`）：系统认识，只是价格不能按它算（U24）。
+ *   这时要说的是「填表的时候，写的是按「袋」记」——人就知道接下来那一格要填的是
+ *   「1 袋 = 多少克」，而不是从头猜一个单位（用户 2026-12-17 第 3 条原话）。
+ */
+const paperPackUnit = ref('')
+const newBaseUnitLabel = computed(() => unitDisplayLabel(unitCatalog.value, newBaseUnit.value))
+/**
+ * 「填表的时候，写的是按「袋」记。」——用户 2026-12-17 第 3 条逐字点的那句话。
+ *
+ * ⚠️ **只在入库前这一页出现**。食材库自己新建食材时没有单据，没有「填表的时候」
+ * 这回事，所以 `IngredientForm` 不传 `hint`（这也是 `hint` 由调用方给而不是
+ * `UnitPicker` 自己编的原因）。
+ */
+const paperPackHint = computed(() => paperPackUnit.value
+  ? `填表的时候，写的是按「${unitLabel(unitCatalog.value, paperPackUnit.value)}」记。`
+  : null)
 
 const entries = computed(() => intake.value?.entries ?? [])
 const readyCount = computed(() => intake.value?.ready_line_count ?? 0)
@@ -217,13 +242,22 @@ async function loadCategories() {
 }
 
 async function loadUnits() {
-  if (unitGroups.value.length) return
+  if (unitCatalog.value) return
   unitsError.value = ''
   try {
-    const catalog = await getPriceUnits()
+    const catalog = await loadUnitCatalog()
+    unitCatalog.value = catalog
     unitGroups.value = catalog.dimensions
     packagingUnits.value = catalog.packaging_units
   } catch (reason) { unitsError.value = errorMessage(reason) }
+}
+
+/** 「重试读单位」要真的重读，所以先把共享缓存丢掉。 */
+function retryUnits() {
+  resetUnitCatalog()
+  unitCatalog.value = null
+  unitGroups.value = []
+  void loadUnits()
 }
 
 /**
@@ -312,6 +346,7 @@ function openCreate(entry: FoodItemIntakeEntry) {
   newCategoryId.value = null
   newBaseUnit.value = ''
   droppedUnit.value = ''
+  paperPackUnit.value = ''
   closeMenu()
   void loadCategories()
   // 单位目录回来之后才知道原件上那个单位能不能用，所以预填排在它后面。
@@ -333,7 +368,12 @@ function applyUnitPrefill(entry: FoodItemIntakeEntry) {
   if (creatingFor.value !== entry.description_normalized) return
   const raw = (entry.purchase_unit ?? '').trim()
   const known = catalogUnit(raw)
-  newBaseUnit.value = known ?? ''
+  // ⚠️ **认得出来还不够，还得能当基础单位**（U24，2026-12-17）。
+  // U21 期间「箱」对得上就直接预填进这一格，于是建出来的是一条按箱计价的食材。
+  // 现在这一格只收能比较的单位，箱 / 袋 / 瓶归到 `paperPackUnit`，由那句提示带出。
+  const usable = canBeBaseUnit(unitCatalog.value, known)
+  newBaseUnit.value = usable ? (known as string) : ''
+  paperPackUnit.value = known && !usable ? known : ''
   droppedUnit.value = known || !raw ? '' : raw
 }
 
@@ -355,7 +395,7 @@ function closeMenu() {
   categoryError.value = ''
 }
 
-function toggleMenu(menu: 'category' | 'unit') {
+function toggleMenu(menu: 'category') {
   if (openMenu.value === menu) closeMenu()
   else {
     closeMenu()
@@ -370,8 +410,8 @@ function chooseCategory(item: Category) {
 
 function chooseUnit(unit: string) {
   newBaseUnit.value = unit
+  // 人自己挑过之后，「原件那个写法用不了」这句话就说完了，不再占地方。
   droppedUnit.value = ''
-  closeMenu()
 }
 
 function startCategoryCreate() {
@@ -435,7 +475,7 @@ onUnmounted(() => watchOutside(false))
 async function createAndAssign(entry: FoodItemIntakeEntry) {
   if (busy.value) return
   if (!newName.value.trim() || newCategoryId.value === null || !newBaseUnit.value.trim()) {
-    createError.value = '新建食材要填名称、分类和基础单位。'
+    createError.value = '新建食材要填名称、分类，还要挑一下价格按什么单位算。'
     return
   }
   // 这两句引的是 `PackSpecConfirm` 上那个按钮名，所以「不知道，稍后补」一个字不动。
@@ -681,51 +721,27 @@ async function book() {
               </view>
             </view>
             <!--
-              ⚠️ 基础单位**从目录里选，不让人手打**（2026-12-07）。原先这里是个自由
+              ⚠️ 这一格**从目录里选，不让人手打**（2026-12-07）。原先这里是个自由
               输入框，还拿原件上的采购单位预填——原件写「箱」，表单就带着「箱」开场，
               而当时服务端**必然**拒绝它，等于摆了一个怎么点都不动的按钮。
-              ⚠️ U21 之后「箱」本身合法了（计件单位可以当基础单位），所以这一格
-              现在**填得上**；留在目录里选是为了不让人打出服务端不认的写法。
+              ⚠️ **2026-12-17（第 7 次网页端 UX）改了三件事**：
+              ① 标签从「基础单位」改成「价格按什么单位算」（用户拍板：描述，不另起
+                 名字；食材库那张表单同步改）。「基础单位」是系统词，第 5 次就点出来过。
+              ② 220px 高的纵向滚动列表换成分组按钮网格（`UnitPicker.vue`），一屏看完。
+              ③ **箱 / 袋 / 瓶这一组从这一格撤掉**（U24，推翻 U21）。单据上写「袋」时
+                 不再预填进这一格，改成在上面说一句「填表的时候，写的是按「袋」记」
+                 ——人接着就知道下面那一格要填的是「1 袋 = 多少克」。
             -->
-            <view class="field anchored-select unit-select">
-              <text class="field-label">基础单位</text>
-              <button class="ui-input select-face" :class="{ open: openMenu === 'unit' }"
-                aria-haspopup="listbox" :aria-expanded="openMenu === 'unit'" aria-label="基础单位"
-                :disabled="!unitGroups.length" @click="toggleMenu('unit')">
-                <text :class="{ 'select-placeholder': !newBaseUnit }">
-                  {{ newBaseUnitLabel || (unitsError ? '单位目录没读到' : '请选择基础单位') }}
-                </text>
-                <text class="select-caret" aria-hidden="true">{{ openMenu === 'unit' ? '▲' : '▼' }}</text>
-              </button>
-              <!-- 这一格为什么空着要说一声，否则人只会觉得它自己空了。 -->
-              <text v-if="droppedUnit" class="muted small unit-hint">
-                原件上写的是「{{ droppedUnit }}」，这个写法系统认不出来。
-                请在下面挑一个：按重量 / 体积 / 个数，或者按件计数（瓶 / 罐 / 箱……）。
-              </text>
-              <text v-if="unitsError" class="field-error" role="alert">
-                {{ unitsError }}<button class="ui-button ghost retry-units" @click="loadUnits">重试</button>
-              </text>
-
-              <view v-if="openMenu === 'unit'" class="select-menu">
-                <scroll-view class="select-list" scroll-y>
-                  <template v-for="group in unitGroups" :key="group.name">
-                    <text class="select-group">{{ group.label || group.name }}</text>
-                    <button v-for="item in group.units" :key="item.unit" class="select-option"
-                      :class="{ chosen: item.unit === newBaseUnit }"
-                      :aria-pressed="item.unit === newBaseUnit"
-                      @click="chooseUnit(item.unit)">{{ item.label }}</button>
-                  </template>
-                </scroll-view>
-                <!--
-                  ⚠️ U21 之前这里写的是「箱 / case / pack 这类包装单位不在这里选」。
-                  现在选得了，所以这句话要换掉——留着它就是在界面上说一条已经不成立
-                  的规则，比不说更糟。换成**选了它之后会怎样**：那是人在这一刻唯一
-                  需要知道的事。
-                -->
-                <view v-if="packagingUnits.length" class="select-foot">
-                  <text class="muted small">发票按箱或包购买，基础单位可以选克、千克、毫升或瓶等实际比价单位；下面确认「1 箱/包 = 多少」后，本笔采购仍保留原始每箱/包价格。</text>
-                </view>
-              </view>
+            <view class="field unit-select">
+              <text class="field-label">价格按什么单位算</text>
+              <text class="muted unit-help">选了什么，这个食材的价格就按什么比。按箱 / 袋 / 瓶买的货也选这里的单位——一箱里有多少，下面那一格填。</text>
+              <UnitPicker :model-value="newBaseUnit" :catalog="unitCatalog"
+                label="价格按什么单位算" :raw-text="entry.purchase_unit"
+                :raw-token="droppedUnit ? null : newBaseUnit"
+                :only-base-units="true" :hint="paperPackHint"
+                :loading="!unitCatalog && !unitsError" :failure="unitsError || null"
+                @update:model-value="chooseUnit" @retry="retryUnits" />
+              <text v-if="newBaseUnit" class="unit-chosen" role="status">已选：{{ newBaseUnitLabel }}</text>
             </view>
             <PackSpecConfirm v-if="entry.purchase_unit" :purchase-unit="entry.purchase_unit"
               :base-unit="newBaseUnit" :description="entry.description" :source-name="entry.source_name"
@@ -822,6 +838,9 @@ async function book() {
 .select-group { display: block; padding: 8px 12px 4px; color: var(--muted);
   font-size: 14px; font-weight: 650; }
 .retry-units { min-height: 44px; margin-left: 6px; padding: 4px 10px; font-size: 15px; }
+/* 单位那一格 2026-12-17 从浮层改成常驻网格，所以要自己的说明与回显样式。 */
+.unit-help { font-size: 15px; line-height: 1.55; }
+.unit-chosen { color: #176b4d; font-size: 15px; font-weight: 650; }
 .select-face { display: flex; align-items: center; justify-content: space-between; gap: 8px;
   text-align: left; font: inherit; font-weight: 400; cursor: pointer; }
 .select-face.open { border-color: var(--green); }

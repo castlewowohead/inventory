@@ -60,10 +60,14 @@ from src.services.shared.validation import (
 # 步骤 09 的 `services/catalog/units.py` 会接管单位体系（换算系数、包装规格、制式），
 # 届时以它为准；食材的 `base_unit` 取值必须始终是那套规范单位的子集。
 #
-# ⚠️ **白名单分两段**（U21，2026-12-07）：下面这段是**计量单位**（有换算系数、
-# 同量纲之间能互转）；另一段是**计件单位**（瓶 / 罐 / 箱……，只能和自己换），
-# 从 `PACKAGING_UNIT_SYNONYMS` 的值域推出来，所以 `BASE_UNITS` 定义在那张表之后。
-# 两段的区别不是「能不能当基础单位」，而是「能不能和别的单位互转」。
+# ⚠️ **白名单分两段**：下面这段是**计量单位**（有换算系数、同量纲之间能互转）；
+# 另一段是**计件单位**（瓶 / 罐 / 箱……，只能和自己换），从 `PACKAGING_UNIT_SYNONYMS`
+# 的值域推出来，所以 `BASE_UNITS` 定义在那张表之后。
+#
+# 两段的区别有两条，别混：**能不能和别的单位互转**（计件单位不能），以及
+# **能不能当食材的基础单位**（计件单位不能，U24，2026-12-17 推翻 U21）。
+# 食材那一格的白名单是 `FOOD_ITEM_BASE_UNITS`，不是 `BASE_UNITS`——后者还要管
+# 采购单位和包装规格的内部单位，那两处计件单位照常合法。
 
 MEASUREMENT_BASE_UNITS: Final[tuple[str, ...]] = (
     "lb",
@@ -174,6 +178,8 @@ PACKAGING_UNITS: Final[frozenset[str]] = frozenset(
         "boxes",
         "carton",
         "cartons",
+        "ctn",
+        "ctns",
         "bag",
         "bags",
         "can",
@@ -217,6 +223,15 @@ PACKAGING_UNIT_SYNONYMS: Final[dict[str, str]] = {
     "boxes": "box",
     "carton": "carton",
     "cartons": "carton",
+    # `Ctn` / `Ctns`（2026-12-17 用户拍板）。实测依据：用户测试库里 `Ctn` 出现
+    # **11 次**，归一不出来，于是那 11 行入库前都要人手挑一次单位。
+    #
+    # ⚠️ 同一轮里 `pacs` / `pac`（各 2 次）**刻意没加**。差别不是出现次数，是
+    # **有没有唯一读法**：`Ctn` 在食品批发里就是 carton 的标准缩写，没有第二种解释；
+    # 而 `pacs` 是手写走形，可能是 pack、packs，也可能是别的什么——猜错了不会报错，
+    # 只会把一个编出来的单位喂进换算，和 `6X30` 那种裸数字写法不给候选是同一条理由。
+    "ctn": "carton",
+    "ctns": "carton",
     "bag": "bag",
     "bags": "bag",
     "袋": "bag",
@@ -236,39 +251,115 @@ PACKAGING_UNIT_SYNONYMS: Final[dict[str, str]] = {
     "瓶": "bottle",
 }
 
-# 计件单位：**可以**当食材的基础单位，但只能和自己换（U21，2026-12-07）。
+# 计件单位：单据上随便写，但**不能**当食材的基础单位（U24，2026-12-17）。
 #
 # 口径是从 `PACKAGING_UNIT_SYNONYMS` 的值域推出来的，不另列一份：同一个词既是
-# 「单据上的采购单位」又是「这条食材的计量口径」，两张表各自演化的后果是某种写法
+# 「单据上的采购单位」又是「包装规格的内部单位」，两张表各自演化的后果是某种写法
 # 在录入时归成 `bottle`、比价时却不认识它——那些记录从两边同时消失。
 #
-# ⚠️ **为什么这一段原先被整个挡在基础单位之外，现在放进来**：挡住它的理由是
-# 「一箱等于多少必须先有一条箱规」，而那条理由只对**跨单位换算**成立。可乐这类
-# 商品根本没有「换算」这一步——纸面上写 `20 箱`，老板心里算的是「一箱多少钱」，
-# 而不是「一毫升多少钱」。强行要求基础单位是 ml 的代价实测有三条：
+# ⚠️ **U21（2026-12-07）曾经放开过这一段，U24 把它收了回去。** 两次的理由都要留着，
+# 因为这是同一个矛盾的两面：
 #
-# 1. `$0.0021/ml` 这个数没有人看得懂，而它是这个应用唯一的产出。
-# 2. 要先知道「一箱 = 8520 ml」才建得出这条食材——那个数纸面上没有，
-#    得老板自己乘（24 × 355）。
-# 3. 没有那条箱规之前，这条食材**一个价格都算不出来**（`pending_pack_spec`）。
+# - U21 放开它，是因为 `$0.0021/ml` 没人看得懂，而老板心里算的是「一箱多少钱」。
+# - U24 收回它，是因为**按箱存根本算不出涨价**：供应商把一箱从 24 瓶改成 12 瓶，
+#   `$/箱` 一动不动，而这正是这个应用唯一要抓的东西。U21 当初只在价格响应里加了
+#   一句 `notes` 提示这件事，等于把系统唯一的产出交给人去留神。
 #
-# 换算仍然挡着：`convert()` 不认「1 箱 = 1 瓶」，跨计件单位的换算照旧只能靠
-# `pack_specs`（见 `services/catalog/units.py`）。放开的只是「这条食材按什么计量」
-# 这一个标识。⚠️ 代价要说明白：基础单位选了 `case` 的食材，供应商把一箱从 24 瓶
-# 改成 12 瓶时，`$/箱` 看起来不会变——那正是这个应用要抓的涨价。**所以这种食材的
-# 价格响应里带一句说明**（`services/purchasing/prices.py` 的 `notes`），
-# 而想要 `$/瓶` 的人把基础单位选成 `bottle`、再补一条「1 箱 = 24 瓶」。
+# 收回去不等于回到 U21 之前：让 U21 成立的那三条代价是真的，所以 U24 同时配了
+# **多级包装链**（`services/catalog/units.py::collapse_pack_chain`）和**展示口径**
+# （`services/purchasing/prices.py::display_unit_for`）两件东西：
+#
+# 1. 老板不用自己乘 24 × 355 了——他一级一级填「1 箱 = 24 罐」「1 罐 = 355 毫升」，
+#    乘法在后端做（U21 代价 2）。
+# 2. 填完这条链，价格立刻算得出来，不再 `pending_pack_spec`（U21 代价 3）。
+# 3. `$0.0021/ml` 不再是产出的主角——界面主显「$0.58/罐」，毫升降成副显的小字
+#    （U21 代价 1）。「罐」是从这条链里**派生**出来的，不是另存的一列。
+#
+# 换算照旧挡着：`convert()` 不认「1 箱 = 1 瓶」，跨计件单位只能靠 `pack_specs`。
 COUNTABLE_PACKAGE_UNITS: Final[frozenset[str]] = frozenset(
     PACKAGING_UNIT_SYNONYMS.values()
 )
 
-# 食材 `base_unit` 的完整白名单：计量单位 + 计件单位。
+# 系统认识的全部单位 token：计量单位 + 计件单位。
+#
+# ⚠️ **这不是食材 `base_unit` 的白名单**（那是下面的 `FOOD_ITEM_BASE_UNITS`）。
+# 这一张管的是「这个词系统认不认识」：采购单位、包装规格的内部单位、名称归一化时
+# 要剥掉的尾缀词，三处都用它，计件单位在那三处都合法。
 #
 # ⚠️ 顺序有意义：计量单位在前，于是 `/api/prices/units` 与错误提示里先出现
 # lb / g / ml 这些**能互相比较**的单位，计件单位排在后面。
 BASE_UNITS: Final[tuple[str, ...]] = MEASUREMENT_BASE_UNITS + tuple(
     sorted(COUNTABLE_PACKAGE_UNITS)
 )
+
+# 食材 `base_unit` 那一格的白名单（U24，2026-12-17）：**只有计量单位**。
+#
+# 写成一个单独的名字而不是直接用 `MEASUREMENT_BASE_UNITS`，是为了让「食材按什么
+# 计价」这条业务规则有一个能被 grep 到的名字：这两个元组今天相等，但它们相等是
+# 巧合不是定义——以后真要放某个计件单位进来（或者把 `dozen` 踢出去），改的是这里，
+# 而不是那张带换算系数的表。`tests/test_units.py` 守着两者的关系。
+FOOD_ITEM_BASE_UNITS: Final[tuple[str, ...]] = MEASUREMENT_BASE_UNITS
+
+
+# --- 单位的显示名 -----------------------------------------------------------
+#
+# ⚠️ 这张表原先在 `units.py`，2026-12-17 搬到这里：`normalize_base_unit()` 的报错
+# 要说「价格不能按「袋」算」而不是「不能按 bag 算」，而 `units.py` import 本模块，
+# 反过来取就是循环 import。词表的 owner 本来就是本模块（见包 docstring），
+# `units.py` 仍以 `UNIT_LABELS` 这个名字 re-export，调用方一个字都不用改。
+
+# 单位目录的显示名；token 仍用于存储和换算。case 与 box 必须区分，中文「箱」归 case。
+UNIT_LABELS: Final[dict[str, str]] = {
+    "lb": "磅", "oz": "盎司", "g": "克", "kg": "千克",
+    "gallon": "加仑", "qt": "夸脱", "pt": "品脱", "fl_oz": "液量盎司",
+    "l": "升", "ml": "毫升", "each": "个", "dozen": "打",
+    "bag": "袋", "bottle": "瓶", "box": "盒", "can": "罐",
+    "carton": "纸盒", "case": "箱", "cup": "杯", "jar": "罐子", "pack": "包",
+}
+
+# 国际符号，挂在中文名后面显示成「千克 (kg)」（2026-12-17 用户反馈第 1 条）。
+#
+# ⚠️ **只有重量和体积这两个量纲有**，`each` / `dozen` 和九个计件单位一律没有：
+# 「个 (ea)」「箱 (CS)」这种缩写是行业黑话，写出来只会让人以为那是另一个单位，
+# 而「千克 (kg)」里的 kg 是单据上真的会印的那个符号——加符号的理由是帮人把界面上
+# 的中文和原件上的英文对上，对不上的就别加。
+#
+# 写法按 SI / 美国 NIST SP 811：符号不带句点、不随复数变化。`l` 的符号取大写 `L`
+# （NIST 允许 l 与 L，但小写 l 和数字 1 在界面字体里几乎分不出来），`fl_oz`
+# 取 `fl oz`（两段之间是空格，不是下划线——下划线只是我们的 token 写法）。
+UNIT_SYMBOLS: Final[dict[str, str]] = {
+    "g": "g",
+    "kg": "kg",
+    "lb": "lb",
+    "oz": "oz",
+    "ml": "ml",
+    "l": "L",
+    "fl_oz": "fl oz",
+    "pt": "pt",
+    "qt": "qt",
+    "gallon": "gal",
+}
+
+
+def unit_label(token: str | None) -> str:
+    """单位 token 的中文显示名；不认识就原样返回。"""
+    if not token:
+        return ""
+    return UNIT_LABELS.get(token, token)
+
+
+def unit_display_label(token: str | None) -> str:
+    """给人看的完整单位名：有国际符号的写成「千克 (kg)」，没有的只有中文。
+
+    ⚠️ **不要拿它去拼包装链那句话**（`describe_pack_chain`）：
+    「1 箱 = 24 罐 × 355 毫升 (ml)/罐」里那个 `(ml)` 是纯噪音，那句话里单位已经
+    有上下文了。符号是给**选单位**那一刻用的——人正拿着单据在界面上找对应项。
+    """
+    if not token:
+        return ""
+    label = unit_label(token)
+    symbol = UNIT_SYMBOLS.get(token)
+    return f"{label} ({symbol})" if symbol else label
 
 # --- 搜索与分页 -------------------------------------------------------------
 
@@ -363,25 +454,41 @@ def normalize_unit_token(value: str | None) -> str:
 
 
 def normalize_base_unit(value: str) -> str:
-    """把用户输入的单位归一到白名单 token；不认识就抛 ValidationError。
+    """把用户输入的单位归一到 `FOOD_ITEM_BASE_UNITS`；不认识就抛 ValidationError。
 
-    ⚠️ **计件单位（瓶 / 罐 / 箱……）从 U21 起是合法的基础单位**，原先在这里被
-    拒绝。拒绝它的理由是「一箱等于多少必须先有箱规」，而那条理由只对**换算**
-    成立：可乐这类商品根本不走换算，纸面上写 `20 箱`，老板要的就是「一箱多少钱」。
-    理由与代价见 `COUNTABLE_PACKAGE_UNITS` 那段。
+    ⚠️ **计件单位（瓶 / 罐 / 箱……）不是合法的基础单位**（U24，2026-12-17 推翻了
+    U21）。理由一句话：按箱存就算不出涨价——供应商把一箱从 24 瓶改成 12 瓶，
+    `$/箱` 一动不动。完整的来龙去脉与补偿措施见 `COUNTABLE_PACKAGE_UNITS` 那段。
+
+    报错要说清**下一步做什么**，不是只说「不行」：填表时写「袋」照样合法，缺的是
+    「一袋 = 多少克」这条换算，而那条换算有地方填（包装规格那一块）。
     """
     candidate = normalize_unit_token(value)
     if not candidate:
         raise ValidationError("基础单位不能为空。", details={"field": "base_unit"})
-    if candidate in BASE_UNITS:
+    if candidate in FOOD_ITEM_BASE_UNITS:
         return candidate
+    if candidate in COUNTABLE_PACKAGE_UNITS:
+        label = unit_label(candidate)
+        raise ValidationError(
+            f"价格不能按「{label}」算：{label}有大有小，"
+            f"供应商把一{label}装少一点，单价看起来一分都没涨。"
+            f"请选一个能比较的单位（克 / 千克 / 毫升 / 升 / 个 ……），"
+            f"再填一条「1 {label} = 多少」的换算。",
+            details={
+                "field": "base_unit",
+                "unit": candidate,
+                "reason": "countable_package_unit",
+                "allowed": list(FOOD_ITEM_BASE_UNITS),
+                "package_units": sorted(COUNTABLE_PACKAGE_UNITS),
+            },
+        )
     raise ValidationError(
         f"基础单位 {value!r} 不在支持范围内。"
-        f"可以按计量单位（{', '.join(MEASUREMENT_BASE_UNITS)}）"
-        f"或按件计数（{', '.join(sorted(COUNTABLE_PACKAGE_UNITS))}）。",
+        f"只能按能比较的计量单位算（{', '.join(FOOD_ITEM_BASE_UNITS)}）。",
         details={
             "field": "base_unit",
-            "allowed": list(BASE_UNITS),
+            "allowed": list(FOOD_ITEM_BASE_UNITS),
             "measurement_units": list(MEASUREMENT_BASE_UNITS),
             "package_units": sorted(COUNTABLE_PACKAGE_UNITS),
         },

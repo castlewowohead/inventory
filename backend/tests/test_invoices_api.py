@@ -36,10 +36,12 @@ def post_invoice(client: FlaskClient, **kwargs: Any) -> dict[str, Any]:
     return response.get_json()
 
 
-def create_food_item(client: FlaskClient, name: str = "Rice") -> int:
+def create_food_item(
+    client: FlaskClient, name: str = "Rice", base_unit: str = "lb"
+) -> int:
     response = client.post(
         "/api/food-items",
-        json={"name": name, "category_id": 5, "base_unit": "lb"},
+        json={"name": name, "category_id": 5, "base_unit": base_unit},
     )
     assert response.status_code == 201, response.get_json()
     return response.get_json()["id"]
@@ -71,10 +73,13 @@ def test_numbers_are_strings_and_unreadable_values_are_null(
     assert first["line_amount"] == "60.00"
     assert second["unit_price"] is None
     assert second["raw_fields"]["fields"]["unit_price"]["status"] == "unreadable"
-    # ⚠️ U21 之后这里**只剩单价**。第 2 行的单位是 `case`，原先 10.C 不给它建食材
-    # （包装单位当不了基础单位），于是 `food_item_id` 也算一格要人填；现在按纸面
-    # 那个单位建得出来，要人填的就真的只有那一格了。
-    assert second["missing_fields"] == ["unit_price"]
+    # ⚠️ **U24（2026-12-17）之后这里又是两格。** 第 2 行的单位是 `case`，计件单位
+    # 当不了基础单位，所以 10.C 不给它自动建食材，`food_item_id` 跟着成了一格要人
+    # 填的东西。U21 期间照纸面建得出来，那时只剩单价一格。
+    #
+    # 顺序有意义：`unit_price` 在前。要人填的东西按**他在这一行上从左到右会碰到的
+    # 顺序**排，不按字段名排。
+    assert second["missing_fields"] == ["unit_price", "food_item_id"]
 
 
 def test_upload_without_files_is_rejected(migrated_client: FlaskClient) -> None:
@@ -649,18 +654,22 @@ def test_first_purchase_creates_food_item_from_line_unit(migrated_client: FlaskC
     assert item["base_unit"] == "lb"
 
 
-def test_first_purchase_with_case_prices_per_case_and_says_what_is_missing(
+def test_first_purchase_with_case_refuses_to_copy_the_unit_and_says_what_to_do(
     migrated_client: FlaskClient,
 ) -> None:
-    """⚠️ **这一条在 U21 翻了**：按箱计量、按箱入账，现在**算得出价格**。
+    """⚠️ **这一条在 U24（2026-12-17）翻回去了**：按箱买**不能**照抄成基础单位。
 
-    原来的断言是 `pending_pack_spec`——这条食材一个价格都没有，要等有人填一条
-    「1 箱 = 多少 lb」。对可乐这类商品那条箱规是个纸面上没有的数，于是这条食材
-    永远停在「暂无数据」，而老板心里早就有「一箱多少钱」这个数了。
+    这一条翻过两次，三个答案都有道理，所以三条理由都留着：
 
-    ⚠️ 代价没有被藏起来，而是跟着同一个响应发出去：`notes` 里说明一箱里装多少
-    没有登记，所以供应商改了包装规格的话每箱的价格看起来不会变。
-    这与本模块「不可比的数据不静默混算、数出来摆在同一个响应里」是同一条。
+    - 最初：`pending_pack_spec`，这条食材一个价格都没有，要等人填「1 箱 = 多少 lb」。
+      毛病是对可乐那条箱规是纸面上没有的数，食材永远停在「暂无数据」。
+    - U21：照纸面建，按箱算得出价格。毛病是按箱比价根本抓不到换包装的涨价。
+    - U24：挡在确认这一步，让人挑一个能比较的单位、再填那条换算——而**填那条换算
+      现在不用他自己乘**（多级链），这是前两个答案都没有的东西。
+
+    ⚠️ 验 `details` 而不只是 400：界面要靠 `reason` 把这种错和「这个词我不认识」
+    分开，靠 `unit_label` 说出「填表的时候，写的是按「箱」记」。只甩一句
+    「基础单位不合法」的话，人并不知道该去填什么。
     """
     payload = post_invoice(migrated_client)
     line_id = payload["lines"][0]["id"]
@@ -674,15 +683,69 @@ def test_first_purchase_with_case_prices_per_case_and_says_what_is_missing(
             "name": "First Case", "category_id": 5, "use_purchase_unit_as_base": True,
         }}]},
     )
-    assert response.get_json()["results"][0]["ok"] is True
-    item = migrated_client.get("/api/food-items?q=First%20Case").get_json()["items"][0]
-    assert item["base_unit"] == "case"
-    history = migrated_client.get(f"/api/prices/food-items/{item['id']}/history")
-    assert history.status_code == 200
-    body = history.get_json()
-    assert body["items"][0]["conversion"]["status"] == "available"
-    assert body["items"][0]["conversion"]["normalized_unit_price"] is not None
-    assert any("装多少没有登记" in note for note in body["notes"])
+
+    # ⚠️ 批量接口逐行回结果，整体仍然是 200——一行坏单位不该让整张单据失败。
+    assert response.status_code == 200
+    result = response.get_json()["results"][0]
+    assert result["ok"] is False
+    assert result["error"]["details"]["reason"] == "countable_package_unit"
+    assert result["error"]["details"]["unit_label"] == "箱"
+    # 挡住了就是真的没建。
+    assert migrated_client.get(
+        "/api/food-items?q=First%20Case"
+    ).get_json()["total"] == 0
+
+
+def test_a_chain_prices_per_ml_and_the_payload_carries_the_display_unit(
+    migrated_client: FlaskClient,
+) -> None:
+    """按箱买的可乐：库里存 $/ml，响应里同时带「平时怎么数」那个单位（U24）。
+
+    ⚠️ 这是 U24 的验收口径，**两个数都要在同一个响应里**：
+
+    - `normalized_unit_price` 是 `$/ml`，能和别的饮料比。
+    - `display_unit` + `normalized_unit_price_in_display_unit` 是 `$/瓶`，人看的那个。
+
+    ⚠️ `..._in_display_unit` 必须是从行金额重算的，不是拿 `$/ml` 乘 355：
+    24 瓶 $28.80 的真值是 $1.20/瓶，乘出来是 $1.207。差 7 厘，而且差在主数字上。
+    """
+    item_id = create_food_item(migrated_client, base_unit="ml")
+    chain = migrated_client.post("/api/prices/pack-specs", json={
+        "food_item_id": item_id, "purchase_unit": "箱",
+        "levels": [{"pack_size": "24", "pack_unit": "瓶"},
+                   {"pack_size": "355", "pack_unit": "ml"}],
+    })
+    assert chain.status_code == 201, chain.get_json()
+
+    booked = migrated_client.post("/api/purchases", json={
+        "food_item_id": item_id, "quantity": "1", "purchase_unit": "箱",
+        "unit_price": "28.80", "line_amount": "28.80",
+        "purchase_date": "2026-12-01",
+    })
+    assert booked.status_code == 201, booked.get_json()
+
+    body = migrated_client.get(
+        f"/api/prices/food-items/{item_id}/history"
+    ).get_json()
+
+    assert body["base_unit"] == "ml"
+    conversion = body["items"][0]["conversion"]
+    assert conversion["status"] == "available"
+    # 1 箱 = 24 × 355 = 8520 ml，$28.80 / 8520 = $0.0034/ml
+    # ⚠️ `"8520"` 而不是 `"8520.0000"`：链子的乘积在 `trim_scale()` 里去过尾随零
+    # （两级相乘会得到 8 位小数，而那一列只有 4 位）。
+    assert conversion["base_quantity"] == "8520"
+    assert conversion["normalized_unit_price"] == "0.0034"
+
+    assert body["display_unit"] == {
+        "unit": "bottle",
+        "label": "瓶",
+        "base_unit": "ml",
+        "per_base": "355",
+        "text": "1 瓶 = 355 毫升",
+    }
+    # ⚠️ 真值 $1.20，不是 $0.0034 × 355 = $1.207。
+    assert conversion["normalized_unit_price_in_display_unit"] == "1.20"
 
 
 def test_delete_confirmed_invoice_requires_matching_line_ids(migrated_client: FlaskClient) -> None:

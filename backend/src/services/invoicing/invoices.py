@@ -107,12 +107,14 @@ from src.repositories.catalog.ingredients import FoodItemRepository
 from src.repositories.purchasing.purchases import PurchaseRepository, PurchaseRevisionRepository
 from src.services.catalog import matching
 from src.services.catalog.ingredients import (
+    COUNTABLE_PACKAGE_UNITS,
     DEFAULT_LIMIT,
     MAX_LIMIT,
     UNSET,
     FoodItemView,
     IngredientService,
     normalize_name,
+    unit_label,
 )
 from src.services.purchasing.purchases import (
     AMOUNT_TOLERANCE,
@@ -301,6 +303,12 @@ class InvoiceLineView:
     description: str | None
     quantity: Decimal | None
     purchase_unit: str | None
+    # 采购单位原文归一到单位目录的 token（`CS` → `case`、`lbs.` → `lb`），
+    # 认不出就是 `None`。**派生值，不落列**（2026-12-17，第 7 次网页端 UX）：
+    # 界面要把「原件上写的是 pacs」和「你选的是哪一个」分开摆，而前端自己拿
+    # `aliases` 做字符串相等比较认不出 `lbs.` 这类带标点的写法——归一逻辑只有
+    # 一个 owner（`normalize_purchase_unit`），不在前端抄第二份。
+    purchase_unit_token: str | None
     unit_price: Decimal | None
     line_amount: Decimal | None
     purchase_date: date | None
@@ -340,6 +348,7 @@ class InvoiceLineView:
             description=line.description,
             quantity=line.quantity,
             purchase_unit=line.purchase_unit,
+            purchase_unit_token=normalize_purchase_unit(line.purchase_unit or ""),
             unit_price=line.unit_price,
             line_amount=line.line_amount,
             purchase_date=line.purchase_date,
@@ -639,16 +648,38 @@ def _active_purchase(line: InvoiceLine):
     return None
 
 
+def _unit_unrecognized(line: InvoiceLine) -> bool:
+    """采购单位填了，但单位目录里没有这个写法。
+
+    采购行才判：调整行（运费 / 折让）没有单位这一说。
+    """
+    return (
+        line.line_kind == LINE_KIND_PURCHASE
+        and line.purchase_unit is not None
+        and normalize_purchase_unit(line.purchase_unit) is None
+    )
+
+
 def _missing_fields(line: InvoiceLine, *, food_item_id: int | None) -> tuple[str, ...]:
     """确认这一行还缺哪些值。
 
     未识别的数值**不补 0**，所以这些格子就是空的；缺什么必须说清楚，否则老板只会
     看到一句「不能确认」。正常采购行还必须有食材；调整行（退货 / 折让 / 整单让价）
     可以没有。
+
+    ⚠️ **填了、但单位目录里没有这个写法，也算缺**（2026-12-17 用户拍板，第 7 次
+    网页端 UX）。原件上写 `pacs`、`件/2` 这类写法时，这一行照样存得下去，错要等到
+    价格那一页才说「采购单位 'pacs' 既不是计量单位也不是包装单位」——**错在填表那
+    一刻，提示在几步之后的另一页**。现在采购单位改成从目录里选，这里把闸门挪到
+    入库之前：原文仍然原样留在 `purchase_unit` 上作为证据，界面把它印在那一格旁边，
+    由人从目录里挑一个对应单位。用的是同一个字段名 `purchase_unit`，所以填表页上
+    现成的「这一格还缺」提示位置不用另开一处。
     """
     missing = [
         name for name in REQUIRED_LINE_FIELDS if getattr(line, name) is None
     ]
+    if _unit_unrecognized(line):
+        missing.append("purchase_unit")
     if line.line_kind == LINE_KIND_PURCHASE and food_item_id is None:
         missing.append("food_item_id")
     return tuple(missing)
@@ -817,7 +848,8 @@ def _line_stage(line: InvoiceLine, *, history_food_item_id: int | None) -> str:
         return LINE_STAGE_SKIPPED
     if line.status == LINE_STATUS_CONFIRMED or _active_purchase(line) is not None:
         return LINE_STAGE_BOOKED
-    if any(getattr(line, name) is None for name in REQUIRED_LINE_FIELDS):
+    if (any(getattr(line, name) is None for name in REQUIRED_LINE_FIELDS)
+            or _unit_unrecognized(line)):
         return LINE_STAGE_INCOMPLETE
     if _review_metadata(line).get("issues"):
         # 这些问题在 `_confirm_one` 里本来就会拦住入账，所以这一行还没定稿。
@@ -3278,16 +3310,33 @@ class InvoiceService:
                 if option.pack_spec and option.pack_spec.get("mode") == "confirmed" and option.pack_spec.get("remember", True):
                     # The template and this purchase commit or roll back together.
                     from src.services.purchasing.prices import PriceService
-                    saved_spec, _, _ = PriceService(self._database).save_pack_spec(
-                        session=session, food_item_id=food_item_id,
-                        source_name=_inherited(line, invoice, "source_name"),
-                        purchase_unit=line.purchase_unit,
-                        pack_size=option.pack_spec.get("pack_size"),
-                        pack_unit=option.pack_spec.get("pack_unit"),
-                        spec_text=option.pack_spec.get("spec_text"),
-                        change_kind=option.pack_spec.get("change_kind", "product_change"),
-                        reason=option.pack_spec.get("reason"),
-                    )
+                    prices = PriceService(self._database)
+                    if option.pack_spec.get("levels") is not None:
+                        # 多级写法（2026-12-17，第 7 次）：每一级各存一条可复用的规格，
+                        # 下一张单据只要确认最外面那一级。采购记录上冻结的仍然是
+                        # `_purchase_pack_snapshot()` 折出来的那个乘积，和这里存的
+                        # 几条规格各走各的——以后谁改规格都不会改动这一笔。
+                        saved_specs = prices.save_pack_chain(
+                            session=session, food_item_id=food_item_id,
+                            source_name=_inherited(line, invoice, "source_name"),
+                            purchase_unit=line.purchase_unit,
+                            levels=option.pack_spec.get("levels"),
+                            spec_text=option.pack_spec.get("spec_text"),
+                            change_kind=option.pack_spec.get("change_kind", "product_change"),
+                            reason=option.pack_spec.get("reason"),
+                        )
+                        saved_spec = saved_specs[0]
+                    else:
+                        saved_spec, _, _ = prices.save_pack_spec(
+                            session=session, food_item_id=food_item_id,
+                            source_name=_inherited(line, invoice, "source_name"),
+                            purchase_unit=line.purchase_unit,
+                            pack_size=option.pack_spec.get("pack_size"),
+                            pack_unit=option.pack_spec.get("pack_unit"),
+                            spec_text=option.pack_spec.get("spec_text"),
+                            change_kind=option.pack_spec.get("change_kind", "product_change"),
+                            reason=option.pack_spec.get("reason"),
+                        )
                     saved_purchase = PurchaseRepository(session).get(purchase.id)
                     assert saved_purchase is not None
                     saved_purchase.pack_spec_reference_id = saved_spec.id
@@ -3389,6 +3438,30 @@ class InvoiceService:
                     raise ValidationError(
                         "这行的采购单位无法识别；请先在本行填写实际单位后再确认入账。",
                         details={"field": "purchase_unit"},
+                    )
+                # ⚠️ **采购单位是计件单位时这条捷径不成立**（U24，2026-12-17）。
+                # 「照着这一行的单位建」原本是为了省事：单据写 lbs，食材就按 lb 记。
+                # 但单据写「箱」时照抄过去，建出来的就是一条按箱计价的食材——
+                # 供应商把一箱装少一点，$/箱 一动不动，涨价就此看不见。
+                #
+                # 这里**不替他挑**一个计量单位：一箱装的是毫升还是克、装多少，
+                # 单据上没有，猜出来的数会被一直拿去算价格。所以挡在这里，让他回到
+                # 表单上挑一个单位、再填那条「1 箱 = 多少」的换算。
+                #
+                # `details` 带 `unit` 与 `unit_label`，界面据此说「填表的时候，
+                # 写的是按「箱」记」——他要填的是那条换算，不是从头猜一个单位。
+                if unit in COUNTABLE_PACKAGE_UNITS:
+                    label = unit_label(unit)
+                    raise ValidationError(
+                        f"这行写的是按「{label}」买，而价格不能按{label}算："
+                        f"{label}有大有小，供应商装少一点就看不出涨价。"
+                        f"请挑一个能比较的单位，再填一条「1 {label} = 多少」的换算。",
+                        details={
+                            "field": "base_unit",
+                            "reason": "countable_package_unit",
+                            "unit": unit,
+                            "unit_label": label,
+                        },
                     )
                 payload["base_unit"] = unit
             missing = sorted({"name", "category_id", "base_unit"} - set(payload))

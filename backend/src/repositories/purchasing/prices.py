@@ -84,6 +84,55 @@ class PackSpecRepository:
             purchase_unit_normalized=purchase_unit_normalized,
         )
 
+    def chain_for_purchase(
+        self, *, food_item_id: int, source_name_normalized: str | None,
+        purchase_unit_normalized: str, max_levels: int,
+    ) -> list[PackSpec]:
+        """顺着已记下的规格把一条多级包装链走出来，从最外层排到最里层。
+
+        「1 箱 = 24 瓶」存在 `(食材, 这家供应商, case)` 上，「1 瓶 = 355 毫升」存在
+        `(食材, 不限来源, bottle)` 上。所以**只有最外层那一次查找带供应商**，
+        往里每一级都按「不限来源」查——里面那几级是商品本身的属性，不是某一家
+        供应商的包装方式。
+
+        ⚠️ **这个走法是业务规则，所以放在这里而不是各个 Service 里各写一遍。**
+        同一条链有两个调用方：`purchases.py` 入账时要走到底好把乘积冻结下来，
+        `prices.py` 要把每一级回填到界面上。两边走法一旦不一致，界面上显示的链子
+        和真正用来算钱的链子就会是两条不同的链——不报错，对不上账。
+
+        停下来的三种情况，都不是错误：
+
+        1. 这一级没有登记过规格（`find_for_purchase` 返回 `None`）——链子到此为止，
+           调用方自己判断够不够用。
+        2. 内部单位在链子上出现过——循环定义，再走下去是死循环。
+        3. 内部单位已经是计量单位——能比价了，再往下接没有意义。
+
+        超过 `max_levels` 级也停。上限由调用方给（`MAX_PACK_CHAIN_LEVELS`），
+        本层不持有那个常量：它是换算规则的一部分，归 `services/catalog/units.py`。
+        """
+        from src.services.catalog.units import PACKAGING_UNIT_TOKENS
+
+        levels: list[PackSpec] = []
+        outer = purchase_unit_normalized
+        seen = {outer}
+        while len(levels) < max_levels:
+            spec = self.find_for_purchase(
+                food_item_id=food_item_id,
+                # 最外层带供应商，往里一律「不限来源」。
+                source_name_normalized=(
+                    source_name_normalized if not levels else None
+                ),
+                purchase_unit_normalized=outer,
+            )
+            if spec is None or spec.pack_unit in seen:
+                break
+            levels.append(spec)
+            seen.add(spec.pack_unit)
+            outer = spec.pack_unit
+            if outer not in PACKAGING_UNIT_TOKENS:
+                break
+        return levels
+
     def list_for_food_items(self, food_item_ids: list[int]) -> list[PackSpec]:
         """一次取出若干食材的全部箱规，供批量统计用。
 

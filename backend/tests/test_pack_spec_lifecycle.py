@@ -82,8 +82,14 @@ def test_600_to_500_g_and_unknown_are_frozen_per_purchase(migrated_client: Flask
 
 
 def test_context_uses_server_aliases_and_asks_about_changed_contents(migrated_client: FlaskClient) -> None:
+    """⚠️ 基础单位从 `bottle` 改成 `ml`（U24，2026-12-17）：计件单位不能当基础单位。
+
+    验的东西一个没少——这一条管的是**采购单位那一格的别名归一**（箱 / CS / case
+    都落到 `case`），和基础单位是什么无关。改成 `ml` 之后「1 箱 = 24 瓶」还得再接
+    一级才换得到基础单位，所以下面那条规格改用 `save_pack_chain` 的接口形态送。
+    """
     client = migrated_client
-    food_id = item(client, "Bottle Juice", "bottle")
+    food_id = item(client, "Bottle Juice", "ml")
     for spelling, expected in (("箱", "case"), ("CS", "case"), ("case", "case"),
                                ("瓶", "bottle"), ("bag", "bag"), ("包", "pack"),
                                ("袋", "bag")):
@@ -101,11 +107,19 @@ def test_context_uses_server_aliases_and_asks_about_changed_contents(migrated_cl
     invalid = client.post("/api/prices/pack-specs", json={
         "food_item_id": food_id, "purchase_unit": "箱", "pack_size": "6", "pack_unit": "箱"})
     assert invalid.status_code == 400
-    valid = client.post("/api/prices/pack-specs", json={
+    # 「1 箱 = 24 瓶」单独一条存不下去：瓶还换不到毫升，存了也算不出价格。
+    half = client.post("/api/prices/pack-specs", json={
         "food_item_id": food_id, "purchase_unit": "箱", "pack_size": "24", "pack_unit": "瓶"})
+    assert half.status_code == 400, half.get_json()
+    # 整条链一起送就成：1 箱 = 24 瓶 × 355 毫升/瓶 = 8520 毫升。
+    valid = client.post("/api/prices/pack-specs", json={
+        "food_item_id": food_id, "purchase_unit": "箱",
+        "levels": [{"pack_size": "24", "pack_unit": "瓶"},
+                   {"pack_size": "355", "pack_unit": "ml"}]})
     assert valid.status_code == 201, valid.get_json()
     old = purchase(client, food_id, unit="CS", price="24.00")
-    assert history(client, food_id)[old["id"]]["conversion"]["normalized_unit_price"] == "1.00"
+    # $24.00 / 8520 ml = $0.0028/ml（量化到 4 位）。
+    assert history(client, food_id)[old["id"]]["conversion"]["normalized_unit_price"] == "0.0028"
 
 
 def test_supplier_preferred_specs_and_single_purchase_correction_are_distinct(

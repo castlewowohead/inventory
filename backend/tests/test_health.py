@@ -123,6 +123,7 @@ def test_app_exposes_only_the_implemented_routes(app: Flask) -> None:
         "/api/prices/alerts",
         "/api/prices/alert-settings",
         "/api/prices/pack-specs",
+        "/api/prices/pack-chain/preview",
         "/api/prices/pack-specs/context",
         "/api/prices/food-item-with-pack-spec",
         "/api/prices/pack-specs/pending",

@@ -28,6 +28,7 @@ from src.services.catalog.ingredients import (
     PACKAGING_UNITS,
     FoodItemView,
     IngredientService,
+    normalize_unit_token,
 )
 from src.services.purchasing.purchases import (
     AMOUNT_TOLERANCE,
@@ -365,6 +366,34 @@ def test_packaging_synonyms_cover_step_03_set() -> None:
     少一个键就意味着某种写法在录入时认不出来。
     """
     assert set(PACKAGING_UNIT_SYNONYMS) == set(PACKAGING_UNITS)
+
+
+@pytest.mark.parametrize("raw", ["Ctn", "CTN", "ctn", "Ctn.", "Ctns"])
+def test_ctn_is_a_carton(raw: str) -> None:
+    """`Ctn` 是 carton 的标准缩写，认它（2026-12-17 用户拍板）。
+
+    实测依据：用户测试库里 `Ctn` 出现 **11 次**，改之前一次都归一不出来，于是那
+    11 行入库前都要人手挑一遍单位。
+    """
+    assert normalize_unit_token(raw) == "carton"
+
+
+@pytest.mark.parametrize("raw", ["pacs", "pac", "件/2", "pkgs?"])
+def test_ambiguous_handwriting_is_not_guessed(raw: str) -> None:
+    """⚠️ **`pacs` 刻意不认**，哪怕它看起来就是 pack（同一轮，同一个人拍的板）。
+
+    和 `Ctn` 的差别不是出现次数（`pacs` / `pac` 各 2 次，不算少），是**有没有唯一
+    读法**：`Ctn` 在食品批发里只有一个意思，而 `pacs` 是手写走形，可能是 pack、
+    packs，也可能是别的什么。
+
+    猜错的代价不是报错，是把一个编出来的单位喂进换算，然后一直用它算价格——
+    和 `6X30` 那种裸数字写法不给箱规候选是同一条理由
+    （`services/catalog/units.py::find_pack_spec_in_description`）。
+
+    认不出来**不等于卡住**：那一行照样存得下，只是入库前要人从单位目录里挑一个
+    （`UnitPicker` 的「原件上没读出能用的单位，请挑一个」）。
+    """
+    assert normalize_unit_token(raw) not in PACKAGING_UNIT_SYNONYMS.values()
 
 
 def test_source_name_variants_group_together(

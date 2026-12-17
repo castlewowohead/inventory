@@ -110,6 +110,9 @@ def invoice_line_payload(view: InvoiceLineView) -> dict[str, Any]:
             format_quantity(view.quantity) if view.quantity is not None else None
         ),
         "purchase_unit": view.purchase_unit,
+        # 原文归一到单位目录的 token；认不出是 `None`，界面据此把「原件上写的是
+        # pacs」和「你选的是哪一个」分开摆（2026-12-17，第 7 次网页端 UX）。
+        "purchase_unit_token": view.purchase_unit_token,
         "unit_price": (
             format_money(view.unit_price) if view.unit_price is not None else None
         ),

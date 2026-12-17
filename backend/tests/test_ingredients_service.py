@@ -17,11 +17,13 @@ from src.errors import ConflictError, NotFoundError, ValidationError
 from src.services.catalog.ingredients import (
     BASE_UNITS,
     COUNTABLE_PACKAGE_UNITS,
+    FOOD_ITEM_BASE_UNITS,
     MEASUREMENT_BASE_UNITS,
     IngredientService,
     build_search_text,
     normalize_base_unit,
     normalize_name,
+    unit_label,
 )
 
 # 迁移写入的 7 个初始分类（docs/imp_notes.md Feature 1），外加步骤 10.8 另写一条
@@ -142,34 +144,56 @@ def test_base_unit_synonyms_collapse_to_one_token(raw: str, expected: str) -> No
         ("carton", "carton"),
     ],
 )
-def test_countable_package_units_are_accepted_as_a_base_unit(
+def test_countable_package_units_are_rejected_as_a_base_unit(
     unit: str, expected: str
 ) -> None:
-    """⚠️ **这一条与它替换掉的那条相反**（U21，2026-12-07）。
+    """⚠️ **这一条翻过两次，现在回到最初的答案，但理由不一样**（U24，2026-12-17）。
 
-    原来的断言是「包装单位一律拒绝，并且用它自己的那句话解释为什么」，依据写的是
-    `imp_notes.md` Feature 2「Case、pack 等包装单位必须知道具体包装规格后才能换算」。
-    那句依据没有变，变的是它管不管「基础单位」这一格：**它说的是换算**。
-    可乐这类商品不走换算——纸面上写 `20 箱`，老板要的就是「一箱多少钱」，而原来的
-    规则要求他先算出 `24 × 355 = 8520` 再补一条箱规，才看得到第一个价格，
-    而那个价格是 `$/ml`。
+    - 最初：拒绝，理由是 `imp_notes.md` Feature 2「Case、pack 等包装单位必须知道
+      具体包装规格后才能换算」。
+    - U21（2026-12-07）：接受，理由是可乐不走换算，老板要的就是「一箱多少钱」。
+    - U24（今天）：**重新拒绝**，理由是按箱存就抓不到换包装的涨价——供应商把一箱
+      从 24 罐改成 12 罐，`$/箱` 一动不动，而那是这个应用唯一要抓的东西。
 
-    换算那一半没有松：见 `tests/test_units.py` 里 `case → bottle` / `case → lb`
-    仍然报错的那条。
+    U21 当初举的三条代价是真的，所以 U24 不是简单回滚：多级包装链让老板不用自己乘
+    `24 × 355`，填完链子价格立刻算得出来，而「$0.0021/ml 没人看得懂」那条由**显示
+    口径**接住——界面主显「$0.58/罐」（见 `test_prices_service.py` 里 `display_unit`
+    那一组）。
+
+    报错必须说**下一步做什么**，不是只说「不行」：填表时写「箱」照样合法，
+    缺的是那条换算，而那条换算有地方填。
     """
-    assert normalize_base_unit(unit) == expected
+    with pytest.raises(ValidationError) as excinfo:
+        normalize_base_unit(unit)
+
+    details = excinfo.value.details
+    assert details["reason"] == "countable_package_unit"
+    assert details["unit"] == expected
+    # 允许值里**一个计件单位都不能有**：这一格的候选就是界面上能点的那些。
+    assert set(details["allowed"]).isdisjoint(COUNTABLE_PACKAGE_UNITS)
+    assert details["allowed"] == list(FOOD_ITEM_BASE_UNITS)
+    # 报错里要出现中文单位名和「换算」两个字，否则人不知道该去哪儿补。
+    assert unit_label(expected) in str(excinfo.value)
+    assert "换算" in str(excinfo.value)
 
 
 @pytest.mark.parametrize("unit", ["斤", "两", "bushel", "zzz"])
 def test_unknown_units_are_rejected_and_list_the_allowed_values(unit: str) -> None:
+    """⚠️ 允许值报的是 `FOOD_ITEM_BASE_UNITS`，**不是** `BASE_UNITS`（U24）。
+
+    两者的差别正是这次改动的全部内容：`BASE_UNITS` 还要管采购单位和包装规格的
+    内部单位，计件单位在那两处照常合法；食材「价格按什么单位算」那一格不行。
+    把这里写成 `BASE_UNITS` 的后果是界面照着 `allowed` 渲染候选，于是又把「箱」
+    摆回去让人点，点完再报错。
+    """
     with pytest.raises(ValidationError) as excinfo:
         normalize_base_unit(unit)
 
-    assert excinfo.value.details["allowed"] == list(BASE_UNITS)
+    assert excinfo.value.details["allowed"] == list(FOOD_ITEM_BASE_UNITS)
 
 
 def test_the_base_unit_whitelist_keeps_the_two_tiers_apart() -> None:
-    """白名单两段都在，而且**没有一个计件单位混进计量单位那一段**（U21）。
+    """白名单两段都在，而且**没有一个计件单位混进计量单位那一段**。
 
     混进去的后果不是报错，是 `convert()` 会给 `case → lb` 编出一个系数来——
     那条「一箱等于多少」必须由人确认一次的规则就此静默失效。
@@ -178,6 +202,24 @@ def test_the_base_unit_whitelist_keeps_the_two_tiers_apart() -> None:
     assert "case" not in MEASUREMENT_BASE_UNITS
     assert "pack" not in MEASUREMENT_BASE_UNITS
     assert COUNTABLE_PACKAGE_UNITS.isdisjoint(MEASUREMENT_BASE_UNITS)
+
+
+def test_the_food_item_base_unit_whitelist_excludes_every_countable_unit() -> None:
+    """食材那一格的白名单（U24，2026-12-17）：计件单位一个都不在里面。
+
+    ⚠️ 这一条和上一条的区别是这次改动的全部要点。`BASE_UNITS` 仍然包含计件单位
+    ——采购单位和包装规格的内部单位都从它来，那两处「箱」是合法的。只有食材
+    「价格按什么单位算」那一格收窄到 `FOOD_ITEM_BASE_UNITS`。
+
+    `each` / `dozen` **留在里面**是用户 2026-12-17 明确点的：「个、打是可计算」。
+    它们和计件单位的差别是真的——一个「个」永远是一个，而一「箱」有大有小。
+    """
+    assert set(FOOD_ITEM_BASE_UNITS).isdisjoint(COUNTABLE_PACKAGE_UNITS)
+    assert "each" in FOOD_ITEM_BASE_UNITS
+    assert "dozen" in FOOD_ITEM_BASE_UNITS
+    # 今天这两张表相等；相等是巧合不是定义，所以两个名字都要留着（见定义处注释）。
+    assert set(FOOD_ITEM_BASE_UNITS) == set(MEASUREMENT_BASE_UNITS)
+    assert set(BASE_UNITS) - set(FOOD_ITEM_BASE_UNITS) == COUNTABLE_PACKAGE_UNITS
 
 
 # --- 初始分类 ---
@@ -425,25 +467,48 @@ def test_create_food_item_rejects_an_unknown_category(
     assert excinfo.value.details["field"] == "category_id"
 
 
-def test_create_food_item_takes_a_countable_package_base_unit(
+def test_create_food_item_refuses_a_countable_package_base_unit(
     ingredient_service: IngredientService, meat_category_id: int
 ) -> None:
-    """按「箱」建得出来（U21）。这是可乐那类商品在这个应用里的入口。"""
+    """按「箱」**建不出来**（U24，2026-12-17 推翻 U21）。
+
+    可乐那类商品的入口改成了：基础单位选「毫升」，再填一条
+    「1 箱 = 24 罐」「1 罐 = 355 毫升」的包装链。界面上这一步不用人自己乘
+    （见 `test_pack_chain.py`）。
+    """
+    with pytest.raises(ValidationError) as excinfo:
+        ingredient_service.create_food_item(
+            name="Beef Case", category_id=meat_category_id, base_unit="箱"
+        )
+
+    assert excinfo.value.details["reason"] == "countable_package_unit"
+
+
+def test_create_food_item_takes_each_as_a_base_unit(
+    ingredient_service: IngredientService, meat_category_id: int
+) -> None:
+    """「个」仍然收（用户 2026-12-17：「个、打是可计算」）。
+
+    ⚠️ 这一条守的是 U24 **没有**顺手把计数量纲一起砍掉。「个」和「箱」看着都像
+    在数东西，差别是真的：一个「个」永远是一个，而一「箱」有大有小。
+    """
     view = ingredient_service.create_food_item(
-        name="Beef Case", category_id=meat_category_id, base_unit="箱"
+        name="Egg", category_id=meat_category_id, base_unit="个"
     )
 
-    assert view.base_unit == "case"
+    assert view.base_unit == "each"
 
 
 def test_create_food_item_still_rejects_a_unit_nobody_defined(
     ingredient_service: IngredientService, meat_category_id: int
 ) -> None:
-    """放开的是计件单位，不是「什么都收」。"""
-    with pytest.raises(ValidationError):
+    """认不出来的写法仍然是另一种错，不能和「计件单位」那条混成一句话。"""
+    with pytest.raises(ValidationError) as excinfo:
         ingredient_service.create_food_item(
             name="Beef Jin", category_id=meat_category_id, base_unit="斤"
         )
+
+    assert excinfo.value.details.get("reason") != "countable_package_unit"
 
 
 def test_long_names_are_rejected_instead_of_being_truncated(

@@ -208,8 +208,8 @@ GET /health  ->  200   {"status": "ok", "app_env": "development", "version": "0.
 | PATCH / DELETE | `/api/categories/<id>` | 改名、改中文名（`null` 清空）/ 删除（仍被食材引用时 409） |
 | GET | `/api/food-items` | 搜索与分页列表，见下 |
 | GET | `/api/food-items/suggest` | **候选建议**：四档匹配，或不带 `q` 时的「最近 + 常用」 |
-| POST | `/api/food-items` | 快速新增，**只要三个字段**：`name`、`category_id`、`base_unit` |
-| GET / PATCH / DELETE | `/api/food-items/<id>` | 详情 / 局部修改（未出现的字段保持原值，`null` 清空）/ 删除（有单据入库关联时 409） |
+| POST | `/api/food-items` | 快速新增，**只要三个字段**：`name`、`category_id`、`base_unit`（只收能比较的单位，见 [U24](#u24计件单位不能当食材的-base_unit2026-12-17)） |
+| GET / PATCH / DELETE | `/api/food-items/<id>` | 详情 / 局部修改（未出现的字段保持原值，`null` 清空）/ 删除（有单据入库关联时 409）。⚠️ **只有详情这一条路由**回 `display_unit`（列表和 `food_item_ref` 都不回，那是一次按食材的价格查询，不能挂在列表的每一行上） |
 | POST | `/api/food-items/<id>/merge-preview` | 合并预览：会搬动什么、什么拦着（只读） |
 | POST | `/api/food-items/<id>/merge` | 执行合并，一次事务。⚠️ **不可逆** |
 
@@ -408,16 +408,17 @@ GET /health  ->  200   {"status": "ok", "app_env": "development", "version": "0.
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| GET | `/api/prices/units` | 支持的单位、量纲与两条拒绝规则（静态数据，不查库） |
+| GET | `/api/prices/units` | 支持的单位、量纲与拒绝规则（静态数据，不查库）。每个单位带 `symbol`（只有重量/体积有，`千克 (kg)` 那个 `kg`）、`display_label`、以及 **`can_be_base_unit`** —— 计件包装单位这一项是 `false` |
 | GET | `/api/prices/food-items/<id>/history` | 采购历史，每行带标准化价格**或算不出来的原因**；分页 |
 | GET | `/api/prices/food-items/<id>/monthly` | 月度加权均价 + 本期/基期比较。`?months=6`（1—36）、`?currency=` |
 | GET | `/api/prices/food-items/<id>/weekly` | 周度加权均价 + 本周与上周同期比较。`?weeks=6`（1—104） |
 | GET | `/api/prices/food-items/<id>/sources` | 来源比价，默认近 3 个月；`?period=week` 看近 12 周，`?date_from=` / `?date_to=` 可改 |
 | GET | `/api/prices/alerts` | 涨幅超阈值的食材。`?period=week` 按周比，`?threshold=15` 临时覆盖（**不写库**） |
 | GET / PUT | `/api/prices/alert-settings` | 提醒阈值与开关 |
-| GET / POST | `/api/prices/pack-specs` | 箱规列表 / 新增或更新（同一个键是**更新**） |
+| GET / POST | `/api/prices/pack-specs` | 箱规列表 / 新增或更新（同一个键是**更新**）。POST 收 `pack_size` + `pack_unit`（一级），**或** `levels`（多级，一级一条地存），两种不能一起送 |
 | DELETE | `/api/prices/pack-specs/<id>` | 删一条箱规 |
 | GET | `/api/prices/pack-specs/pending` | **待补箱规清单**，按涉及金额从大到小，可能带候选 |
+| POST | `/api/prices/pack-chain/preview` | 把一条填到一半的包装链折一次，只回那句写给人看的话（**不写任何东西**） |
 
 - **标准化价格是派生值，不落列**：`$/lb` 在查询时算，`purchases` 上没有
   `normalized_unit_price`。箱规或采购记录改一下，价格立刻跟着对。代价是统计要把窗口内的
@@ -427,6 +428,93 @@ GET /health  ->  200   {"status": "ok", "app_env": "development", "version": "0.
 - 箱规的「1 箱等于多少」是**人确认过一次的事实**（`pack_specs`），不是单位体系能回答的
   问题，所以包装单位（case / pack / can / cup…）不在换算表里。
 - **价格接口只读，不写采购记录。**
+
+#### 多级包装链（2026-12-17）
+
+「1 箱 = 24 瓶」「1 瓶 = 355 毫升」这种两级写法，以前**写得进库、算不出价**：
+`pack_specs.pack_unit` 本来就允许是另一个计件单位，但算价格那一步只做一次换算
+（`_resolve_conversion` 里的 `convert(pack_size, pack_unit, base_unit)`），瓶 → 毫升
+那一级没人走，整行判成「换不出来」。现在：
+
+- `services/catalog/units.py::collapse_pack_chain()` 把一条链折成一个乘积，最多
+  `MAX_PACK_CHAIN_LEVELS = 4` 级。拒绝四种情况，每种都带人话：一级都没有 / 超过上限；
+  链上出现重复单位（相邻的 `1 箱 = 6 箱`**和**隔一级绕回来的 `1 箱 = 4 盒` + `1 盒 = 2 箱`
+  都拦得住，`save_pack_spec()` 原来只拦前者）；中间某级的内部单位已经是计量单位却还往下接；
+  最后一级和目标单位不同量纲。全程 `Decimal`，拒绝 `float`。
+- **折出来的乘积冻结到那一笔采购上**（`purchases.pack_size` / `pack_unit`）。
+  用户 2026-12-17 拍板的就是这一条：以后谁改「1 瓶 = 355 毫升」，都不会改动已入库的旧账
+  ——这正是「每笔采购保存当时确认的规格快照」的原意。
+- **每一级另外各存一条可复用的规格**（`PriceService.save_pack_chain()`）：**最外层带供应商，
+  里面几级不限来源**。「这家的一箱装 24 瓶」是这家的包装方式，「一瓶 355 毫升」是商品本身的
+  属性，换一家供应商也一样；查找顺序本来就是先精确来源、再不限来源。中间那几级的内部单位
+  和基础单位不同量纲是正常的，所以 `save_pack_spec(allow_chain_link=True)` 跳过那道兼容检查
+  ——整条链能不能走到基础单位已经由 `collapse_pack_chain()` 验过了。**单独**存一条
+  「1 箱 = 24 瓶」而不接下一级，照旧被拦。
+- `GET /api/prices/pack-specs/context` 多回一个 `existing_levels`：顺着已经记过的规格把整条链
+  拼出来，供界面预填。**只是预填**，算价格用的仍然是冻结在采购上的那个乘积。
+- `POST /api/prices/pack-chain/preview` 给界面用：换不出来时回 **200 + `ok:false` + 人话原因 +
+  `needs_more_levels`**，不是 400——人正一级一级地填，填到一半当然还换不出来。预览和入库冻结
+  走的是**同一个函数**，界面因此不做任何乘除。
+- **不用迁移，不加表不加列。** 测试在 `tests/test_pack_chain.py`。
+- `PackSpecRepository.chain_for_purchase()` 顺着 `pack_unit` 把整条链走出来（最外层带供应商、
+  往里不限来源，和存的时候同一套规矩）。放在**仓储层**是因为两处都要走：入库冻结
+  （`_purchase_pack_snapshot` 的「按常用规格推定」分支）和界面回填。两边各写一份走法，
+  迟早会变成「界面显示的链」和「算钱用的链」不是同一条。
+- ⚠️ 乘积要过一遍 `trim_scale()`：`24.0000 × 355.0000` 出来是 8 位小数，而 `purchases.pack_size`
+  只有 4 位、且这一列刻意**拒绝**四舍五入（宁可报错也不默默少算）。
+
+#### U24：计件单位不能当食材的 `base_unit`（2026-12-17）
+
+**推翻 2026-12-07 的 U21。** U21 当时放开了 case / pack / box / carton / bag / can / cup /
+jar / bottle 这九个做 `food_items.base_unit`，理由是「`$0.0021/ml` 没人看得懂」。现在收回：
+
+> **按箱存抓不到换包装的涨价。** 供应商把一箱从 24 瓶改成 12 瓶、箱价一分不动，
+> `$/箱` 在报表上是一条平线——而那恰恰是这个应用唯一要抓的东西。
+
+U21 换来的三条好处没有丢，是各自找了别的办法接住：
+
+| U21 的理由 | U24 怎么接住 |
+| --- | --- |
+| 数字看得懂 | `display_unit`：库里存毫升，界面主显 `$0.79/瓶`，毫升降成括号里的小字 |
+| 不用自己算 24×355 | 多级包装链（上一节），人只填「1 箱 = 24 瓶」「1 瓶 = 355 毫升」 |
+| 填完立刻算得出价 | 还是立刻算得出，只是链子要填到计量单位为止 |
+
+实现上分成两张白名单，**别混用**：
+
+| 常量 | 含在里面 | 管什么 |
+| --- | --- | --- |
+| `BASE_UNITS` | 计量单位 + `each`/`dozen` + 九个计件单位 | 采购单位、`pack_specs` 的内部单位——单据上怎么写都认 |
+| `FOOD_ITEM_BASE_UNITS` | 只有计量单位 + `each`/`dozen` | `food_items.base_unit` 这一格 |
+
+- `normalize_base_unit()` 用 `FOOD_ITEM_BASE_UNITS`，撞上计件单位时给**专门的那句人话**
+  （`details.reason = "countable_package_unit"`），不和「这个单位没听说过」混成一条。
+- ⚠️ **`each` 和 `dozen` 留在里面**（用户同一天确认）。一个「个」永远是一个，而一「箱」有大有小。
+- `UNIT_LABELS` / `UNIT_SYMBOLS` / `unit_label()` 住在 `services/catalog/ingredients.py`
+  （词表 owner）。搬过去是因为 `normalize_base_unit()` 的报错要说「价格不能按「袋」算」而不是
+  「bag」，而 `units.py` 反过来 import `ingredients.py` 会成环。`units.py` 里 re-export 一份。
+- `services/invoicing/extraction.py` 自动建食材的判据跟着改成 `FOOD_ITEM_BASE_UNITS`：单据上
+  写「箱」的行**不再自动建食材**，挂 `needs_base_unit` 的 review（带上 `unit_token`，界面好提示）。
+- `use_purchase_unit_as_base`（入库时「就用单据上这个单位」那条捷径）遇到计件单位直接
+  `ValidationError`，不替人猜。
+- **旧数据不自动改。** U21 期间建的食材照旧带着 `base_unit = 'case'`，价格照出，但
+  `notes` 里印一句「这个口径已经作废」。清单跑 `scripts/audit_countable_base_units.py`
+  （**只读，一个字都不改**；它故意不 import 应用代码，白名单自己写死一份）。
+  置空不是选项：`base_unit` 是 NOT NULL 列。
+
+##### `display_unit`：存毫升、显瓶
+
+`PriceService.display_unit_for()`，派生值，**不落列**：
+
+- 从这条食材记过的 `pack_specs` 里挑 `pack_unit == base_unit` **且**采购单位是计件单位的那些，
+  取 `id` 最大（最近记下）的一条。
+- 只认**最内层**那一级（「瓶」而非「箱」）：一箱装几瓶是供应商的包装方式（会变），
+  一瓶 355 毫升是商品本身（不变）。
+- ⚠️ **显示价必须从行金额重算**：`amount × per_base / base_quantity`。拿已经量化到 4 位的
+  `$0.0034/ml` 去乘 355，舍入误差跟着放大 355 倍，得 `$1.207`，真值是 `$1.20`。
+  `change_amount` / `spread_amount` 同理——两个显示价相减，不是把差额乘一遍。
+- 挂在 5 个报表上（monthly / weekly / history / sources / alerts）+ `GET /api/food-items/<id>`。
+  payload 里成对出现：`normalized_unit_price` 旁边是 `normalized_unit_price_in_display_unit`，
+  `weighted_average_unit_price` 旁边是 `..._in_display_unit`。
 
 ## 6. 数据库、事务与迁移
 

@@ -1,12 +1,14 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
-import { ApiError, createFoodItemWithPackSpec, errorMessage, getPriceUnits, updateFoodItem } from '../../shared/api'
-import type { Category, FoodItem, PackDecision } from '../../shared/api'
+import { ApiError, createFoodItemWithPackSpec, errorMessage, updateFoodItem } from '../../shared/api'
+import type { Category, FoodItem, PackDecision, PriceUnits } from '../../shared/api'
 import PackSpecConfirm from './PackSpecConfirm.vue'
+import UnitPicker from './UnitPicker.vue'
+import { canBeBaseUnit, loadUnitCatalog, resetUnitCatalog, unitDisplayLabel, unitLabel } from './unitCatalog'
 
 const props = defineProps<{ item?: FoodItem | null; categories: Category[]; existingActionLabel?: string }>()
 const emit = defineEmits<{ saved: [item: FoodItem]; cancel: []; openExisting: [id: number] }>()
-const unitGroups = ref<Array<{ name: string; label: string; units: Array<{ unit: string; label: string }> }>>([])
+const catalog = ref<PriceUnits | null>(null)
 const unitsLoading = ref(true)
 const unitsError = ref('')
 const name = ref(props.item?.name ?? '')
@@ -15,27 +17,41 @@ const specification = ref(props.item?.specification ?? '')
 const categoryId = ref(props.item?.category.id ?? 0)
 const baseUnit = ref(props.item?.base_unit ?? '')
 const purchaseUnit = ref('')
-const committedPurchaseUnit = ref('')
 const sourceName = ref('')
 const packDecision = ref<PackDecision | null>(null)
 const packPending = ref(false)
 const showMore = ref(Boolean(props.item?.name_zh || props.item?.specification))
-const openMenu = ref<'category' | 'unit' | null>(null)
+const showPackaging = ref(false)
+const openMenu = ref<'category' | null>(null)
 const saving = ref(false)
 const formError = ref('')
 const fieldErrors = ref<Record<string, string>>({})
 const existing = ref<{ id: number; name: string; name_zh: string | null } | null>(null)
 const categoryLabel = computed(() => props.categories.find(category => category.id === categoryId.value)?.name_zh
   || props.categories.find(category => category.id === categoryId.value)?.name || '选择分类')
-const baseUnitLabel = computed(() => unitGroups.value.flatMap(group => group.units)
-  .find(unit => unit.unit === baseUnit.value)?.label || baseUnit.value)
+const baseUnitLabel = computed(() => unitDisplayLabel(catalog.value, baseUnit.value))
+const retiredLabel = computed(() => unitLabel(catalog.value, retiredBaseUnit.value))
+
+/**
+ * 这条食材原来的单位已经当不了基础单位了——U21 期间建下的旧数据（U24，2026-12-17）。
+ *
+ * ⚠️ 这个状态必须说出来，不能只是让网格里什么都不亮。库里有 15 条这样的食材
+ * （2026-12-17 清点），打开编辑表单时 `baseUnit` 是 `case`，而网格里没有「箱」这个
+ * 格子——人看到的就是一格都没选中，而他明明记得这条食材是按箱记的。
+ *
+ * ⚠️ **原来那个值留在 `baseUnit` 里不清掉**，因为它正是人需要的线索：
+ * 知道原先按「箱」记，他才知道接下来要填的是「1 箱 = 多少」。
+ */
+const retiredBaseUnit = ref('')
 
 async function loadUnits() {
   unitsLoading.value = true
   unitsError.value = ''
   try {
-    const catalog = await getPriceUnits()
-    unitGroups.value = catalog.dimensions
+    catalog.value = await loadUnitCatalog()
+    // 目录回来之后才判断得了原来那个单位还能不能用。
+    retiredBaseUnit.value =
+      baseUnit.value && !canBeBaseUnit(catalog.value, baseUnit.value) ? baseUnit.value : ''
   } catch (error) {
     unitsError.value = errorMessage(error)
   } finally {
@@ -43,8 +59,9 @@ async function loadUnits() {
   }
 }
 onMounted(() => void loadUnits())
+function retryUnits() { resetUnitCatalog(); void loadUnits() }
 
-function toggleMenu(menu: 'category' | 'unit') {
+function toggleMenu(menu: 'category') {
   openMenu.value = openMenu.value === menu ? null : menu
 }
 
@@ -56,15 +73,19 @@ function selectCategory(id: number) {
 
 function selectUnit(unit: string) {
   baseUnit.value = unit
-  openMenu.value = null
+  retiredBaseUnit.value = ''
   delete fieldErrors.value.base_unit
+}
+
+function selectPurchaseUnit(unit: string) {
+  purchaseUnit.value = purchaseUnit.value === unit ? '' : unit
 }
 
 function validate() {
   const errors: Record<string, string> = {}
   if (!name.value.trim()) errors.name = '请填写英文名。'
   if (!categoryId.value) errors.category_id = '请选择分类。'
-  if (!baseUnit.value || !unitGroups.value.some(group => group.units.some(unit => unit.unit === baseUnit.value))) errors.base_unit = '请选择单位目录中的基础单位。'
+  if (!canBeBaseUnit(catalog.value, baseUnit.value)) errors.base_unit = '请在下面挑一个单位。'
   fieldErrors.value = errors
   return Object.keys(errors).length === 0
 }
@@ -130,32 +151,54 @@ async function save() {
       </view>
       <text v-if="fieldErrors.category_id" class="field-error" role="alert">{{ fieldErrors.category_id }}</text>
     </view>
+    <!--
+      ⚠️ 2026-12-17（第 7 次网页端 UX）这一格改了三件事：
+      ① 标签从「基础单位」改成「价格按什么单位算」——用户拍板「描述，不另起名字」，
+         和 `PackSpecConfirm` 那一块现在的标题完全一致。「基础单位」是系统词，
+         第 5 次就点出来过，这次两处（这里和入库前新建食材）一起换。
+      ② 下拉滚动列表换成分组按钮网格（`UnitPicker.vue`），一屏看完。
+      ③ **箱 / 瓶 / 袋这一组从这一格撤掉**（U24，用户第 4 条：「把[袋]作为食材的
+         基本单位是有问题的，如果填了[袋]那必须填袋跟基本单位的换算」）。
+         撤掉之后这一格只剩 12 个能互相比较的单位，一行半就排完了。
+    -->
     <view class="field">
-      <text class="field-label">基础单位 *</text>
-      <button class="ui-input select-button" aria-label="选择基础单位" :aria-expanded="openMenu === 'unit'" :disabled="unitsLoading || !!unitsError" @click="toggleMenu('unit')">{{ baseUnitLabel || (unitsLoading ? '正在加载单位…' : '选择基础单位') }} <text aria-hidden="true">⌄</text></button>
-      <view v-if="openMenu === 'unit'" class="option-list ui-card unit-options">
-        <view v-for="group in unitGroups" :key="group.name">
-          <text class="unit-group">{{ group.label || group.name }}</text>
-          <button v-for="unit in group.units" :key="unit.unit" class="option" @click="selectUnit(unit.unit)">{{ unit.label }}</button>
-        </view>
-      </view>
-      <view v-if="unitsError" class="field-error" role="alert">{{ unitsError }} <button class="more-button" @click="loadUnits">重试加载单位</button></view>
+      <text class="field-label">价格按什么单位算 *</text>
+      <text class="field-help">选了什么，这个食材的价格就按什么比：选「磅」就是每磅多少钱。按箱 / 瓶 / 袋买的货也选这里的单位——一箱里有多少，下面那一格填。</text>
+      <text v-if="retiredBaseUnit" class="field-retired" role="alert">
+        这条食材原先按「{{ retiredLabel }}」记。这个口径已经作废：{{ retiredLabel }}有大有小，供应商装少一点，单价看起来一分都不会涨。请在下面挑一个能比较的单位，再到详情页填一条「1 {{ retiredLabel }} = 多少」的换算。
+      </text>
+      <UnitPicker :model-value="baseUnit" :catalog="catalog" label="价格按什么单位算"
+        :only-base-units="true" :loading="unitsLoading" :failure="unitsError || null"
+        @update:model-value="selectUnit" @retry="retryUnits" />
+      <text v-if="baseUnit && !retiredBaseUnit" class="field-chosen" role="status">已选：{{ baseUnitLabel }}</text>
       <text v-if="fieldErrors.base_unit" class="field-error" role="alert">{{ fieldErrors.base_unit }}</text>
     </view>
     <template v-if="!item">
-      <view class="field">
-        <text class="field-label">发票按什么单位买（可稍后填）</text>
-        <input v-model="purchaseUnit" class="ui-input" aria-label="采购单位" placeholder="例如 包、bag、箱、CS" @blur="committedPurchaseUnit = purchaseUnit.trim()" @confirm="committedPurchaseUnit = purchaseUnit.trim()" />
-      </view>
-      <view v-if="committedPurchaseUnit" class="field">
-        <text class="field-label">供应商（可不填）</text>
-        <input v-model="sourceName" class="ui-input" aria-label="供应商" placeholder="此规格属于哪家供应商" />
-        <PackSpecConfirm :purchase-unit="committedPurchaseUnit" :base-unit="baseUnit"
-          :source-name="sourceName" :description="specification || name" :ready="true"
-          @decision="packDecision = $event" @pending="packPending = $event" />
-      </view>
+      <!--
+        ⚠️ 这一格只列**按件计数**那一组（箱 / 包 / 袋 / 瓶……）。包装规格这张表本来
+        就只给包装单位用（后端 `_require_packaging_unit`），把「磅」摆在这里是个点了
+        之后一定走不通的死路。
+      -->
+      <button class="more-button" :aria-expanded="showPackaging" @click="showPackaging = !showPackaging">
+        {{ showPackaging ? '收起包装规格' : '发票按箱 / 包 / 袋买？说一下一箱里有多少（可稍后填）' }}
+      </button>
+      <template v-if="showPackaging">
+        <view class="field">
+          <text class="field-label">发票按哪种包装买</text>
+          <UnitPicker :model-value="purchaseUnit" :catalog="catalog" label="发票按哪种包装买"
+            :only-groups="['package']" :loading="unitsLoading" :failure="unitsError || null"
+            @update:model-value="selectPurchaseUnit" @retry="retryUnits" />
+        </view>
+        <view v-if="purchaseUnit" class="field">
+          <text class="field-label">供应商（可不填）</text>
+          <input v-model="sourceName" class="ui-input" aria-label="供应商" placeholder="此规格属于哪家供应商" />
+          <PackSpecConfirm :purchase-unit="purchaseUnit" :base-unit="baseUnit"
+            :source-name="sourceName" :description="specification || name" :ready="true"
+            @decision="packDecision = $event" @pending="packPending = $event" />
+        </view>
+      </template>
     </template>
-    <button class="more-button" :aria-expanded="showMore" @click="showMore = !showMore">{{ showMore ? '收起更多信息' : '更多信息：中文名与规格' }}</button>
+    <button class="more-button" :aria-expanded="showMore" @click="showMore = !showMore">{{ showMore ? '收起更多信息' : '更多信息：中文名与备注' }}</button>
     <template v-if="showMore">
       <view class="field">
         <text class="field-label">中文名</text>
@@ -163,8 +206,8 @@ async function save() {
         <text v-if="fieldErrors.name_zh" class="field-error" role="alert">{{ fieldErrors.name_zh }}</text>
       </view>
       <view class="field">
-        <text class="field-label">规格</text>
-        <input v-model="specification" class="ui-input" aria-label="规格" placeholder="可选" />
+        <text class="field-label">备注</text>
+        <input v-model="specification" class="ui-input" aria-label="备注" placeholder="可选" />
         <text v-if="fieldErrors.specification" class="field-error" role="alert">{{ fieldErrors.specification }}</text>
       </view>
     </template>
@@ -184,15 +227,20 @@ async function save() {
 .form-fields { display: flex; flex-direction: column; gap: 16px; }
 .form-title { font-size: 22px; font-weight: 700; }
 .field { position: relative; display: flex; flex-direction: column; gap: 6px; }
-.field-label { font-size: 14px; font-weight: 650; }
-.field-error { color: var(--error); font-size: 13px; line-height: 1.45; }
+/* 14px → 16px：`PRODUCT.md` 的硬要求是正文 ≥16px，字段标签是这一页的正文。 */
+.field-label { font-size: 16px; font-weight: 650; }
+.field-help { color: var(--muted); font-size: 15px; line-height: 1.55; }
+.field-chosen { color: #176b4d; font-size: 15px; font-weight: 650; }
+/* 13px → 15px：任何文字 ≥14px，错误提示尤其不该是最小的那一号字。 */
+.field-error { color: var(--error); font-size: 15px; line-height: 1.5; }
+/* 「原来那个单位作废了」不是填错，是旧数据，所以用待核黄那一族（DESIGN.md 状态色）。 */
+.field-retired { padding: 8px 10px; border: 1px solid #e8d3ae; border-radius: 7px; background: #fff5e9; color: #704007; font-size: 15px; line-height: 1.55; }
 .select-button { display: flex; align-items: center; justify-content: space-between; margin: 0; text-align: left; font-weight: 400; cursor: pointer; }
 .select-button::after, .option::after, .more-button::after { border: 0; }
 .option-list { position: absolute; z-index: 12; top: 76px; left: 0; right: 0; max-height: 220px; overflow-y: auto; padding: 4px; box-shadow: 0 8px 22px #173b2e26; }
 .option { display: block; width: 100%; min-height: 44px; margin: 0; padding: 9px 12px; border: 0; border-radius: 6px; background: #fff; color: var(--ink); text-align: left; cursor: pointer; }
 .option:hover { background: #edf3eb; }
-.unit-group { display: block; padding: 8px 12px 4px; color: var(--muted); font-size: 12px; font-weight: 700; }
-.more-button { align-self: start; min-height: 44px; margin: 0; padding: 8px 0; border: 0; background: transparent; color: var(--green); text-align: left; cursor: pointer; }
-.existing-card { display: flex; flex-direction: column; align-items: start; gap: 8px; padding: 12px; border: 1px solid #c9dccb; border-radius: 8px; background: #edf3eb; font-size: 14px; }
+.more-button { align-self: start; min-height: 44px; margin: 0; padding: 8px 0; border: 0; background: transparent; color: var(--green); font-size: 15px; text-align: left; cursor: pointer; }
+.existing-card { display: flex; flex-direction: column; align-items: start; gap: 8px; padding: 12px; border: 1px solid #c9dccb; border-radius: 8px; background: #edf3eb; font-size: 15px; }
 .form-actions { display: flex; justify-content: flex-end; gap: 10px; }
 </style>

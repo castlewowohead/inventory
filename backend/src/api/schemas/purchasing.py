@@ -24,6 +24,7 @@ from src.services.purchasing.prices import (
     AlertSettingsView,
     ComparisonView,
     ConversionView,
+    DisplayUnitView,
     ExclusionSummary,
     MonthlyPriceReport,
     PackSpecPage,
@@ -189,7 +190,31 @@ def pack_spec_page_payload(page: PackSpecPage) -> dict[str, Any]:
     }
 
 
-def conversion_payload(view: ConversionView) -> dict[str, Any]:
+def display_unit_payload(view: DisplayUnitView | None) -> dict[str, Any] | None:
+    """「平时怎么数」那个单位（U24，2026-12-17）。没有可派生的规格时是 `null`。
+
+    ⚠️ **这一块只管显示，不是入账口径**。钱怎么算一律看 `base_unit`；这里给的
+    `per_base`（1 罐 = 355 毫升）只是为了让界面能把那句话印出来，**前端不要拿它去
+    乘**——每一处价格旁边已经附了算好的 `*_in_display_unit`，自己乘会和后端的舍入
+    差一分钱，而那一分钱没有人会发现。
+    """
+    if view is None:
+        return None
+    return {
+        "unit": view.unit,
+        "label": view.label,
+        "base_unit": view.base_unit,
+        "per_base": format_quantity(view.per_base),
+        "text": view.text,
+    }
+
+
+def conversion_payload(
+    view: ConversionView,
+    *,
+    display_unit: DisplayUnitView | None = None,
+    line_amount: Decimal | None = None,
+) -> dict[str, Any]:
     """一行采购记录的换算结果，或者换不出来的原因。
 
     `status` 四种取值的含义：
@@ -206,6 +231,17 @@ def conversion_payload(view: ConversionView) -> dict[str, Any]:
         "base_quantity": _decimal_or_none(view.base_quantity, format_quantity),
         "normalized_unit_price": _decimal_or_none(
             view.normalized_unit_price, format_price
+        ),
+        # 同一笔钱按「平时怎么数」那个单位算一遍：每毫升 → 每罐。
+        # ⚠️ 从**行金额**重算，不是拿上面那个 `$/ml` 乘 355——理由见
+        # `DisplayUnitView.price_per_display_unit()`（误差会放大 355 倍）。
+        "normalized_unit_price_in_display_unit": (
+            _decimal_or_none(
+                display_unit.price_per_display_unit(line_amount, view.base_quantity),
+                format_price,
+            )
+            if display_unit is not None and view.normalized_unit_price is not None
+            else None
         ),
         "pack_spec": (
             pack_spec_payload(view.pack_spec) if view.pack_spec is not None else None
@@ -246,7 +282,9 @@ def period_payload(period: Period) -> dict[str, Any]:
     }
 
 
-def period_stats_payload(stats: PeriodStats) -> dict[str, Any]:
+def period_stats_payload(
+    stats: PeriodStats, *, display_unit: DisplayUnitView | None = None
+) -> dict[str, Any]:
     """一个期间的加权均价与它的构成。
 
     `weighted_average_unit_price` 为 `null` = 这个期间没有可换算的采购记录，
@@ -257,6 +295,17 @@ def period_stats_payload(stats: PeriodStats) -> dict[str, Any]:
         "weighted_average_unit_price": _decimal_or_none(
             stats.weighted_average_unit_price, format_price
         ),
+        "weighted_average_unit_price_in_display_unit": (
+            _decimal_or_none(
+                display_unit.price_per_display_unit(
+                    stats.total_amount, stats.total_base_quantity
+                ),
+                format_price,
+            )
+            if display_unit is not None
+            and stats.weighted_average_unit_price is not None
+            else None
+        ),
         "total_amount": format_money(stats.total_amount),
         "total_base_quantity": format_quantity(stats.total_base_quantity),
         "purchase_count": stats.purchase_count,
@@ -266,7 +315,31 @@ def period_stats_payload(stats: PeriodStats) -> dict[str, Any]:
     }
 
 
-def comparison_payload(view: ComparisonView) -> dict[str, Any]:
+def _display_change(
+    view: ComparisonView, display_unit: DisplayUnitView
+) -> Decimal | None:
+    """本期与基期在「平时怎么数」那个单位上的差额。
+
+    `change_amount` 为 `None` 时这里也必须是 `None`：那表示两期之中有一期没有可比
+    数据，而 0 会被读成「价格没变」——把「没有可比数据」显示成「没变」是在报告一个
+    未发生的事实（`comparison_payload` 的 docstring 同一条）。
+    """
+    if view.change_amount is None:
+        return None
+    current = display_unit.price_per_display_unit(
+        view.current.total_amount, view.current.total_base_quantity
+    )
+    base = display_unit.price_per_display_unit(
+        view.base.total_amount, view.base.total_base_quantity
+    )
+    if current is None or base is None:
+        return None
+    return current - base
+
+
+def comparison_payload(
+    view: ComparisonView, *, display_unit: DisplayUnitView | None = None
+) -> dict[str, Any]:
     """本期与基期的比较。
 
     ⚠️ `change_percent` 为 `null` 时**不要显示成 0%**：`status` 说明了是本期没数据、
@@ -276,9 +349,18 @@ def comparison_payload(view: ComparisonView) -> dict[str, Any]:
     return {
         "status": view.status,
         "reason": view.reason,
-        "current": period_stats_payload(view.current),
-        "base": period_stats_payload(view.base),
+        "current": period_stats_payload(view.current, display_unit=display_unit),
+        "base": period_stats_payload(view.base, display_unit=display_unit),
         "change_amount": _decimal_or_none(view.change_amount, format_price),
+        # ⚠️ 差额是**两个显示价相减**，不是把 `$/ml` 的差额乘 355：后者会把两次
+        # 舍入的误差一起放大（同 `price_per_display_unit()` 那条）。
+        # ⚠️ 涨跌**幅**（百分比）不换单位：比例换算前后是同一个数，再给一份
+        # `change_percent_in_display_unit` 只会让人以为那是另一个指标。
+        "change_amount_in_display_unit": (
+            _decimal_or_none(_display_change(view, display_unit), format_price)
+            if display_unit is not None
+            else None
+        ),
         "change_percent": _decimal_or_none(view.change_percent, format_percent),
     }
 
@@ -289,10 +371,15 @@ def price_history_payload(page: PriceHistoryPage) -> dict[str, Any]:
         "food_item": food_item_ref_payload(page.food_item),
         "currency": page.currency,
         "base_unit": page.base_unit,
+        "display_unit": display_unit_payload(page.display_unit),
         "items": [
             {
                 "purchase": purchase_payload(row.purchase),
-                "conversion": conversion_payload(row.conversion),
+                "conversion": conversion_payload(
+                    row.conversion,
+                    display_unit=page.display_unit,
+                    line_amount=row.purchase.line_amount,
+                ),
             }
             for row in page.items
         ],
@@ -312,8 +399,14 @@ def monthly_prices_payload(report: MonthlyPriceReport) -> dict[str, Any]:
         "food_item": food_item_ref_payload(report.food_item),
         "currency": report.currency,
         "base_unit": report.base_unit,
-        "months": [period_stats_payload(stats) for stats in report.months],
-        "comparison": comparison_payload(report.comparison),
+        "display_unit": display_unit_payload(report.display_unit),
+        "months": [
+            period_stats_payload(stats, display_unit=report.display_unit)
+            for stats in report.months
+        ],
+        "comparison": comparison_payload(
+            report.comparison, display_unit=report.display_unit
+        ),
         "excluded": exclusion_payload(report.excluded),
         "available_currencies": list(report.available_currencies),
         "notes": list(report.notes),
@@ -326,15 +419,23 @@ def weekly_prices_payload(report: WeeklyPriceReport) -> dict[str, Any]:
         "food_item": food_item_ref_payload(report.food_item),
         "currency": report.currency,
         "base_unit": report.base_unit,
-        "weeks": [period_stats_payload(stats) for stats in report.weeks],
-        "comparison": comparison_payload(report.comparison),
+        "display_unit": display_unit_payload(report.display_unit),
+        "weeks": [
+            period_stats_payload(stats, display_unit=report.display_unit)
+            for stats in report.weeks
+        ],
+        "comparison": comparison_payload(
+            report.comparison, display_unit=report.display_unit
+        ),
         "excluded": exclusion_payload(report.excluded),
         "available_currencies": list(report.available_currencies),
         "notes": list(report.notes),
     }
 
 
-def source_stats_payload(stats: SourceStats) -> dict[str, Any]:
+def source_stats_payload(
+    stats: SourceStats, *, display_unit: DisplayUnitView | None = None
+) -> dict[str, Any]:
     """一个采购来源的均价。
 
     `descriptions` 与 `pack_spec` 给出来是为了让人判断**可比性**：系统只保证
@@ -346,6 +447,16 @@ def source_stats_payload(stats: SourceStats) -> dict[str, Any]:
         "source_name_normalized": stats.source_name_normalized,
         "weighted_average_unit_price": format_price(
             stats.weighted_average_unit_price
+        ),
+        "weighted_average_unit_price_in_display_unit": (
+            _decimal_or_none(
+                display_unit.price_per_display_unit(
+                    stats.total_amount, stats.total_base_quantity
+                ),
+                format_price,
+            )
+            if display_unit is not None
+            else None
         ),
         "total_amount": format_money(stats.total_amount),
         "total_base_quantity": format_quantity(stats.total_base_quantity),
@@ -361,16 +472,46 @@ def source_stats_payload(stats: SourceStats) -> dict[str, Any]:
     }
 
 
+def _display_spread(report: SourceComparisonReport) -> Decimal | None:
+    """来源之间最贵与最便宜的差，按「平时怎么数」那个单位算。
+
+    ⚠️ 用 `sources` 的首尾而不是把 `spread_amount` 乘一遍：`sources` 已经按均价
+    从低到高排好（见 `source_comparison`），首尾就是最便宜与最贵那两家。
+    """
+    display_unit = report.display_unit
+    if display_unit is None or report.spread_amount is None or not report.sources:
+        return None
+    prices = [
+        display_unit.price_per_display_unit(
+            stats.total_amount, stats.total_base_quantity
+        )
+        for stats in report.sources
+    ]
+    if any(price is None for price in prices):
+        return None
+    return max(prices) - min(prices)  # type: ignore[type-var]
+
+
 def source_comparison_payload(report: SourceComparisonReport) -> dict[str, Any]:
     """来源比价。按均价从低到高排，`spread_*` 是最贵与最便宜的差。"""
     return {
         "food_item": food_item_ref_payload(report.food_item),
         "currency": report.currency,
         "base_unit": report.base_unit,
+        "display_unit": display_unit_payload(report.display_unit),
         "period": period_payload(report.period),
-        "sources": [source_stats_payload(stats) for stats in report.sources],
+        "sources": [
+            source_stats_payload(stats, display_unit=report.display_unit)
+            for stats in report.sources
+        ],
         "cheapest_source_normalized": report.cheapest_source_normalized,
         "spread_amount": _decimal_or_none(report.spread_amount, format_price),
+        # 最贵与最便宜的差额，同样是**两个显示价相减**而不是乘一遍。
+        "spread_amount_in_display_unit": (
+            _decimal_or_none(_display_spread(report), format_price)
+            if report.display_unit is not None
+            else None
+        ),
         "spread_percent": _decimal_or_none(report.spread_percent, format_percent),
         "excluded": exclusion_payload(report.excluded),
         "available_currencies": list(report.available_currencies),
@@ -402,7 +543,10 @@ def alerts_payload(report: AlertReport) -> dict[str, Any]:
                 "food_item": food_item_ref_payload(row.food_item),
                 "currency": row.currency,
                 "base_unit": row.base_unit,
-                "comparison": comparison_payload(row.comparison),
+                "display_unit": display_unit_payload(row.display_unit),
+                "comparison": comparison_payload(
+                    row.comparison, display_unit=row.display_unit
+                ),
             }
             for row in report.alerts
         ],

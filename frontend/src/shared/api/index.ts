@@ -2,7 +2,7 @@ import { apiRequest, apiRequestBinary, type BinaryResponse } from './request'
 import type {
   Category, CategoryKind, ExtractionJob, Health, ItemList, Page, FoodItem, FoodItemIntake, FoodItemSuggestions, MergePlan, Invoice, InvoiceLine, Purchase, PriceUnits, PriceHistory, MonthlyPrices, WeeklyPrices, SourcePrices, PriceAlerts, AlertSettings, IntakeBatch, IntakeBatchFile, IntakeGroupPage, IntakeItem,
   IntakeMoveResult, IntakeUnfinishedPage
-  , PackDecision, PackSpecContext
+  , PackDecision, PackSpec, PackSpecContext, PackLevel, PackChainPreview
 } from './types'
 
 export { ApiError, errorMessage, userMessage } from './errors'
@@ -589,6 +589,46 @@ export const getPackSpecContext = (query: {
 }) => apiRequest<PackSpecContext>(`/api/prices/pack-specs/context?${new URLSearchParams(
   Object.entries(query).filter(([, value]) => value !== undefined).map(([key, value]) => [key, String(value)])
 )}`)
+/**
+ * 把一条填到一半的包装链交给服务端折一次，拿回那句写给人看的话。
+ *
+ * ⚠️ **为什么不在前端乘**：`lineDraft.ts` 的四条契约之一是「数值全程是字符串、
+ * 不在前端做乘除」。界面上写着「= 8520 毫升」而入库冻结的是别的数，这种错不会
+ * 报错，也没有人会去对——所以预览和入库走的是同一个服务端函数。
+ */
+export const previewPackChain = (data: {
+  purchase_unit: string; base_unit: string; levels: PackLevel[]
+}) => apiRequest<PackChainPreview>('/api/prices/pack-chain/preview', { method: 'POST', data })
+/**
+ * 一条食材记过的全部常用规格。
+ *
+ * ⚠️ 这个端点一直都在，但**前端从来没调过**——于是「改过去定下的规格」在界面上
+ * 根本没有入口，人只能在下一次采购确认时顺手改（用户 2026-12-17 第 6 条点的正是
+ * 这件事：「也可以在这个页面修改过去定下的规格」）。
+ */
+export const getPackSpecs = (foodItemId: number) =>
+  apiRequest<Page<PackSpec>>(`/api/prices/pack-specs?${new URLSearchParams({
+    food_item_id: String(foodItemId), limit: '50',
+  })}`)
+/**
+ * 存一条常用规格的**整条链**：1 箱 = 24 罐、1 罐 = 355 毫升。
+ *
+ * ⚠️ **只影响以后的采购**。已入库的那些记录冻结的是当时乘出来的那个数，这里改不动
+ * 它们——那正是 `pack_specs`「每笔采购保存当时确认的规格快照」的原意。
+ *
+ * ⚠️ 链子必须一路走到能比价的计量单位，否则服务端 400。停在「罐」上不行：
+ * 一罐多少毫升要人说一次（U24，用户第 5 条）。
+ */
+export const savePackSpecChain = (data: {
+  food_item_id: number
+  purchase_unit: string
+  levels: PackLevel[]
+  source_name?: string | null
+  spec_text?: string | null
+  reason?: string | null
+}) => apiRequest<PackSpec & { levels?: PackLevel[] }>('/api/prices/pack-specs', {
+  method: 'POST', data,
+})
 export const createFoodItemWithPackSpec = (item: FoodItemInput, packSpec: PackDecision | null) =>
   apiRequest<FoodItem>('/api/prices/food-item-with-pack-spec', {
     method: 'POST', data: { item, pack_spec: packSpec }

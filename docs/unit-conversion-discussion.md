@@ -35,3 +35,19 @@
 ![新建食材流程中的基础单位和包装规格区域](unit-conversion-assets/food-item-creation.png)
 
 具体数据结构、录入流程及换算规则仍需后续讨论；本记录不预设方案。
+
+---
+
+## 已经做了（2026-12-17）
+
+三项需求在网页端 UX 第 7 次对话里实现。方案、用户当天拍板的四件事、验证结果和遗留项，
+写在 [`frontend/docs/ux-plan-web.md`](../frontend/docs/ux-plan-web.md) 第 7 次卡片的「结论」；
+界面侧的做法在 [`frontend/README.md`](../frontend/README.md) 的 F03 / F07 / F19，
+后端侧在 [`backend/README.md`](../backend/README.md) 的 5.10「多级包装链」。
+**本文只记当时的需求，不跟着改。**
+
+⚠️ 同一天用户试用后又给了 6 条反馈，其中两条**推翻了 2026-12-07 的 U21**：
+计件单位（箱 / 袋 / 瓶 / 罐……）不能再当食材的计价单位，必须一路换算到可计算的单位
+（上面第 3 节那句「可乐按箱作为计价单位入库」，结论是**不这么做**：改成按毫升计价、
+界面主显「$0.79/瓶」）。这件事记在 `backend/README.md` 5.10 的「U24」小节、
+`backend/docs/struct.md` 的 U21 条目上方，和 `PRODUCT.md` 术语表的「平时怎么数」。

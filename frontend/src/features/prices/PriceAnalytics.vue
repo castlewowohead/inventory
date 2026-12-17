@@ -3,6 +3,8 @@ import { computed, ref, watch } from 'vue'
 import { ApiError, errorMessage, getMonthlyPrices, getWeeklyPrices, getSourcePrices } from '../../shared/api'
 import type { MonthlyPrices, WeeklyPrices, PricePeriod, SourcePrices } from '../../shared/api'
 import { exclusionMessages } from './priceCopy'
+import { loadUnitCatalog, unitLabel, unitPriceText } from '../ingredients/unitCatalog'
+import type { DisplayUnit, PriceUnits } from '../../shared/api'
 
 const props = defineProps<{ foodItemId: number; currency: string | null; mode: 'weekly' | 'monthly' | 'sources'; revision: number }>()
 const emit = defineEmits<{ currencies: [codes: string[]]; periodChange: [period: 'weekly' | 'monthly'] }>()
@@ -15,6 +17,37 @@ const monthCount = ref(6)
 const weekCount = ref(6)
 const sourcePeriod = ref<'week' | 'month'>('week')
 let sequence = 0
+/**
+ * 单位目录。**这一页原先不读它**，于是图表轴标题、均价、来源比价一律印 `ml` / `lb`
+ * 这种库里的写法。读不到目录不拦住这一页：价格本身是对的。
+ */
+const unitCatalog = ref<PriceUnits | null>(null)
+void loadUnitCatalog().then(catalog => { unitCatalog.value = catalog }).catch(() => {})
+
+/** 单位的中文名；目录还没到就先用 token，不留空。 */
+function unitText(token: string | null | undefined): string {
+  return unitLabel(unitCatalog.value, token) || token || ''
+}
+
+/**
+ * 「$1.20/瓶（$0.0034/毫升）」——主显人话单位，副显可比单位（U24，2026-12-17）。
+ *
+ * ⚠️ 两个数都是服务端算好的，这里只拼字符串（见 `unitPriceText` 的说明）。
+ */
+function priceText(
+  base: string | null, display: string | null, baseUnit: string,
+  displayUnit: DisplayUnit | null, code: string,
+): string {
+  const symbol = code === 'USD' ? '$' : code === 'CNY' ? '¥' : `${code} `
+  return unitPriceText(unitCatalog.value, {
+    base, baseUnit, display, displayUnit, currencySymbol: symbol,
+  }) || '—'
+}
+
+/** 图表轴与 `aria-label` 上那个单位：有显示单位就用它，否则用基础单位。 */
+function axisUnit(report: MonthlyPrices | WeeklyPrices | SourcePrices): string {
+  return unitText(report.display_unit?.unit ?? report.base_unit)
+}
 const trend = computed(() => props.mode === 'weekly' ? weekly.value : monthly.value)
 const trendRows = computed(() => props.mode === 'weekly' ? weekly.value?.weeks ?? [] : monthly.value?.months ?? [])
 
@@ -26,7 +59,13 @@ function periodText(period: PricePeriod): string {
 }
 function comparisonText(report: MonthlyPrices | WeeklyPrices): string {
   const comparison = report.comparison
-  if (comparison.change_percent !== null) return `变化 ${comparison.change_percent}%（${money(comparison.change_amount, report.currency)}/${report.base_unit}）`
+  if (comparison.change_percent !== null) {
+    // ⚠️ 涨跌**幅**不换单位（比例换算前后是同一个数），换的只是后面那个差额。
+    const amount = priceText(
+      comparison.change_amount, comparison.change_amount_in_display_unit,
+      report.base_unit, report.display_unit, report.currency)
+    return `变化 ${comparison.change_percent}%（${amount}）`
+  }
   if (comparison.status === 'no_base_data') return '上个比较时段没有采购，暂无涨幅。'
   if (comparison.status === 'no_current_data') return '这个比较时段没有采购，暂无涨幅。'
   if (comparison.status === 'base_price_is_zero') return '上个比较时段的均价为 0，暂无涨幅。'
@@ -109,13 +148,13 @@ watch(() => [props.foodItemId, props.currency, props.mode, props.revision, month
       <text v-if="errorText" class="error" role="alert">{{ errorText }} <button class="link-button" @click="load">重试</button></text>
       <template v-if="trend && !loading">
         <view class="comparison">
-          <text>{{ mode === 'weekly' ? '本周' : '本月' }} {{ periodText(trend.comparison.current.period) }}：{{ money(trend.comparison.current.weighted_average_unit_price, trend.currency) }}/{{ trend.base_unit }}</text>
-          <text>{{ mode === 'weekly' ? '上周同期' : '上月同期' }} {{ periodText(trend.comparison.base.period) }}：{{ money(trend.comparison.base.weighted_average_unit_price, trend.currency) }}/{{ trend.base_unit }}</text>
+          <text>{{ mode === 'weekly' ? '本周' : '本月' }} {{ periodText(trend.comparison.current.period) }}：{{ priceText(trend.comparison.current.weighted_average_unit_price, trend.comparison.current.weighted_average_unit_price_in_display_unit, trend.base_unit, trend.display_unit, trend.currency) }}</text>
+          <text>{{ mode === 'weekly' ? '上周同期' : '上月同期' }} {{ periodText(trend.comparison.base.period) }}：{{ priceText(trend.comparison.base.weighted_average_unit_price, trend.comparison.base.weighted_average_unit_price_in_display_unit, trend.base_unit, trend.display_unit, trend.currency) }}</text>
           <text class="section-title">{{ comparisonText(trend) }}</text>
           <text v-if="trend.comparison.current.period.basis === 'month_to_date' || trend.comparison.current.period.basis === 'week_to_date'" class="muted">{{ mode === 'weekly' ? '本周与上周' : '本月与上月' }}按相同天数比较。</text>
         </view>
-        <view class="chart" role="img" :aria-label="`${mode === 'weekly' ? '周' : '月'}均价折线，单位 ${trend.currency}/${trend.base_unit}；无数据时段断开`">
-          <text class="axis-title">{{ trend.currency }}/{{ trend.base_unit }}</text>
+        <view class="chart" role="img" :aria-label="`${mode === 'weekly' ? '周' : '月'}均价折线，单位 ${trend.currency}/${axisUnit(trend)}；无数据时段断开`">
+          <text class="axis-title">{{ trend.currency }}/{{ axisUnit(trend) }}</text>
           <view class="plot">
             <view class="axis-labels"><text>{{ chart.max === null ? '—' : chart.max }}</text><text>{{ chart.min === null ? '—' : chart.min }}</text></view>
             <svg class="line-chart" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
@@ -134,13 +173,13 @@ watch(() => [props.foodItemId, props.currency, props.mode, props.revision, month
       <text v-if="loading" role="status">正在加载来源价格…</text>
       <text v-if="errorText" class="error" role="alert">{{ errorText }} <button class="link-button" @click="load">重试</button></text>
       <template v-if="sources && !loading">
-        <text class="muted">{{ periodText(sources.period) }} · 按每 {{ sources.base_unit }} 比较。价格也可能受规格和品质影响。</text>
+        <text class="muted">{{ periodText(sources.period) }} · 按每{{ axisUnit(sources) }}比较<template v-if="sources.display_unit">（库里按{{ unitText(sources.base_unit) }}存）</template>。价格也可能受规格和品质影响。</text>
         <text v-if="!sources.sources.length">该期间没有可比较的采购来源。</text>
         <text v-else class="section-title">平均价格最低：{{ sources.sources[0].source_name || '来源未填' }}</text>
-        <text v-if="sources.sources.length > 1 && sources.spread_amount !== null">最高与最低均价相差 {{ money(sources.spread_amount, sources.currency) }}/{{ sources.base_unit }}<template v-if="sources.spread_percent !== null">（{{ sources.spread_percent }}%）</template>。</text>
+        <text v-if="sources.sources.length > 1 && sources.spread_amount !== null">最高与最低均价相差 {{ priceText(sources.spread_amount, sources.spread_amount_in_display_unit, sources.base_unit, sources.display_unit, sources.currency) }}<template v-if="sources.spread_percent !== null">（{{ sources.spread_percent }}%）</template>。</text>
         <view v-for="(row, index) in sources.sources" :key="`${row.source_name_normalized}-${index}`" class="source-row">
-          <view class="source-head"><text class="section-title">{{ row.source_name || '来源未填' }} <text v-if="index === 0" class="badge">最低均价</text></text><text class="price">{{ money(row.weighted_average_unit_price, sources.currency) }}/{{ sources.base_unit }}</text></view>
-          <text class="muted">{{ row.purchase_count }} 笔采购 · {{ row.first_purchase_date }} 至 {{ row.latest_purchase_date }} · 共 {{ row.total_base_quantity }} {{ sources.base_unit }}</text>
+          <view class="source-head"><text class="section-title">{{ row.source_name || '来源未填' }} <text v-if="index === 0" class="badge">最低均价</text></text><text class="price">{{ priceText(row.weighted_average_unit_price, row.weighted_average_unit_price_in_display_unit, sources.base_unit, sources.display_unit, sources.currency) }}</text></view>
+          <text class="muted">{{ row.purchase_count }} 笔采购 · {{ row.first_purchase_date }} 至 {{ row.latest_purchase_date }} · 共 {{ row.total_base_quantity }} {{ unitText(sources.base_unit) }}</text>
           <text v-for="(description, i) in row.descriptions" :key="i">{{ description }}</text>
         </view>
         <view v-if="exclusionMessages(sources.excluded).length" class="footnotes"><text v-for="message in exclusionMessages(sources.excluded)" :key="message">{{ message }}</text></view>

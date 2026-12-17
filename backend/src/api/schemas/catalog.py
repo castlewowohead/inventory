@@ -49,6 +49,8 @@ def food_item_payload(view: FoodItemView) -> dict[str, Any]:
         "name_zh": view.name_zh,
         "specification": view.specification,
         "base_unit": view.base_unit,
+        # 「平时怎么数」那个单位由路由层补上，见 api/ingredients.py。
+        "display_unit": None,
         "category": category_ref_payload(view.category),
         # 步骤 10.13：这条是系统按关键词自动建的，还没人确认过。界面要标出来，
         # 否则一个猜错的分类会一直装成"老板自己选的"。

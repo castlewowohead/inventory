@@ -65,6 +65,7 @@ from src.models import (
     SOURCE_NAME_MAX_LENGTH,
     THRESHOLD_PERCENT_SCALE,
     UNIT_PRICE_SCALE,
+    FoodItem,
     PackSpec,
     PackSpecChange,
     PriceAlertSettings,
@@ -98,20 +99,26 @@ from src.services.catalog.units import (
     CALCULATION_PRECISION,
     DIMENSIONS,
     DIMENSION_LABELS,
+    FOOD_ITEM_BASE_UNITS,
     UNIT_LABELS,
+    UNIT_SYMBOLS,
     PACKAGE_DIMENSION_PREFIX,
     PACKAGING_UNIT_TOKENS,
     UNIT_FACTORS,
     VOLUME_SYSTEM,
+    MAX_PACK_CHAIN_LEVELS,
     UnitError,
     canonical_base_unit,
     canonical_packaging_unit,
     canonical_unit,
+    collapse_pack_chain,
     convert,
     dimension_of,
     find_pack_spec_in_description,
     is_packaging_unit,
     require_base_unit,
+    unit_display_label,
+    unit_label,
     units_of_dimension,
 )
 from src.services.shared.validation import (
@@ -423,6 +430,64 @@ class PackSpecPage:
 
 
 @dataclass(frozen=True, slots=True)
+class DisplayUnitView:
+    """「平时怎么数」——给人看的那个单位，以及它折成基础单位是多少（U24，2026-12-17）。
+
+    ### 这个东西为什么存在
+
+    U24 要求食材的基础单位必须是能比价的计量单位（毫升 / 克 / 个），理由是按箱存
+    就抓不到换包装的涨价。但代价是这个应用唯一的产出变成了 `$0.0021/ml`——
+    **没有人看得懂那个数**，而那恰恰是 U21 当初放开计件单位的头号理由。
+
+    解法是把「存什么」和「给人看什么」拆开：库里存毫升，界面上主显「$0.58/罐」，
+    毫升降成副显的小灰字。这一条不是我们发明的——`research_notes/` 里查到
+    WebstaurantStore 正是这么印的（`$42.99/Case` 旁边并排 `$0.15/Fluid Ounce`），
+    GS1 则把「件」当成 canonical 单位、把净含量挂成一个**独立属性**
+    （`BASE_UNIT_OR_EACH` + `net content`），Apicbase 的 `Is piece` 勾选框旁边写的
+    就是「One 'piece' will be seen as 33cl」。
+
+    ### 它是派生的，不是另存的一列
+
+    `unit` / `per_base` 都从 `pack_specs` 里那条链**现算**（见 `display_unit_for`），
+    没有新增任何表或列。这一条是刻意的：另存一列就会出现「列里写着罐、链子里写着
+    瓶」这种两头不一致，而且没有任何办法判断哪一头是对的。
+
+    ### 它不参与任何入账计算
+
+    换算、冻结、比价一律走 `base_unit`。这个结构只影响**显示**，所以即使派生错了，
+    算出来的钱也不会错——顶多是单位名字难看。`price_in_display_unit()` 是乘法发生
+    的唯一地方，**刻意放在服务层而不是前端**：前端自己乘就会和后端的舍入口径差一
+    分钱，而且那一分钱没有人会发现。
+    """
+
+    unit: str
+    label: str
+    base_unit: str
+    per_base: Decimal
+    text: str
+
+    def price_per_display_unit(
+        self, amount: Decimal | None, base_quantity: Decimal | None
+    ) -> Decimal | None:
+        """每显示单位多少钱 = 金额 × 每显示单位含多少基础单位 ÷ 基础单位数量。
+
+        ⚠️ **刻意不接受「每基础单位多少钱」再乘一遍**，哪怕那样写短得多。
+        已发布的 `$/ml` 是量化到 4 位小数的，再乘 355 会把舍入误差一起放大 355 倍：
+        实测 24 瓶 $28.80 的可乐，`$0.0034/ml × 355` 得到 **$1.207/瓶**，而真值是
+        $1.20——差 7 厘，而且差在"给人看的那个主数字"上。所以这里回到金额和数量
+        重算一次，两个单位各自量化一次，谁也不继承谁的误差。
+
+        ⚠️ `None` 不能当 0 处理：`None` 是「这一期没有算得出来的采购」，0 是「真的
+        免费」（赠品行）。`ConversionView` 的 docstring 守的是同一条。
+        """
+        if amount is None or base_quantity is None or base_quantity == 0:
+            return None
+        with localcontext() as context:
+            context.prec = CALCULATION_PRECISION
+            return quantize_price(amount * self.per_base / base_quantity)
+
+
+@dataclass(frozen=True, slots=True)
 class ConversionView:
     """一行采购记录换算到基础单位的结果，或者换不出来的原因。
 
@@ -511,6 +576,7 @@ class MonthlyPriceReport:
     food_item: FoodItemView
     currency: str
     base_unit: str
+    display_unit: DisplayUnitView | None
     months: tuple[PeriodStats, ...]
     comparison: ComparisonView
     excluded: ExclusionSummary
@@ -523,6 +589,7 @@ class WeeklyPriceReport:
     food_item: FoodItemView
     currency: str
     base_unit: str
+    display_unit: DisplayUnitView | None
     weeks: tuple[PeriodStats, ...]
     comparison: ComparisonView
     excluded: ExclusionSummary
@@ -541,6 +608,7 @@ class PriceHistoryPage:
     food_item: FoodItemView
     currency: str | None
     base_unit: str
+    display_unit: DisplayUnitView | None
     items: tuple[PriceHistoryRow, ...]
     total: int
     limit: int
@@ -572,6 +640,7 @@ class SourceComparisonReport:
     food_item: FoodItemView
     currency: str
     base_unit: str
+    display_unit: DisplayUnitView | None
     period: Period
     sources: tuple[SourceStats, ...]
     cheapest_source_normalized: str | None
@@ -594,6 +663,7 @@ class AlertRow:
     food_item: FoodItemView
     currency: str
     base_unit: str
+    display_unit: DisplayUnitView | None
     comparison: ComparisonView
 
 
@@ -655,7 +725,9 @@ class PriceService:
         packaging = canonical_packaging_unit(purchase_unit)
         if token is None:
             return {"purchase_unit": None, "is_packaging": False,
-                    "existing": None, "candidate": None, "needs_confirmation": False}
+                    "existing": None, "existing_levels": [],
+                    "max_levels": MAX_PACK_CHAIN_LEVELS,
+                    "candidate": None, "needs_confirmation": False}
         candidate = find_pack_spec_in_description(description if isinstance(description, str) else None)
         if food_item_id is not None:
             with self._database.unit_of_work() as session:
@@ -667,9 +739,15 @@ class PriceService:
                     purchase_unit_normalized=packaging,
                 ) if packaging else None)
                 existing = PackSpecView.of(spec) if spec else None
+                existing_levels = (self._existing_chain(
+                    session, food_item_id=item.id,
+                    source_name_normalized=normalize_name(source_name) if source_name else None,
+                    purchase_unit=packaging, base_unit=base,
+                ) if packaging and packaging != base else [])
         else:
             base = require_base_unit(base_unit, field="base_unit") if base_unit else None
             existing = None
+            existing_levels = []
         suggestion = ({"pack_size": format_decimal(candidate.pack_size),
                        "pack_unit": candidate.pack_unit, "spec_text": candidate.raw_text}
                       if candidate and candidate.usable else None)
@@ -687,9 +765,164 @@ class PriceService:
                 "spec_text": existing.spec_text,
                 "source_name": existing.source_name,
             } if existing else None),
+            "existing_levels": existing_levels,
+            "max_levels": MAX_PACK_CHAIN_LEVELS,
             "candidate": suggestion,
             "needs_confirmation": bool(packaging and token != base and (existing is None or change)),
             "change_suspected": change,
+        }
+
+    def display_unit(self, food_item_id: int) -> DisplayUnitView | None:
+        """一条食材的「平时怎么数」。自己开事务，给 API 层直接用。
+
+        ⚠️ **只给单条详情用，不要在列表里逐行调**：每次一条索引查询，列表上就是
+        N 次。食材库那张表上不显示这个——行里写「每毫升多少钱」本来就不是那张表的
+        内容，那是价格那一页的事。
+        """
+        with self._database.unit_of_work() as session:
+            food_item = self._require_food_item(session, food_item_id)
+            return self.display_unit_for(session, food_item)
+
+    @staticmethod
+    def display_unit_for(
+        session: Session, food_item: FoodItem | Any
+    ) -> DisplayUnitView | None:
+        """「平时怎么数」——从已记下的包装规格里派生出那个单位（U24，2026-12-17）。
+
+        规则一句话：**找一条「1 个计件单位 = N 个基础单位」的规格**，有就拿它当显示
+        单位。可乐的链是「1 箱 = 24 罐」+「1 罐 = 355 毫升」，后面那一条正好是这个
+        形状，于是显示单位就是「罐」。
+
+        ### 为什么只认直接落到基础单位的那一级
+
+        链子中间的「箱」也是个计件单位，但「1 箱 = 24 罐」的右边不是基础单位，
+        折算到毫升要再走一步。只认最内层有两个好处：
+
+        1. **那一级才是商品本身的属性**。一箱装 24 罐还是 12 罐是供应商的包装方式，
+           会变；一罐 355 毫升是这个商品是什么，基本不变。显示单位跟着会变的那一头
+           走，界面上的单位名就会随供应商改包装而跳动。
+        2. **换包装时涨价仍然看得见**。供应商把一箱从 24 罐改成 12 罐，`$/罐` 会
+           如实涨一倍——这正是 U24 要抓的东西。如果显示单位取「箱」，`$/箱` 一动
+           不动，等于把 U21 的毛病原样搬进显示层。
+
+        ### 多条候选怎么挑
+
+        取 `id` 最大的那条，也就是**最近记下的**。会出现多条是因为同一条食材可能
+        既有「1 瓶 = 500 毫升」又有「1 罐 = 355 毫升」（同一样饮料的两种包装）。
+        两个都对，挑不出"更对"的一个，所以挑最近用过的那个——它最可能是人此刻
+        心里想的那个。⚠️ 挑错的代价只是单位名字不合心意，**算出来的钱不会变**：
+        入账、冻结、比价一律走 `base_unit`，这个结构只影响显示。
+
+        没有任何可用规格时返回 `None`，界面就只显示基础单位——那正是今天的样子。
+        """
+        base_unit = food_item.base_unit
+        if not base_unit:
+            return None
+        specs = PackSpecRepository(session).list_for_food_items([food_item.id])
+        candidates = [
+            spec
+            for spec in specs
+            if spec.pack_unit == base_unit
+            and spec.purchase_unit_normalized in COUNTABLE_PACKAGE_UNITS
+            and spec.pack_size > 0
+        ]
+        if not candidates:
+            return None
+        spec = max(candidates, key=lambda row: row.id)
+        unit = spec.purchase_unit_normalized
+        return DisplayUnitView(
+            unit=unit,
+            label=unit_label(unit),
+            base_unit=base_unit,
+            per_base=spec.pack_size,
+            text=(
+                f"1 {unit_label(unit)} = "
+                f"{format_decimal(spec.pack_size)} {unit_label(base_unit)}"
+            ),
+        )
+
+    @staticmethod
+    def _existing_chain(
+        session: Session, *, food_item_id: int, source_name_normalized: str | None,
+        purchase_unit: str, base_unit: str,
+    ) -> list[dict[str, str]]:
+        """顺着已经记过的规格把一条链拼出来，供界面预填每一级（2026-12-17）。
+
+        「1 箱 = 24 瓶」存在 `(食材, 这家供应商, case)` 上，「1 瓶 = 355 毫升」存在
+        `(食材, 不限来源, bottle)` 上——内层那一级是商品本身的属性，不是某一家供应商
+        的包装方式，所以存成不限来源更可复用（查找顺序本来就是先精确来源、再不限来源）。
+
+        ⚠️ **这只是预填**。算价格用的仍然是冻结在每一笔采购上的那个乘积，
+        所以这里走到哪一级都不会改动任何已入库的记录。
+        """
+        repository = PackSpecRepository(session)
+        levels: list[dict[str, str]] = []
+        outer = purchase_unit
+        seen = {outer}
+        while len(levels) < MAX_PACK_CHAIN_LEVELS:
+            spec = repository.find_for_purchase(
+                food_item_id=food_item_id,
+                source_name_normalized=source_name_normalized if not levels else None,
+                purchase_unit_normalized=outer,
+            )
+            if spec is None or spec.pack_unit in seen:
+                break
+            levels.append({"pack_size": format_decimal(spec.pack_size),
+                           "pack_unit": spec.pack_unit})
+            seen.add(spec.pack_unit)
+            outer = spec.pack_unit
+            if dimension_of(outer) == dimension_of(base_unit):
+                break
+            if outer not in PACKAGING_UNIT_TOKENS:
+                break
+        return levels
+
+    def pack_chain_preview(
+        self, *, purchase_unit: Any, base_unit: Any, levels: Any,
+    ) -> dict[str, Any]:
+        """把界面上填到一半的那条链折一次，只为了把那句话写给人看。
+
+        ⚠️ **为什么这一步要走服务端**：前端的契约是「数值全程是字符串、不在前端做
+        乘除」（`frontend/README.md` F07 的四条契约之一）。界面上写着
+        「= 8520 毫升」而库里冻结的是别的数，这种错不会报错，也没有人会去对。
+        所以这个值和入库时冻结的那个值**出自同一个函数**（`collapse_pack_chain`），
+        不是两份各自算一遍的实现。
+        """
+        if not isinstance(levels, list):
+            raise ValidationError("levels 必须是数组。", details={"field": "levels"})
+        parsed: list[tuple[Decimal, Any]] = []
+        for index, level in enumerate(levels):
+            if not isinstance(level, dict):
+                raise ValidationError(f"第 {index + 1} 级格式无效。",
+                                      details={"field": f"levels.{index}"})
+            parsed.append((
+                parse_decimal(level.get("pack_size"), field=f"levels.{index}.pack_size",
+                              scale=PACK_SIZE_SCALE, allow_zero=False),
+                level.get("pack_unit"),
+            ))
+        target = require_base_unit(base_unit, field="base_unit")
+        try:
+            chain = collapse_pack_chain(purchase_unit, parsed, target_unit=target)
+        except UnitError as exc:
+            details = exc.details or {}
+            return {
+                "ok": False,
+                "text": None,
+                "pack_size": None,
+                "pack_unit": None,
+                "reason": str(exc),
+                "needs_more_levels": bool(details.get("needs_more_levels")),
+                "max_levels": MAX_PACK_CHAIN_LEVELS,
+            }
+        return {
+            "ok": True,
+            "text": chain.text,
+            "pack_size": format_decimal(chain.pack_size),
+            "pack_unit": chain.pack_unit,
+            "pack_unit_label": unit_label(chain.pack_unit),
+            "reason": None,
+            "needs_more_levels": False,
+            "max_levels": MAX_PACK_CHAIN_LEVELS,
         }
 
     def create_food_item_with_pack_spec(
@@ -709,15 +942,25 @@ class PriceService:
                 if not isinstance(pack_spec, dict) or pack_spec.get("mode") not in ("confirmed", "unknown"):
                     raise ValidationError("包装规格选择无效。", details={"field": "pack_spec"})
                 if pack_spec["mode"] == "confirmed":
-                    self.save_pack_spec(
-                        session=session, food_item_id=created.id,
-                        source_name=pack_spec.get("source_name"),
-                        purchase_unit=pack_spec.get("purchase_unit"),
-                        pack_size=pack_spec.get("pack_size"),
-                        pack_unit=pack_spec.get("pack_unit"),
-                        spec_text=pack_spec.get("spec_text"),
-                        reason=pack_spec.get("reason"),
-                    )
+                    if pack_spec.get("levels") is not None:
+                        self.save_pack_chain(
+                            session=session, food_item_id=created.id,
+                            source_name=pack_spec.get("source_name"),
+                            purchase_unit=pack_spec.get("purchase_unit"),
+                            levels=pack_spec.get("levels"),
+                            spec_text=pack_spec.get("spec_text"),
+                            reason=pack_spec.get("reason"),
+                        )
+                    else:
+                        self.save_pack_spec(
+                            session=session, food_item_id=created.id,
+                            source_name=pack_spec.get("source_name"),
+                            purchase_unit=pack_spec.get("purchase_unit"),
+                            pack_size=pack_spec.get("pack_size"),
+                            pack_unit=pack_spec.get("pack_unit"),
+                            spec_text=pack_spec.get("spec_text"),
+                            reason=pack_spec.get("reason"),
+                        )
             return created
 
     # --- 箱规维护 ---
@@ -766,12 +1009,19 @@ class PriceService:
         note: Any = None,
         change_kind: Any = "product_change",
         reason: Any = None,
+        allow_chain_link: bool = False,
         session: Session | None = None,
     ) -> tuple[PackSpecView, bool, int]:
         """新增或更新下一笔采购的常用规格，返回（视图, 是否新建, 0）。
 
         每笔采购保存自己的规格快照。更新常用规格只影响以后入库的采购；
         要更正旧采购，必须走逐笔更正接口并留下理由。
+
+        `allow_chain_link=True`（2026-12-17，第 7 次）表示这一条是**多级链子中间的
+        一环**（「1 箱 = 24 瓶」，而食材的价格单位是毫升）。这种情况下内部单位和基础
+        单位不同量纲是正常的，下一级才接得上，所以跳过那道兼容检查；整条链能不能
+        走到基础单位已经由 `collapse_pack_chain()` 在前面验过了。只有
+        `save_pack_chain()` 会传它——单独存一条箱规时那道检查照旧要拦。
         """
         unit_token = self._require_packaging_unit(purchase_unit)
         size = parse_decimal(
@@ -809,7 +1059,8 @@ class PriceService:
             food_item = self._require_food_item(session, food_item_id)
             # 箱规的内部单位必须能换到食材的基础单位，否则这条箱规存下来也算不出
             # 价格——而那时错误会表现为"价格还是出不来"，查起来要绕一圈。
-            self._require_compatible(inner_unit, food_item.base_unit)
+            if not allow_chain_link:
+                self._require_compatible(inner_unit, food_item.base_unit)
 
             repository = PackSpecRepository(session)
             existing = repository.find_exact(
@@ -872,6 +1123,70 @@ class PriceService:
                 affected,
             )
             return PackSpecView.of(spec), created, affected
+
+    def save_pack_chain(
+        self,
+        *,
+        food_item_id: Any,
+        purchase_unit: Any,
+        levels: Any,
+        source_name: Any = None,
+        spec_text: Any = None,
+        change_kind: Any = "product_change",
+        reason: Any = None,
+        session: Session | None = None,
+    ) -> tuple[PackSpecView, ...]:
+        """把一条多级链的每一级各存一条可复用的规格，最外层那条排在前面。
+
+        用户 2026-12-17 拍板：「每一级同时存成一条可复用的规格，下次预填」。
+
+        ⚠️ **最外层带供应商，里面几级不带**。「这家的一箱装 24 瓶」是这家供应商的
+        包装方式；「一瓶 355 毫升」是商品本身的属性，换一家供应商也一样。里面几级
+        存成「不限来源」之后，下一家供应商的单据只要确认最外面那一级就够了——查找
+        顺序本来就是先精确来源、再不限来源。
+
+        ⚠️ 这里**不碰任何已入库的采购**：那些记录冻结的是当时乘出来的那个数。
+        """
+        if not isinstance(levels, list) or not levels:
+            raise ValidationError("levels 必须是至少一级的数组。",
+                                  details={"field": "levels"})
+        parsed: list[tuple[Decimal, Any]] = []
+        for index, level in enumerate(levels):
+            if not isinstance(level, dict) or set(level) - {"pack_size", "pack_unit"}:
+                raise ValidationError(
+                    f"第 {index + 1} 级只能有 pack_size 与 pack_unit 两个字段。",
+                    details={"field": f"levels.{index}"})
+            parsed.append((
+                parse_decimal(level.get("pack_size"), field=f"levels.{index}.pack_size",
+                              scale=PACK_SIZE_SCALE, allow_zero=False),
+                level.get("pack_unit"),
+            ))
+        with self._database.unit_of_work(session) as session:
+            food_item = self._require_food_item(session, food_item_id)
+            try:
+                chain = collapse_pack_chain(
+                    purchase_unit, parsed, target_unit=food_item.base_unit)
+            except UnitError as exc:
+                raise ValidationError(
+                    str(exc), details=exc.details or {"field": "levels"}) from exc
+            saved: list[PackSpecView] = []
+            for index, level in enumerate(chain.levels):
+                view, _, _ = self.save_pack_spec(
+                    session=session,
+                    food_item_id=food_item.id,
+                    source_name=source_name if index == 0 else None,
+                    purchase_unit=level.outer_unit,
+                    pack_size=level.pack_size,
+                    pack_unit=level.pack_unit,
+                    # 原件证据只属于最外面那一级：纸上写的 `24x355ml` 说的是一箱，
+                    # 不是一瓶。把它抄到每一级会让「证据」指向错的那句话。
+                    spec_text=spec_text if index == 0 else None,
+                    change_kind=change_kind,
+                    reason=reason,
+                    allow_chain_link=index < len(chain.levels) - 1,
+                )
+                saved.append(view)
+            return tuple(saved)
 
     def delete_pack_spec(self, pack_spec_id: int) -> int:
         """删掉一条常用规格。历史采购的换算结果不受影响。"""
@@ -1032,6 +1347,7 @@ class PriceService:
                 food_item=FoodItemView.of(food_item),
                 currency=selected,
                 base_unit=food_item.base_unit,
+                display_unit=self.display_unit_for(session, food_item),
                 items=tuple(items[clean_offset : clean_offset + clean_limit]),
                 total=len(items),
                 limit=clean_limit,
@@ -1113,6 +1429,7 @@ class PriceService:
                 food_item=FoodItemView.of(food_item),
                 currency=selected or "",
                 base_unit=food_item.base_unit,
+                display_unit=self.display_unit_for(session, food_item),
                 months=tuple(series),
                 comparison=comparison,
                 excluded=excluded,
@@ -1170,6 +1487,7 @@ class PriceService:
                 food_item=FoodItemView.of(food_item),
                 currency=selected or "",
                 base_unit=food_item.base_unit,
+                display_unit=self.display_unit_for(session, food_item),
                 weeks=series,
                 comparison=comparison,
                 excluded=excluded,
@@ -1325,6 +1643,7 @@ class PriceService:
                 food_item=FoodItemView.of(food_item),
                 currency=selected or "",
                 base_unit=food_item.base_unit,
+                display_unit=self.display_unit_for(session, food_item),
                 period=Period(
                     key=f"{start.isoformat()}..{end.isoformat()}",
                     date_from=start,
@@ -1485,6 +1804,7 @@ class PriceService:
                         food_item=FoodItemView.of(food_item),
                         currency=item_currency,
                         base_unit=food_item.base_unit,
+                        display_unit=self.display_unit_for(session, food_item),
                         comparison=comparison,
                     )
                 )
@@ -1523,11 +1843,23 @@ class PriceService:
     def units_catalog() -> dict[str, Any]:
         """可选的单位、量纲与换算规则。纯静态，不查库。
 
-        这是**基础单位那一格的唯一数据源**：食材库的 `IngredientForm` 与入库前
-        那一页的「新建并使用」都从这里取（U19 定下「不让人手打」）。所以 U21 放开
-        计件单位之后，必须在这里**也**摆出来，否则后端认了、界面上选不到。
+        这是**所有单位选择器的唯一数据源**：食材库的 `IngredientForm`、入库前
+        那一页的「新建并使用」、发票行的采购单位、以及包装规格每一级，都从这里取
+        （U19 定下「不让人手打」）。四组单位全摆出来，由前端按场景筛——哪一组能用
+        不是前端猜的，看 `can_be_base_unit`。
 
-        每个单位带一份 `aliases`（`箱` / `CS` / `cases` → `case`）：界面要拿原件上
+        每个单位带四样东西：
+
+        - `label`：中文名（「千克」）。
+        - `symbol`：国际符号（`kg`），**只有重量和体积有**；`each` / `dozen` 和计件
+          单位是 `null`，理由见 `catalog/ingredients.py::UNIT_SYMBOLS`。
+        - `display_label`：拼好的「千克 (kg)」，省得三个前端各拼一遍还拼得不一样。
+        - `can_be_base_unit`：**这个单位能不能当食材的基础单位**（U24，2026-12-17）。
+          计件单位一律 `false`。这一条必须由后端说：前端照 `dimension.name` 猜
+          「`package:` 开头的就不能选」等于把业务规则抄了一份到界面上，下次放开
+          某个单位时两边会不一致。
+
+        每个单位还带一份 `aliases`（`箱` / `CS` / `cases` → `case`）：界面要拿原件上
         的单位去预填这一格，而原件写的是「箱」。不给别名的话前端只能拿 token 做
         字符串相等比较，于是中文写法一律对不上、这一格永远空着——U19 验收时留下
         的正是这个尾巴。
@@ -1541,6 +1873,9 @@ class PriceService:
             return {
                 "unit": token,
                 "label": UNIT_LABELS[token],
+                "symbol": UNIT_SYMBOLS.get(token),
+                "display_label": unit_display_label(token),
+                "can_be_base_unit": token in FOOD_ITEM_BASE_UNITS,
                 "per_reference_unit": (
                     format_decimal(factor) if factor is not None else None
                 ),
@@ -1561,8 +1896,11 @@ class PriceService:
                     }
                     for dimension in DIMENSIONS
                 ),
-                # 计件单位（U21）。**没有 `per_reference_unit`**：一瓶等于多少不是
+                # 计件单位。**没有 `per_reference_unit`**：一瓶等于多少不是
                 # 单位体系能回答的问题，摆一个 1 在那里会让人以为「1 瓶 = 1 个」。
+                # **也没有 `can_be_base_unit`**（U24，2026-12-17 推翻 U21）：这一组
+                # 仍然要发出去——采购单位和包装规格每一级都从这里选——但食材的
+                # 「价格按什么单位算」那一格必须把它们滤掉。
                 {
                     "name": PACKAGE_DIMENSION_PREFIX,
                     "label": DIMENSION_LABELS[PACKAGE_DIMENSION_PREFIX],
@@ -1575,9 +1913,11 @@ class PriceService:
             "packaging_units": sorted(PACKAGING_UNIT_TOKENS),
             "rules": [
                 "体积与重量之间不换算：没有密度，gallon 与 lb 不能互转。",
-                "按件计数的单位（bottle / can / case / pack…）可以当基础单位，"
-                "但它们之间以及和 lb / g / ml 之间都不自动换算：按箱计量、按箱入账"
-                "算得出价格；要把「箱」折成「瓶」或「磅」，得先有一条箱规。",
+                "按件计数的单位（bottle / can / case / pack…）不能当食材的基础单位："
+                "一箱有大有小，供应商把一箱装少一点、$/箱 一动不动，涨价就看不见了。"
+                "它们在采购单位和包装规格里照常合法。",
+                "要按「箱」买又要算得出价格，就填一条包装链：1 箱 = 24 罐、"
+                "1 罐 = 355 毫升。链子必须一路走到能比价的计量单位为止。",
                 "箱规说明的是「1 个包装单位 = 多少另一个单位」，内部单位不能和它"
                 "自己相同（「1 箱 = 6 箱」算不出任何价格）。",
                 f"体积单位按{VOLUME_SYSTEM}制（1 gallon = 3.785411784 L）。",
@@ -1634,8 +1974,8 @@ class PriceService:
                 pack_spec=None,
                 pack_spec_match=None,
                 reason=(
-                    f"采购单位 {purchase.purchase_unit!r} 既不是计量单位也不是"
-                    "包装单位，无法换算。请把这条记录的单位改成单据上实际的计量单位。"
+                    f"采购单位「{purchase.purchase_unit}」既不是计量单位也不是"
+                    "包装单位，换算不了。请把这条记录的单位改成单位目录里的一个。"
                 ),
             )
 
@@ -1648,8 +1988,9 @@ class PriceService:
                 pack_spec=None,
                 pack_spec_match=None,
                 reason=(
-                    f"这笔采购按 {packaging} 计价，入库时内容量未确认，"
-                    f"所以不生成每 {base_unit} 的价格。请更正这笔采购的包装规格。"
+                    f"这笔采购按{unit_label(packaging)}买，入库时没说一"
+                    f"{unit_label(packaging)}里装多少，所以算不出每"
+                    f"{unit_label(base_unit)}多少钱。请更正这笔采购的包装规格。"
                 ),
             )
         # Use the contents frozen on this purchase.  The mutable preferred spec
@@ -1874,21 +2215,28 @@ class PriceService:
 
     @staticmethod
     def _package_unit_notes(base_unit: str) -> tuple[str, ...]:
-        """基础单位是计件单位时要跟着统计一起说的那句话（U21）。
+        """基础单位是计件单位时要跟着统计一起说的那句话。
 
-        ⚠️ **这句话是放开计件单位的代价本身，不是客套**。按「箱」比价的食材，
-        供应商把一箱从 24 瓶改成 12 瓶时 `$/箱` 看起来**一点没涨**——而那正是这个
-        应用唯一要抓的事。口径与本模块第 3、7 条一致：不可比的东西不静默混算，
-        **数出来、摆在同一个响应里**。
+        ⚠️ **U24（2026-12-17）之后新数据里不该再出现这种食材**：`normalize_base_unit()`
+        已经不收计件单位了。这个分支留着是因为库里还有 U21 期间建下的旧食材，
+        它们的 `base_unit` 要人重新设一次（见 `scripts/clear_countable_base_units.py`），
+        在那之前统计照样要出，而且**必须把话说死**：按「箱」比价的食材，供应商把
+        一箱从 24 瓶改成 12 瓶时 `$/箱` 看起来**一点没涨**——那正是这个应用唯一要抓
+        的事。口径与本模块第 3、7 条一致：不可比的东西不静默混算，**数出来、摆在
+        同一个响应里**。
+
+        ⚠️ 别把这个分支删掉当"清理"。只要库里还可能有一条这样的食材，删掉它就等于
+        让那条食材的价格看起来和别的一样可信。
         """
         if base_unit not in PACKAGING_UNIT_TOKENS:
             return ()
+        label = unit_label(base_unit)
         return (
-            f"这条食材按「{base_unit}」计量，所以标准化价格是每 {base_unit} 多少钱。"
-            f"⚠️ 一{base_unit}里装多少没有登记：供应商改了包装规格的话，"
-            f"每 {base_unit} 的价格看起来不会变。"
-            f"想按里面的东西比价，就补一条「1 {base_unit} = 多少……」的箱规，"
-            "并把基础单位改成那个单位。",
+            f"⚠️ 这条食材的「价格按什么单位算」还停在「{label}」，这个口径已经作废："
+            f"{label}有大有小，供应商把一{label}装少一点，每{label}的价格看起来"
+            "一分都不会涨，而那正是这里要抓的东西。"
+            f"请把它改成一个能比较的单位（克 / 毫升 / 个 ……），"
+            f"并填一条「1 {label} = 多少」的换算。在那之前这条食材的价格只能当参考。",
         )
 
     @staticmethod
@@ -1897,8 +2245,12 @@ class PriceService:
         notes.extend(extra)
         if excluded.pending_pack_spec:
             notes.append(
-                f"有 {excluded.pending_pack_spec} 条旧采购记录的单位无法与食材单位统一，"
-                "未计入平均价格。请检查这些记录的采购单位。"
+                # ⚠️ 这句话是**纯文本**直出到界面（`{{ message }}`），不要写 markdown
+                # 的星号——界面上会原样露出来。
+                f"有 {excluded.pending_pack_spec} 条采购记录还没说一箱 / 一袋里装多少，"
+                "所以没计入平均价格。在下面逐笔点「更正本笔包装规格」补上即可。"
+                "在食材详情页改常用规格不会回头改这些旧账，那是故意的：已入库的记录"
+                "保留当时确认的规格，否则就看不出供应商换过包装。"
             )
         if excluded.undated:
             notes.append(
@@ -2045,13 +2397,35 @@ class PriceService:
 
     @staticmethod
     def _require_compatible(pack_unit: str, base_unit: str) -> None:
-        if dimension_of(pack_unit) != dimension_of(base_unit):
+        """这条箱规的内部单位换不换得到基础单位，换不到就拒绝。
+
+        ⚠️ **两种换不到要分开说**（2026-12-17 实打时撞出来的）：改之前不论哪一种都
+        回「没有密度不能把体积换成重量」，于是「1 箱 = 24 瓶」被拒时人看到的是一句
+        关于密度的话——瓶和毫升都是体积，跟密度一点关系都没有，而真正该做的是
+        **再填一级**「1 瓶 = 多少毫升」。
+        """
+        if dimension_of(pack_unit) == dimension_of(base_unit):
+            return
+        inner, target = unit_label(pack_unit), unit_label(base_unit)
+        if pack_unit in PACKAGING_UNIT_TOKENS:
             raise ValidationError(
-                f"箱规的单位 {pack_unit} 与食材的基础单位 {base_unit} 不是同一类"
-                f"计量（{dimension_of(pack_unit)} vs {dimension_of(base_unit)}）："
-                "没有密度不能把体积换成重量，这条箱规存下来也算不出价格。",
-                details={"field": "pack_unit", "base_unit": base_unit},
+                f"「1 {inner} = 多少{target}」还没人说过，所以这条规格停在{inner}上"
+                f"算不出价格。请把整条链一起填：先说一{inner}装多少{target}，"
+                "再存一次。",
+                details={
+                    "field": "pack_unit",
+                    "base_unit": base_unit,
+                    "reason": "needs_more_levels",
+                    "needs_more_levels": True,
+                },
             )
+        raise ValidationError(
+            f"{inner}和{target}不是同一类计量"
+            f"（{dimension_of(pack_unit)} vs {dimension_of(base_unit)}）："
+            "没有密度不能把体积换成重量，这条规格存下来也算不出价格。",
+            details={"field": "pack_unit", "base_unit": base_unit,
+                     "reason": "incompatible_dimension"},
+        )
 
     @staticmethod
     def _suggest_pack_spec(purchase: Purchase) -> PackSpecSuggestion | None:

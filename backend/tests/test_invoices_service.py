@@ -765,11 +765,12 @@ def test_a_food_item_can_be_created_while_confirming(
     assert line.food_item.name == "Jasmine Rice"
 
 
-@pytest.mark.parametrize("unit, expected", [("lbs", "lb"), ("case", "case")])
+@pytest.mark.parametrize("unit, expected", [("lbs", "lb"), ("个", "each")])
 def test_first_purchase_uses_its_unit_when_creating_food_item(
     invoice_service: InvoiceService, ingredient_service: IngredientService,
     unit: str, expected: str,
 ) -> None:
+    """单据上写的单位能当基础单位时，照抄，不用人再点一次。"""
     invoice = draft(invoice_service)
     line_id = invoice.lines[0].id
     invoice_service.update_line(invoice.id, line_id, purchase_unit=unit)
@@ -782,6 +783,43 @@ def test_first_purchase_uses_its_unit_when_creating_food_item(
 
     assert outcome.results[0].ok is True
     assert ingredient_service.search_food_items(query=f"First {unit}").items[0].base_unit == expected
+
+
+@pytest.mark.parametrize("unit", ["case", "箱", "bag"])
+def test_first_purchase_refuses_to_copy_a_countable_purchase_unit(
+    invoice_service: InvoiceService, ingredient_service: IngredientService,
+    unit: str,
+) -> None:
+    """⚠️ **这一条在 U24（2026-12-17）翻了**：`case` 原先照抄成 `base_unit`。
+
+    「照着这一行的单位建」是为了省事，但单据写「箱」时照抄过去，建出来的就是一条
+    按箱计价的食材——供应商把一箱装少一点，$/箱 一动不动。
+
+    ⚠️ 这里**不替他挑**一个计量单位：一箱装的是毫升还是克、装多少，单据上没有。
+    猜一个出来的后果不是报错，是那个编的数被一直拿去算价格。所以挡住，让他自己
+    挑一次，顺带填那条换算。
+
+    报错要带 `reason` 和 `unit_label`：界面据此说「填表的时候，写的是按「箱」记」，
+    而不是只甩一句「基础单位不合法」。
+    """
+    invoice = draft(invoice_service)
+    line_id = invoice.lines[0].id
+    invoice_service.update_line(invoice.id, line_id, purchase_unit=unit)
+
+    outcome = invoice_service.confirm_lines(invoice.id, options=[ConfirmOption(
+        line_id=line_id,
+        new_food_item={"name": f"First {unit}", "category_id": 5,
+                       "use_purchase_unit_as_base": True},
+    )])
+
+    result = outcome.results[0]
+    assert result.ok is False
+    assert result.error_details is not None
+    assert result.error_details["reason"] == "countable_package_unit"
+    assert result.error_message is not None
+    assert result.error_details["unit_label"] in result.error_message
+    # 挡住了就是真的没建，不能留一条半成品食材在库里。
+    assert ingredient_service.search_food_items(query=f"First {unit}").total == 0
 
 
 def test_first_purchase_splits_bilingual_description_into_food_names(

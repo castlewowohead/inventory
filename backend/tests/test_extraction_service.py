@@ -920,18 +920,25 @@ def test_two_lines_with_the_same_description_share_one_auto_created_item(
     assert first.food_item.id == second.food_item.id
 
 
-def test_a_packaging_unit_line_is_auto_created_with_the_paper_unit(
+def test_a_packaging_unit_line_is_not_auto_created_and_carries_the_paper_unit(
     migrated_database: Database, storage: LocalFileStorage, config: Config
 ) -> None:
-    """⚠️ **这一条在 U21 翻了一半**：单位是「箱」的行现在建得出来，base_unit = `case`。
+    """⚠️ **这一条在 U24（2026-12-17）翻回去了**：单位是「箱」的行**不自动建食材**。
 
-    翻的只是「箱」这一半。原来的断言是「箱 → 不建，让老板点一下基础单位」，
-    而实跑撞出来的事实是**那一下他点不下去**：这一行只能填 lb / g / ml，而纸上
-    写的是箱，他得先自己算出一箱等于多少（U19 那个怎么点都不动的按钮）。
-    现在记下纸面上那个单位——那是单据上的事实，不是兜底猜的值。
+    三次改动，每次的理由都不一样，都要留着：
 
-    ⚠️ 自动建出来的这条仍然 `needs_review`（10.13），而且价格响应里会说明
-    「一箱里装多少没有登记」（`PriceService._package_unit_notes`）。
+    - 最初：箱 → 不建，让老板点一下基础单位。
+    - U21（2026-12-07）：照纸面建，`base_unit = case`。理由是实跑撞出来「**那一下
+      他点不下去**」——这一格只能填 lb / g / ml，而纸上写的是箱，他得先自己算出
+      一箱等于多少。
+    - U24（今天）：**又不建了**。理由是按箱存就抓不到换包装的涨价。
+
+    U21 那句「他点不下去」今天仍然成立，所以 U24 不能只是回滚——它配了多级包装链
+    （不用自己乘）和这里带出去的 `unit_token`（界面能说「填表的时候，写的是按
+    「箱」记」，人就知道该填的是「1 箱 = 多少」而不是从头猜）。
+
+    ⚠️ 验的是 `unit_token` 而不只是 `unit_raw`：纸面可能写 `CS` / `cases` / `箱`，
+    归一在服务端做过一次，界面不该再做第二次。
     """
     recognizer = _StubRecognizer(
         [
@@ -951,12 +958,16 @@ def test_a_packaging_unit_line_is_auto_created_with_the_paper_unit(
     extraction.run_pending(limit=5)
 
     line = _line_of(invoices, view.id)
-    assert line.food_item is not None
-    assert line.food_item.base_unit == "case"
-    assert line.food_item.name == "WHEAT FLOUR"
-    assert line.food_item.needs_review is True
+    assert line.food_item is None
     assert line.food_item_match is not None
-    assert line.food_item_match["reason"] == "keyword_created"
+    match = line.food_item_match
+    assert match["reason"] == "needs_base_unit"
+    # 表单要预填好，老板只用点一下单位和那条换算。
+    assert match["suggested_name"] == "WHEAT FLOUR"
+    assert match["suggested_category_id"] is not None
+    # 纸面原文留着当证据，归一后的 token 一并给界面。
+    assert match["unit_raw"] == "箱"
+    assert match["unit_token"] == "case"
 
 
 def test_a_line_with_a_unit_nobody_defined_is_not_auto_created(
@@ -967,7 +978,12 @@ def test_a_line_with_a_unit_nobody_defined_is_not_auto_created(
     `samples/real/ground_truth/` 的 48 行里，34 行小票纸面**根本没印单位**——
     占 71%。给它们随便填一个 `each`，和步骤 09「算不出来时标准化价格是 `null`
     而不是 `0`」是同一类错误：把"不知道"写成一个具体的值，不报错、不可察觉，
-    然后喂进换算。U21 放开的是**认得出来的计件单位**，不是「什么都收」。
+    然后喂进换算。
+
+    ⚠️ U24 之后这一条和上一条**落到同一个分支**（`needs_base_unit`），但它们验的
+    不是同一件事，两条都要留着：上一条管的是「认得出来但当不了基础单位」的计件
+    单位，这一条管的是「根本认不出来」的写法。两者的界面文案不一样——前者能说
+    「写的是按箱记」，后者只能请人自己挑。
 
     做的是**把表单预填好**，让老板点一下基础单位。
     """

@@ -132,7 +132,7 @@ _TRAILING_UNIT_WORDS: Final[tuple[str, ...]] = (
     "doz", "dozen", "dozens", "打",
     # 包装（单据的数量格里同样会写 `20 箱`、`48 cans`）
     "case", "cases", "cs", "pack", "packs", "pk", "package",
-    "box", "boxes", "carton", "cartons", "bag", "bags",
+    "box", "boxes", "carton", "cartons", "ctn", "ctns", "bag", "bags",
     "can", "cans", "cup", "cups", "jar", "jars", "bottle", "bottles",
     "箱", "包", "袋", "件", "盒", "罐", "杯", "瓶",
 )

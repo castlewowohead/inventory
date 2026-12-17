@@ -1,12 +1,15 @@
 <script setup lang="ts">
-import { onMounted, ref, watch } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import IngredientPicker from '../ingredients/IngredientPicker.vue'
 import PriceAnalytics from './PriceAnalytics.vue'
 import PriceAlertsPanel from './PriceAlertsPanel.vue'
 import PackSpecConfirm from '../ingredients/PackSpecConfirm.vue'
 import { exclusionMessages } from './priceCopy'
+import {
+  canBeBaseUnit, loadUnitCatalog, resetUnitCatalog, unitLabel, unitPriceText
+} from '../ingredients/unitCatalog'
 import { ApiError, correctPurchasePackSpec, errorMessage, getFoodItem, getPriceHistory } from '../../shared/api'
-import type { FoodItem, PackDecision, PriceHistory } from '../../shared/api'
+import type { FoodItem, PackDecision, PriceHistory, PriceUnits } from '../../shared/api'
 
 const props = defineProps<{ foodItemId: number | null }>()
 const emit = defineEmits<{ select: [id: number | null]; back: [] }>()
@@ -26,6 +29,56 @@ const correctionPending = ref(false)
 const correctionReason = ref('')
 const correctionError = ref('')
 const correcting = ref(false)
+/**
+ * 单位目录。**这一页原先根本没读它**，于是价格旁边印的是 `ml`、`lb`、`case` 这种
+ * 库里的写法——食材库那张表 2026-12-17 已经改成印中文了，这一页当时漏了。
+ */
+const unitCatalog = ref<PriceUnits | null>(null)
+const unitsError = ref('')
+
+async function loadUnits() {
+  unitsError.value = ''
+  try {
+    unitCatalog.value = await loadUnitCatalog()
+  } catch (reason) {
+    // ⚠️ 读不到目录**不拦住这一页**：价格本身是对的，顶多单位名字退回成 token。
+    unitsError.value = errorMessage(reason)
+  }
+}
+function retryUnits() { resetUnitCatalog(); unitCatalog.value = null; void loadUnits() }
+
+/** 单位的中文名；目录还没到就先用 token，不留空。 */
+function unitText(token: string | null | undefined): string {
+  return unitLabel(unitCatalog.value, token) || token || ''
+}
+
+/**
+ * 「$1.20/瓶（$0.0034/毫升）」——主显人话单位，副显可比单位（U24，2026-12-17）。
+ *
+ * ⚠️ 两个数都是服务端算好的。自己拿 `per_base` 乘会和后端的舍入差一分钱
+ * （实测 `$0.0034 × 355 = $1.207`，真值 `$1.20`），而差的那一下正好在主数字上。
+ */
+function priceText(
+  base: string | null, display: string | null, currency: string | null,
+): string {
+  return unitPriceText(unitCatalog.value, {
+    base, baseUnit: history.value?.base_unit ?? item.value?.base_unit ?? '',
+    display, displayUnit: history.value?.display_unit ?? null,
+    currencySymbol: currencySymbol(currency),
+  })
+}
+
+/**
+ * 这条食材的「价格按什么单位算」还停在计件单位上——U21 期间建的旧数据。
+ *
+ * ⚠️ 这一句要摆在价格**旁边**，不是埋在 `notes` 里：那个口径下的价格看起来和别的
+ * 一样正常，而它抓不到换包装的涨价。后端在 `notes` 里也说了一遍，两处都要有。
+ */
+const legacyBaseUnit = computed(() =>
+  Boolean(item.value?.base_unit)
+  && Boolean(unitCatalog.value)
+  && !canBeBaseUnit(unitCatalog.value, item.value?.base_unit))
+
 let requestId = 0
 
 function showPrice(value: string | null): string {
@@ -114,7 +167,7 @@ async function saveCorrection(id: number) {
 }
 
 watch(() => props.foodItemId, () => { currency.value = null; availableCurrencies.value = []; void loadSelected(0) })
-onMounted(() => { void loadSelected() })
+onMounted(() => { void loadUnits(); void loadSelected() })
 </script>
 
 <template>
@@ -134,7 +187,23 @@ onMounted(() => { void loadSelected() })
 
     <template v-if="item && activeTab !== 'alerts'">
       <view class="toolbar ui-card">
-        <view><text class="section-title">采购价格</text><text class="muted">按每 {{ item.base_unit }} 比较</text></view>
+        <view>
+          <text class="section-title">采购价格</text>
+          <!--
+            ⚠️ 2026-12-17：原来这里印的是 `item.base_unit` 的原值（`ml` / `lb` / `case`）。
+            现在印中文，而且有「平时怎么数」那个单位时**以它为主**（U24）：
+            「按每瓶比较（库里按毫升存）」。
+          -->
+          <text class="muted">
+            按每{{ unitText(history?.display_unit?.unit ?? item.base_unit) }}比较<template
+              v-if="history?.display_unit">（库里按{{ unitText(item.base_unit) }}存，换别家的{{ unitText(history.display_unit.unit) }}大小不一样时按{{ unitText(item.base_unit) }}比）</template>
+          </text>
+          <text v-if="history?.display_unit" class="muted">平时怎么数：{{ history.display_unit.text }}</text>
+          <text v-if="legacyBaseUnit" class="warning" role="alert">
+            这条食材的「价格按什么单位算」还停在「{{ unitText(item.base_unit) }}」，这个口径已经作废：{{ unitText(item.base_unit) }}有大有小，供应商装少一点，单价看起来一分都不会涨。请到食材库把它改成克 / 毫升 / 个之类能比较的单位，并填一条换算。
+          </text>
+          <text v-if="unitsError" class="muted">单位名称没读到（{{ unitsError }}），下面先按系统写法显示。<button class="ui-button secondary" @click="retryUnits">重试</button></text>
+        </view>
         <view v-if="availableCurrencies.length > 1" class="currency-control">
           <label for="price-currency">币种</label>
           <select id="price-currency" class="ui-input" :value="currency || ''" @change="selectCurrency(($event.target as HTMLSelectElement).value)">
@@ -156,9 +225,9 @@ onMounted(() => { void loadSelected() })
           <view class="row-head"><text class="section-title">{{ row.purchase.purchase_date || '日期未填' }}<template v-if="row.purchase.source_name"> · {{ row.purchase.source_name }}</template></text></view>
           <text v-if="row.purchase.original_description" class="description">{{ row.purchase.original_description }}</text>
           <text>购买 {{ row.purchase.quantity ?? '—' }} {{ row.purchase.purchase_unit || '' }} · 共 {{ currencySymbol(row.purchase.currency) }}{{ row.purchase.line_amount ?? '—' }}</text>
-          <text v-if="row.purchase.pack_size" class="muted">本笔内容量：1 {{ row.purchase.purchase_unit }} = {{ row.purchase.pack_size }} {{ row.purchase.pack_unit }}{{ row.purchase.pack_spec_provenance === 'legacy_inferred' ? '（旧数据按迁移时常用规格推定，待核实）' : '' }}</text>
+          <text v-if="row.purchase.pack_size" class="muted">本笔内容量：1 {{ unitText(row.purchase.purchase_unit) }} = {{ row.purchase.pack_size }} {{ unitText(row.purchase.pack_unit) }}{{ row.purchase.pack_spec_provenance === 'legacy_inferred' ? '（旧数据按迁移时常用规格推定，待核实）' : '' }}</text>
           <view class="price-line">
-            <text v-if="row.conversion.status === 'available'" class="price-value">每 {{ row.conversion.base_unit }} {{ currencySymbol(row.purchase.currency) }}{{ showPrice(row.conversion.normalized_unit_price) }}</text>
+            <text v-if="row.conversion.status === 'available'" class="price-value">{{ priceText(showPrice(row.conversion.normalized_unit_price), row.conversion.normalized_unit_price_in_display_unit, row.purchase.currency) }}</text>
             <text v-else class="price-value muted">暂不能比较单价</text>
             <text v-if="row.conversion.status === 'pending_pack_spec'" class="warning">本笔包装内容量待补，暂不生成标准化价格。</text>
             <text v-else-if="row.conversion.status === 'unit_unknown'" class="warning">采购单位无法识别，请检查采购记录。</text>

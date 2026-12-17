@@ -261,25 +261,63 @@ def test_quick_add_needs_only_three_fields(migrated_client: FlaskClient) -> None
     assert payload["category"]["name"] == MEAT
 
 
+FOOD_ITEM_KEYS = {
+    "id",
+    "name",
+    "name_zh",
+    "specification",
+    "base_unit",
+    "display_unit",
+    "category",
+    "needs_review",
+    "created_at",
+    "updated_at",
+}
+
+
 def test_food_item_payload_shape(migrated_client: FlaskClient) -> None:
     payload = create_item(
         migrated_client, name="Chicken Breast", category_id=category_id(migrated_client)
     )
 
-    assert set(payload) == {
-        "id",
-        "name",
-        "name_zh",
-        "specification",
-        "base_unit",
-        "category",
-        "needs_review",
-        "created_at",
-        "updated_at",
-    }
+    assert set(payload) == FOOD_ITEM_KEYS
     assert set(payload["category"]) == {"id", "name", "name_zh", "kind"}
     # 老板自己在界面上建的食材是他亲手填的，不需要再确认一次。
     assert payload["needs_review"] is False
+
+
+def test_only_the_detail_route_fills_in_the_display_unit(
+    migrated_client: FlaskClient,
+) -> None:
+    """「平时怎么数」只有单条详情算，列表里一律是 `null`（U24，2026-12-17）。
+
+    ⚠️ 两边的**键一个不差**，差的只是值。少一个键的话前端得写两种类型；而列表里
+    真去派生就是 N 次 `pack_specs` 查询，食材库那张表上又不显示价格。
+
+    ⚠️ 这里刻意**先建好一条链再查**：没有链的时候两边都是 `null`，这条测试就等于
+    什么都没验。
+    """
+    item_id = create_item(
+        migrated_client, name="Cola", category_id=category_id(migrated_client),
+        base_unit="ml",
+    )["id"]
+    chain = migrated_client.post("/api/prices/pack-specs", json={
+        "food_item_id": item_id, "purchase_unit": "箱",
+        "levels": [{"pack_size": "24", "pack_unit": "瓶"},
+                   {"pack_size": "355", "pack_unit": "ml"}],
+    })
+    assert chain.status_code == 201, chain.get_json()
+
+    detail = migrated_client.get(f"/api/food-items/{item_id}").get_json()
+    assert set(detail) == FOOD_ITEM_KEYS
+    assert detail["display_unit"] == {
+        "unit": "bottle", "label": "瓶", "base_unit": "ml",
+        "per_base": "355", "text": "1 瓶 = 355 毫升",
+    }
+
+    listed = migrated_client.get("/api/food-items?q=Cola").get_json()["items"][0]
+    assert set(listed) == FOOD_ITEM_KEYS
+    assert listed["display_unit"] is None
 
 
 def test_create_food_item_with_all_fields(migrated_client: FlaskClient) -> None:
@@ -313,14 +351,18 @@ def test_quick_add_required_fields_are_enforced(
     assert error_of(response)["details"]["missing_fields"]
 
 
-def test_a_countable_package_base_unit_is_accepted(
+def test_a_countable_package_base_unit_is_rejected_with_the_next_step(
     migrated_client: FlaskClient,
 ) -> None:
-    """⚠️ **这一条在 U21 翻了**：`base_unit: "箱"` 原先是 400。
+    """⚠️ **这一条在 U24（2026-12-17）翻回去了**：`base_unit: "箱"` 又是 400。
 
-    翻的理由见 `tests/test_ingredients_service.py` 里那条同名替换。这里验的是
-    **接口这一层也放行**，而且原件上的中文写法在服务端就归一成 token——不然界面
-    得自己认「箱 = case」，而「什么写法算同一个单位」就有了第二份定义。
+    来龙去脉见 `tests/test_ingredients_service.py` 里那条同名替换。这里验的是接口
+    这一层**也**挡住，而且 `details` 要带够界面做事所需的东西：
+
+    - `reason` 让界面能把这种错和「这个词我不认识」分开——前者该引导人去填换算，
+      后者只能让他重选。
+    - `allowed` 是界面渲染候选用的，里面不能有计件单位，否则等于把「箱」摆回去
+      让人点、点完再报一次同样的错。
     """
     response = migrated_client.post(
         "/api/food-items",
@@ -331,17 +373,45 @@ def test_a_countable_package_base_unit_is_accepted(
         },
     )
 
-    assert response.status_code == 201, response.get_json()
-    assert response.get_json()["base_unit"] == "case"
+    assert response.status_code == 400, response.get_json()
+    error = error_of(response)
+    assert error["details"]["field"] == "base_unit"
+    assert error["details"]["reason"] == "countable_package_unit"
+    assert error["details"]["unit"] == "case"
+    assert "case" not in error["details"]["allowed"]
+    # 报错要说下一步：填一条换算，而不是「这一格填不了」。
+    assert "换算" in error["message"]
 
 
-def test_an_undefined_base_unit_is_still_rejected_with_both_tiers_listed(
+def test_each_is_still_a_valid_base_unit_over_the_api(
     migrated_client: FlaskClient,
 ) -> None:
-    """放开计件单位不等于什么都收，而且那句话要把**两段**可选值都摆出来。
+    """「个」照收，而且中文写法在服务端归一成 token（U24 没碰这一半）。
 
-    ⚠️ 只摆计量单位的话，人看到的仍然是「请选 lb / g / ml…」——他要的「箱」
-    明明合法却没出现在清单里，于是他照旧以为这一格填不了。
+    ⚠️ 归一必须在服务端做：让界面自己认「个 = each」，「什么写法算同一个单位」
+    就有了第二份定义。
+    """
+    response = migrated_client.post(
+        "/api/food-items",
+        json={
+            "name": "Egg",
+            "category_id": category_id(migrated_client),
+            "base_unit": "个",
+        },
+    )
+
+    assert response.status_code == 201, response.get_json()
+    assert response.get_json()["base_unit"] == "each"
+
+
+def test_an_undefined_base_unit_is_rejected_listing_only_comparable_units(
+    migrated_client: FlaskClient,
+) -> None:
+    """认不出来的写法 → 400，清单里**只有能比较的单位**（U24）。
+
+    ⚠️ 这一条与它替换掉的那条相反。原来要求把「两段」都摆出来，理由是「他要的
+    『箱』明明合法却没出现在清单里」。U24 之后「箱」在这一格**不合法**了，
+    再把它摆进清单就是让人点一个会被拒的选项。
     """
     response = migrated_client.post(
         "/api/food-items",
@@ -354,7 +424,8 @@ def test_an_undefined_base_unit_is_still_rejected_with_both_tiers_listed(
 
     assert response.status_code == 400
     error = error_of(response)
-    assert "lb" in error["message"] and "case" in error["message"]
+    assert "lb" in error["message"]
+    assert "case" not in error["message"]
     assert error["details"]["field"] == "base_unit"
 
 

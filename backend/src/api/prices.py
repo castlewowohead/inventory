@@ -59,6 +59,7 @@ from src.api.schemas.request import (
     reject_unknown_fields,
     require_present,
 )
+from src.errors import ValidationError
 from src.factory import get_database
 from src.services.catalog.ingredients import DEFAULT_LIMIT, MAX_LIMIT
 from src.services.purchasing.prices import DEFAULT_MONTHS, DEFAULT_WEEKS, PriceService
@@ -72,17 +73,20 @@ PACK_SPEC_FIELDS = (
     "purchase_unit",
     "pack_size",
     "pack_unit",
+    # 多级写法（2026-12-17，第 7 次）：`levels` 代替 `pack_size` + `pack_unit`，
+    # 一级一条地存，最外层带供应商、里面几级不限来源。两种写法不能一起送。
+    "levels",
     "spec_text",
     "note",
     "change_kind",
     "reason",
 )
 # `source_name` 不必填：留空表示「不限来源」，手工录入时常常没有来源名。
+# `pack_size` / `pack_unit` 也不在这里：多级写法用 `levels` 代替它们，
+# 「二选一必须有一个」由处理函数判断，写成必填会把多级那条路堵死。
 PACK_SPEC_REQUIRED_FIELDS = (
     "food_item_id",
     "purchase_unit",
-    "pack_size",
-    "pack_unit",
 )
 ALERT_SETTINGS_FIELDS = ("enabled", "threshold_percent")
 
@@ -180,6 +184,27 @@ def pack_spec_context() -> tuple[Response, int]:
     return jsonify(context), 200
 
 
+@prices_bp.post("/pack-chain/preview")
+def preview_pack_chain() -> tuple[Response, int]:
+    """把一条多级包装链折一次，只回那句写给人看的话和乘出来的值。
+
+    ⚠️ **不写任何东西**，所以是 POST 却没有副作用：`levels` 是个数组，塞进查询串
+    要自己编一套编码，而那套编码就是第二处要和后端对齐的地方。
+
+    ⚠️ 换不出来时返回 **200 + `ok:false` + 人话原因**，不是 400：人正一格一格地填，
+    填到一半当然还换不出来，那不是「请求错了」。界面按 `needs_more_levels` 决定
+    要不要把「再加一级」摆出来。
+    """
+    payload = json_object(request)
+    reject_unknown_fields(payload, ("purchase_unit", "base_unit", "levels"))
+    require_present(payload, ("purchase_unit", "base_unit", "levels"))
+    return jsonify(service().pack_chain_preview(
+        purchase_unit=payload.get("purchase_unit"),
+        base_unit=payload.get("base_unit"),
+        levels=payload.get("levels"),
+    )), 200
+
+
 @prices_bp.post("/food-item-with-pack-spec")
 def create_food_item_with_pack_spec() -> tuple[Response, int]:
     payload = json_object(request)
@@ -231,6 +256,31 @@ def save_pack_spec() -> tuple[Response, int]:
     payload = json_object(request)
     reject_unknown_fields(payload, PACK_SPEC_FIELDS)
     require_present(payload, PACK_SPEC_REQUIRED_FIELDS)
+    levels = payload.get("levels")
+    if levels is not None:
+        if payload.get("pack_size") is not None or payload.get("pack_unit") is not None:
+            raise ValidationError(
+                "包装规格要么按一级填（pack_size / pack_unit），"
+                "要么按多级填（levels），不能两种一起送。",
+                details={"field": "levels"})
+        saved = service().save_pack_chain(
+            food_item_id=payload.get("food_item_id"),
+            source_name=payload.get("source_name"),
+            purchase_unit=payload.get("purchase_unit"),
+            levels=levels,
+            spec_text=payload.get("spec_text"),
+            change_kind=payload.get("change_kind", "product_change"),
+            reason=payload.get("reason"),
+        )
+        body = pack_spec_payload(saved[0])
+        body["levels"] = [pack_spec_payload(view) for view in saved]
+        body["created"] = True
+        body["affected_purchase_count"] = 0
+        body["notice"] = (
+            "这条包装链的每一级都存成了以后采购的常用规格；"
+            "已入库采购的内容量和价格保持原样。")
+        return jsonify(body), 201
+    require_present(payload, ("pack_size", "pack_unit"))
     view, created, affected = service().save_pack_spec(
         food_item_id=payload.get("food_item_id"),
         source_name=payload.get("source_name"),

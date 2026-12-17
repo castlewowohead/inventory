@@ -937,7 +937,8 @@ class PurchaseService:
     ) -> tuple[Decimal | None, str | None, str | None, str | None, int | None, str | None]:
         """Freeze a confirmed package at booking; a later template edit is irrelevant."""
         from src.services.catalog.units import (
-            canonical_packaging_unit, canonical_base_unit, convert,
+            MAX_PACK_CHAIN_LEVELS,
+            canonical_packaging_unit, canonical_base_unit, collapse_pack_chain, convert,
             find_pack_spec_in_description, require_base_unit, UnitError,
         )
         unit = canonical_packaging_unit(clean["purchase_unit"])
@@ -956,27 +957,60 @@ class PurchaseService:
             if decision["mode"] == "unknown":
                 return None, None, None, "unknown", None, None
             if decision["mode"] == "confirmed":
+                item = FoodItemRepository(session).get(food_item_id)
+                assert item is not None
+                text = optional_text(decision.get("spec_text"), field="spec_text", max_length=60)
+                # 多级写法（2026-12-17，第 7 次）：界面送上来的是**每一级的原始数字**，
+                # 乘法在 `collapse_pack_chain()` 里做。冻结到这一笔采购上的是乘积，
+                # 所以以后谁改「1 瓶 = 355 毫升」都不会改动这一笔的价格。
+                levels = decision.get("levels")
+                if levels is not None:
+                    if decision.get("pack_size") is not None or decision.get("pack_unit") is not None:
+                        raise ValidationError(
+                            "包装规格要么按一级填（pack_size / pack_unit），"
+                            "要么按多级填（levels），不能两种一起送。",
+                            details={"field": "levels"})
+                    if not isinstance(levels, list) or not levels:
+                        raise ValidationError("levels 必须是至少一级的数组。",
+                                              details={"field": "levels"})
+                    parsed: list[tuple[Decimal, Any]] = []
+                    for index, level in enumerate(levels):
+                        if not isinstance(level, dict) or set(level) - {"pack_size", "pack_unit"}:
+                            raise ValidationError(
+                                f"第 {index + 1} 级只能有 pack_size 与 pack_unit 两个字段。",
+                                details={"field": f"levels.{index}"})
+                        parsed.append((
+                            parse_decimal(level.get("pack_size"),
+                                          field=f"levels.{index}.pack_size",
+                                          scale=QUANTITY_SCALE, allow_zero=False),
+                            level.get("pack_unit"),
+                        ))
+                    try:
+                        chain = collapse_pack_chain(unit, parsed, target_unit=item.base_unit)
+                    except UnitError as exc:
+                        raise ValidationError(str(exc), details=exc.details or {"field": "levels"}) from exc
+                    return chain.pack_size, chain.pack_unit, text, "confirmed", None, "confirmed"
                 size = parse_decimal(decision.get("pack_size"), field="pack_size",
                                      scale=QUANTITY_SCALE, allow_zero=False)
                 inner = require_base_unit(decision.get("pack_unit"), field="pack_unit")
                 if inner == unit:
                     raise ValidationError("包装内容单位不能与采购包装单位相同。",
                                           details={"field": "pack_unit"})
-                item = FoodItemRepository(session).get(food_item_id)
-                assert item is not None
                 try:
                     convert(size, inner, item.base_unit)
                 except UnitError as exc:
                     raise ValidationError(str(exc), details={"field": "pack_unit"}) from exc
-                text = optional_text(decision.get("spec_text"), field="spec_text", max_length=60)
                 return size, inner, text, "confirmed", None, "confirmed"
-        spec = PackSpecRepository(session).find_for_purchase(
+        # 顺着常用规格走出整条链（2026-12-17，第 7 次）。走到底才冻结，理由见下。
+        chain = PackSpecRepository(session).chain_for_purchase(
             food_item_id=food_item_id,
             source_name_normalized=clean["source_name_normalized"],
             purchase_unit_normalized=unit,
+            max_levels=MAX_PACK_CHAIN_LEVELS,
         )
-        if spec is None:
+        if not chain:
             return None, None, None, "unknown", None, None
+        spec = chain[0]
         candidate = find_pack_spec_in_description(clean["original_description"])
         if candidate and candidate.usable and (
             candidate.pack_size != spec.pack_size or candidate.pack_unit != spec.pack_unit
@@ -984,7 +1018,30 @@ class PurchaseService:
             # The paper suggests a changed package.  Never silently use the old one.
             if decision is None or decision["mode"] != "existing":
                 return None, None, candidate.raw_text, "unknown", None, None
-        return (spec.pack_size, spec.pack_unit, spec.spec_text, "preferred", spec.id,
+        # ⚠️ **冻结的是整条链的乘积，不是最外面那一级**（2026-12-17）。
+        #
+        # 原先这里只冻 `chain[0]`，于是可乐这种两级的商品会冻下「1 箱 = 24 瓶」，
+        # 而算价格那一步要的是毫升——`convert(24, 'bottle', 'ml')` 报错，这一行就
+        # 永远停在 `incompatible_unit`。**走多级链这件事从入库那一侧看是通的
+        # （界面送 `levels`），从「按常用规格自动推定」这一侧原先是断的**，
+        # 而后者才是第二次买同一样东西时走的那条路。
+        #
+        # 链子走不到计量单位时（人只确认了外面那一级）**不冻任何东西**：
+        # 冻一个半截的乘积等于把「我还不知道里面装多少」写成一个具体的数。
+        item = FoodItemRepository(session).get(food_item_id)
+        assert item is not None
+        try:
+            collapsed = collapse_pack_chain(
+                unit,
+                [(level.pack_size, level.pack_unit) for level in chain],
+                target_unit=item.base_unit,
+            )
+        except UnitError:
+            # 链子还没接到能比价的单位上，或者接错了量纲。两种都当「还不知道」处理
+            # ——价格那一侧会把这一行标成待补规格，并把原因说给人听。
+            return None, None, spec.spec_text, "unknown", None, None
+        return (collapsed.pack_size, collapsed.pack_unit, spec.spec_text, "preferred",
+                spec.id,
                 "exact_source" if spec.source_name_normalized is not None else "any_source")
 
     # --- 查询 ---
