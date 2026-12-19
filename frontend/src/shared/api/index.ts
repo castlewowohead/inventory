@@ -36,7 +36,7 @@ export interface FoodItemInput {
   name_zh: string | null
   specification: string | null
 }
-export const updateFoodItem = (id: number, data: FoodItemInput) =>
+export const updateFoodItem = (id: number, data: Partial<FoodItemInput>) =>
   apiRequest<FoodItem>(`/api/food-items/${id}`, { method: 'PATCH', data: { ...data } })
 export const deleteFoodItem = (id: number) =>
   apiRequest<void>(`/api/food-items/${id}`, { method: 'DELETE' })

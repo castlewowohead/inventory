@@ -31,6 +31,34 @@ def history(client: FlaskClient, item_id: int) -> dict[int, dict]:
     return {row["purchase"]["id"]: row for row in response.get_json()["items"]}
 
 
+def test_pack_confirmation_depends_on_current_unit_and_reusable_spec(
+    migrated_client: FlaskClient,
+) -> None:
+    client = migrated_client
+    food_id = item(client, "Chicken Gizzard", "lb")
+    purchase(client, food_id, unit="lb", price="4.00")
+
+    def context(unit: str) -> dict:
+        response = client.get("/api/prices/pack-specs/context", query_string={
+            "food_item_id": food_id, "purchase_unit": unit,
+            "source_name": "Supplier A",
+        })
+        assert response.status_code == 200, response.get_json()
+        return response.get_json()
+
+    assert context("lb")["needs_confirmation"] is False
+    assert context("bag")["needs_confirmation"] is True
+
+    saved = client.post("/api/prices/pack-specs", json={
+        "food_item_id": food_id, "source_name": "Supplier A",
+        "purchase_unit": "bag", "pack_size": "10", "pack_unit": "lb",
+    })
+    assert saved.status_code == 201, saved.get_json()
+    previous_bag = purchase(client, food_id, unit="bag", price="25.00")
+    assert history(client, food_id)[previous_bag["id"]]["conversion"]["normalized_unit_price"] == "2.50"
+    assert context("bag")["needs_confirmation"] is False
+
+
 def test_600_to_500_g_and_unknown_are_frozen_per_purchase(migrated_client: FlaskClient) -> None:
     client = migrated_client
     food_id = item(client, "Bagged Rice", "kg")
