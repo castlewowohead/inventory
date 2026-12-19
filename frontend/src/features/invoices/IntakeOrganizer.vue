@@ -45,6 +45,7 @@ import {
   voidInvoice, withdrawIntakeForms, refillIntakeForm,
   type IntakeItem, type IntakeSource, type Invoice
 } from '../../shared/api'
+import { createDialogFocus } from '../../shared/platform/dialogFocus'
 import { isNarrowViewport, watchViewport } from '../../shared/platform/viewport'
 import { attachFloatingHandle, boardDragSupported, cancelBoardDrag, startBoardDrag } from '../../shared/platform/dragBoard'
 import DateFieldInput from './DateFieldInput.vue'
@@ -650,6 +651,56 @@ function viewerSource(item: IntakeItem | null): IntakeSource[] {
 const previewSource = computed<IntakeSource[]>(() => viewerSource(preview.value))
 const fixSource = computed<IntakeSource[]>(() => viewerSource(fixCurrent.value))
 
+/**
+ * 这一页所有浮层的键盘行为（2026-12-19 第 8 次通查，第 3 次拍板留到这一次）。
+ *
+ * 之前这一页有 10 张浮层，**一张都没有 Esc 关闭、没有焦点锁定、关掉后焦点也不归位**
+ * ——用键盘的人被困在一个看不见的弹层后面。第 1 次已经给单据库的删除框做过这一套
+ * （`6cbe681`），现在那套写法收进了 `shared/platform/dialogFocus.ts`，这里、单据库
+ * 和导出对话框共用它。
+ *
+ * ⚠️ 不去每一个 `xxx = null` 的地方各挂一次，而是看「现在开着的是哪一张」：
+ * 这一页关浮层的写法散在模板的 `@click.self`、`@click` 和十来个函数里，挨个挂必漏。
+ * key 是字符串，所以同一张浮层内部的状态变化（正在删除、读到了单据）不会把焦点
+ * 重新抢回第一个按钮。
+ *
+ * ⚠️ 顺序是模板里的**倒序**：真有两张同时开着时，后渲染的那张盖在上面，键盘也该
+ * 归它。遮罩（`busy`）不在里面——它是 `role="status"`，没有可点的东西。
+ */
+const DIALOG_ROOTS: Record<string, { root: string; onEscape: () => void }> = {
+  fix: { root: '.overlay .fix-card', onEscape: () => closeFix() },
+  preview: { root: '.overlay .preview-card', onEscape: () => { preview.value = null } },
+  panel: { root: '.overlay .sheet', onEscape: () => { panel.value = null } },
+  deleteSelected: { root: '.overlay .sheet', onEscape: () => closeDeleteSelected() },
+  delete: { root: '.overlay .sheet', onEscape: () => closeDelete() },
+  cardMenu: { root: '.overlay .sheet', onEscape: () => closeCardMenu() },
+  dateDelete: { root: '.overlay .sheet', onEscape: () => { dateToDelete.value = null } },
+  refill: { root: '.overlay .sheet', onEscape: () => closeRefill() },
+  withdraw: { root: '.overlay .sheet', onEscape: () => closeWithdraw() },
+  sourceClash: { root: '.overlay .sheet', onEscape: () => { sourceClash.value = null } },
+  groupEdit: { root: '.overlay .sheet', onEscape: () => { groupEdit.value = null } },
+}
+const openDialogKey = computed<keyof typeof DIALOG_ROOTS | null>(() => {
+  if (busy.value) return null
+  if (fixShown.value && fixCurrent.value) return 'fix'
+  if (preview.value) return 'preview'
+  if (panel.value) return 'panel'
+  if (deleteSelectedAsk.value) return 'deleteSelected'
+  if (deleteAsk.value) return 'delete'
+  if (cardMenu.value) return 'cardMenu'
+  if (dateToDelete.value) return 'dateDelete'
+  if (refillAsk.value) return 'refill'
+  if (withdrawAsk.value) return 'withdraw'
+  if (sourceClash.value) return 'sourceClash'
+  if (groupEdit.value) return 'groupEdit'
+  return null
+})
+const dialogFocus = createDialogFocus()
+watch(openDialogKey, (key) => {
+  if (key) dialogFocus.open(DIALOG_ROOTS[key]!)
+  else dialogFocus.close()
+}, { flush: 'post' })
+
 watch(() => props.batchId, (next, previous) => {
   if (next === previous || next === null) return
   reset()
@@ -692,6 +743,7 @@ onUnmounted(() => {
   stopViewport()
   detachSticker()
   cancelBoardDrag()
+  dialogFocus.dispose()
   if (poll) clearInterval(poll)
 })
 </script>
@@ -707,7 +759,7 @@ onUnmounted(() => {
            （`?view=organize&batch=2`）、接口和日志里——同第 13 节 ① 删掉「单据 #27」
            的那条理由。`data-batch-id` 留在元素上，浏览器实跑仍认得出是哪一批。 -->
       <view class="title-row" :data-batch-id="batch ? batch.id : undefined">
-        <text class="title">按日期和供应商整理</text>
+        <text class="title" role="heading" aria-level="1">按日期和供应商整理</text>
       </view>
       <text class="muted">核对日期和供应商后，逐张开始填表；虚线标签是尚未确认的系统建议。</text>
       <view class="actions">
@@ -775,7 +827,7 @@ onUnmounted(() => {
           :style="narrow ? { left: `${stickerPosition.left}px`, top: `${stickerPosition.top}px` } : undefined"
           :data-drop-key="dropKey(PENDING_ZONE)">
           <view class="column-head">
-            <text class="section-title">待整理 · {{ board.pendingCount }} 项</text>
+            <text class="section-title" role="heading" aria-level="2">待整理 · {{ board.pendingCount }} 项</text>
             <view class="pending-head-actions">
               <button v-if="pendingBucket?.items.length" class="ui-button ghost small" @click="selectAllPending">
                 {{ pendingBucket.items.every(item => selectedIds.has(item.id)) ? '取消本页选择' : '选中本页' }}
@@ -808,7 +860,7 @@ onUnmounted(() => {
           <view class="new-date" :class="{ editing: showNewDate }">
             <button v-if="!showNewDate" class="ui-button secondary" :disabled="!canMove" @click="showNewDate = true">新建日期</button>
             <template v-else>
-              <text class="section-title">新建日期</text>
+              <text class="section-title" role="heading" aria-level="2">新建日期</text>
               <DateFieldInput v-model="newDate" label="新日期" :disabled="dateBusy || !canMove" />
               <button class="ui-button" :disabled="dateBusy || !canMove || !isIsoDate(newDate.trim())" @click="createDateAndClose">保存日期</button>
               <button class="ui-button ghost" :disabled="dateBusy" @click="cancelNewDate">取消</button>
@@ -935,7 +987,9 @@ onUnmounted(() => {
     </view>
 
     <view v-if="groupEdit" class="overlay" @click.self="groupEdit = null">
-      <view class="ui-card sheet">
+      <!-- `role="dialog"` / `aria-modal` 是 2026-12-19 第 8 次通查补的：这一页其余
+           七张浮层本来就有，只有这张和原件预览漏了，读屏软件把它念成页面的一截。 -->
+      <view class="ui-card sheet" role="dialog" aria-modal="true" aria-label="修改整组的日期或供应商">
         <text class="sheet-title">
           修改这 {{ groupEdit.items.length }} 项的{{ groupEdit.kind === 'date' ? '日期' : '供应商' }}
         </text>
@@ -1027,7 +1081,7 @@ onUnmounted(() => {
     </view>
 
     <view v-if="cardMenu" class="overlay" @click.self="cardMenu = null">
-      <view class="ui-card sheet">
+      <view class="ui-card sheet" role="dialog" aria-modal="true" :aria-label="`${cardMenu.original_name} 能做什么`">
         <text class="sheet-title">{{ cardMenu.original_name }}</text>
         <text class="muted">{{ cardLocation(cardMenu) }}</text>
         <button class="ui-button secondary" @click="menuPreview">看原件</button>
@@ -1156,7 +1210,7 @@ onUnmounted(() => {
     </view>
 
     <view v-if="preview" class="overlay" @click.self="preview = null">
-      <view class="ui-card preview-card">
+      <view class="ui-card preview-card" role="dialog" aria-modal="true" aria-label="单据原件预览">
         <view class="preview-head">
           <view class="preview-text">
             <text class="sheet-title">{{ preview.original_name }} · {{ cardLocation(preview) }}</text>

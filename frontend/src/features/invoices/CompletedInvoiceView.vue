@@ -228,7 +228,7 @@ async function removeInvoice() {
         <view class="supplier-block">
           <text class="eyebrow">采购回执 · 单据 #{{ invoice.id }}</text>
           <text class="field-label">供应商</text>
-          <text class="supplier">{{ invoice.source_name || '供应商待填' }}</text>
+          <text class="supplier" role="heading" aria-level="1">{{ invoice.source_name || '供应商待填' }}</text>
           <view class="metadata">
             <text>日期 {{ invoice.invoice_date || '待填' }}</text>
           </view>
@@ -282,7 +282,7 @@ async function removeInvoice() {
 
       <view v-if="hasRevisions" class="revision-note" role="status">下方明细显示当前采购记录；完成时的入库金额保留在回执底部。</view>
 
-      <view class="items-heading"><text>采购明细</text><text class="item-count">{{ confirmed.length }} 项</text></view>
+      <view class="items-heading"><text role="heading" aria-level="2">采购明细</text><text class="item-count">{{ confirmed.length }} 项</text></view>
       <view class="table-head" aria-hidden="true"><text>商品 / 记录描述</text><text>数量</text><text>单价</text><text>金额</text></view>
       <view v-if="loading" class="loading-row" role="status">正在读取当前采购记录…</view>
       <view v-else-if="confirmed.length === 0" class="loading-row">这张单据没有已入库明细。</view>
@@ -347,10 +347,9 @@ async function removeInvoice() {
 .receipt-header { display: flex; justify-content: space-between; gap: 32px; padding: 28px 36px 24px; }
 .supplier-block, .total-block { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
 .supplier-block { flex: 1; }
-/* ⚠️ 就地把 `.eyebrow` 提到 14px。规则本身在全产品共用的 `tokens.css`（12px），
-   动它会同时改另外六个组件，所以留给第 7 次通查；本页的硬要求是任何文字 ≥14px，
-   所以这里先覆盖掉自己这一处。 */
-.eyebrow { margin-bottom: 12px; font-size: 14px; }
+/* 字号那条覆盖删掉了：`tokens.css` 的 `.eyebrow` 第 8 次通查已经提到 14px
+   （2026-12-19），再写一遍是一条不起作用的规则。这里只剩本页要的下边距。 */
+.eyebrow { margin-bottom: 12px; }
 .field-label { color: var(--muted); font-size: 14px; }
 .supplier { font-size: clamp(23px, 2.4vw, 29px); font-weight: 750; line-height: 1.25; overflow-wrap: anywhere; }
 .metadata { display: flex; flex-wrap: wrap; gap: 8px 22px; margin-top: 10px; color: var(--muted); font-size: 15px; }

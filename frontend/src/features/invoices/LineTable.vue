@@ -93,7 +93,7 @@ function automaticReason(line: InvoiceLine): string {
 <template>
   <view class="ui-card section" role="region" aria-label="识别结果">
     <view class="section-heading">
-      <text class="section-title">识别结果</text>
+      <text class="section-title" role="heading" aria-level="2">识别结果</text>
       <view class="heading-actions">
         <button v-if="canManage" class="ui-button secondary" :disabled="addingLine" @click="emit('addLine')">
           {{ addingLine ? '正在加…' : '加一行' }}

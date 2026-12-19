@@ -4,6 +4,7 @@ import {
   ApiError, errorMessage, exportExpensesByCategory, exportWeeklyCosts, getInvoiceMonths,
   userMessage, type ImportOptions, type ImportPreview, type Invoice
 } from '../../shared/api'
+import { createDialogFocus } from '../../shared/platform/dialogFocus'
 import { downloadAttachment } from '../../shared/platform/download'
 import { formatBytes } from '../../shared/format'
 import {
@@ -659,52 +660,20 @@ function closeExportDialog() {
  * 它本来就写着 `role="dialog" aria-modal="true"`，但实测焦点从不进去、Esc 在
  * `document`／对话框／遮罩上派发都 `defaultPrevented=false`、Tab 会一路走到背后那
  * 69 个控件上、关掉也不归位——用键盘的人等于被困在一个看不见的弹层后面。
- * 同一套写法第 1 次已经给单据库的删除框做过（`InvoiceList.vue`，提交 `6cbe681`），
- * 这里照搬，不另起一套。
+ *
+ * ⚠️ 2026-12-19 第 8 次通查：实现搬进了 `shared/platform/dialogFocus.ts`，和单据库
+ * 的删除框、整理页那 10 张浮层共用一份。
  */
-// #ifdef H5
-let lastFocused: HTMLElement | null = null
-function dialogFocusables(): HTMLElement[] {
-  const root = document.querySelector('.export-overlay .export-dialog')
-  if (!root) return []
-  return Array.from(root.querySelectorAll<HTMLElement>(
-    'button:not([disabled]), uni-button:not([disabled]), input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])'))
-}
-function dialogKeydown(event: KeyboardEvent) {
-  if (!exportDialog.value) return
-  if (event.key === 'Escape') { event.preventDefault(); closeExportDialog(); return }
-  if (event.key !== 'Tab') return
-  const focusables = dialogFocusables()
-  if (!focusables.length) return
-  const first = focusables[0]!
-  const last = focusables[focusables.length - 1]!
-  const root = document.querySelector('.export-overlay .export-dialog')
-  const active = document.activeElement as HTMLElement | null
-  const outside = !active || !root?.contains(active)
-  if (event.shiftKey ? (outside || active === first) : (outside || active === last)) {
-    event.preventDefault()
-    ;(event.shiftKey ? last : first).focus()
-  }
-}
-// #endif
+const dialogFocus = createDialogFocus()
 function openDialogFocus() {
-  // #ifdef H5
-  lastFocused = document.activeElement as HTMLElement | null
-  document.addEventListener('keydown', dialogKeydown)
-  // 焦点落在**选中的那张版式卡**上，不落在「关闭」——「关闭」是退路，不是这一步
-  // 要做的事。够不着就退回对话框里第一个能聚焦的东西。
-  void nextTick(() => {
-    const picked = document.querySelector<HTMLElement>('.export-dialog .format-choice.picked')
-    ;(picked ?? dialogFocusables()[0])?.focus()
+  dialogFocus.open({
+    root: '.export-overlay .export-dialog',
+    onEscape: closeExportDialog,
+    initialFocus: '.export-dialog .format-choice.picked',
   })
-  // #endif
 }
 function closeDialogFocus() {
-  // #ifdef H5
-  document.removeEventListener('keydown', dialogKeydown)
-  lastFocused?.focus()
-  lastFocused = null
-  // #endif
+  dialogFocus.close()
 }
 
 async function close() {
@@ -745,7 +714,7 @@ onMounted(() => {
   // #endif
 })
 onUnmounted(() => {
-  stopGuard(); active?.abort(); closeDialogFocus()
+  stopGuard(); active?.abort(); dialogFocus.dispose()
   // #ifdef H5
   window.removeEventListener('resize', measurePreview)
   // #endif
@@ -833,7 +802,7 @@ onUnmounted(() => {
              `<uni-button role="button" aria-checked="…">`），于是 radiogroup 里
              一个 radio 都没有。改成 `group` + `aria-pressed`，说的就是渲染出来
              真实的那套语义。 -->
-        <view class="format-list" role="group" aria-label="清单格式">
+        <view class="format-list" role="group" aria-label="要导出哪一种表">
           <!-- 整张卡都是选择目标：原来可点的只有卡片顶部 564×38 的那一条，而看起来
                能点的是整张 ~100px 的卡——瞄着卡片中间点下去什么都不会发生。 -->
           <button v-for="option in FORMAT_OPTIONS" :key="option.kind" class="format-choice"
@@ -847,7 +816,7 @@ onUnmounted(() => {
              选中的那张可以不是同一种：展开采购清单的 13 列表再改选费用报表，表格
              留在上方，所选版式的起止月被顶出可视区（1440×900 实测）。 -->
         <view class="format-preview-slot">
-          <button class="ui-button secondary preview-link" :aria-expanded="previewKind === exportKind" @click="togglePreview(exportKind)">{{ previewKind === exportKind ? '收起样表' : '看看这种表长什么样' }}</button>
+          <button class="ui-button secondary preview-link" :aria-expanded="previewKind === exportKind" @click="togglePreview(exportKind)">{{ previewKind === exportKind ? '收起' : '看看这种表长什么样' }}</button>
           <view v-if="previewKind === exportKind" class="format-preview">
             <view v-for="table in PREVIEWS[exportKind]" :key="table.caption" class="preview-table">
               <text class="preview-caption">{{ table.caption }}</text>

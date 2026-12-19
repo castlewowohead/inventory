@@ -138,7 +138,7 @@ void load()
 .alerts-panel, .alert-results, .skipped, .footnotes { display:flex; flex-direction:column; gap:12px; min-width:0; }
 .alerts-panel { padding:18px; overflow-wrap:anywhere; }
 .section-title { font-size:16px; font-weight:700; }
-.muted { color:var(--muted); font-size:13px; }
+.muted { color:var(--muted); font-size:14px; }
 .error { color:var(--error); }
 .notice { color:var(--green); }
 .controls { display:flex; gap:12px; align-items:end; flex-wrap:wrap; }

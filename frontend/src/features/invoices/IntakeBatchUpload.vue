@@ -383,7 +383,7 @@ onUnmounted(() => {
       -->
       <view class="panel-head">
         <view class="head-text">
-          <text class="title" :data-batch-id="batch ? batch.id : undefined">上传单据</text>
+          <text class="title" role="heading" aria-level="1" :data-batch-id="batch ? batch.id : undefined">上传单据</text>
           <text class="lede">单据传上来后，系统先读一遍，然后自动填写部分信息，再由你一张一张核对；核对完才入库。</text>
         </view>
         <!-- ⚠️ 读到数据之前这里什么都不给：一个「新建」按钮摆在没问到状态的页面上，
@@ -442,7 +442,7 @@ onUnmounted(() => {
         <text class="muted">可以传照片、PDF 和表格文件，单个不超过 20 MB。</text>
         <button v-if="batch.files.some(file => file.status === 'pending' || file.status === 'failed')" class="ui-button secondary self-start" :disabled="processing" @click="process(true)">重新读一次</button>
         <view v-if="batch.files.length" class="files saved">
-          <text class="section-title">已保存的文件 · {{ batch.files.length }}</text>
+          <text class="section-title" role="heading" aria-level="2">已保存的文件 · {{ batch.files.length }}</text>
           <text v-if="notice" class="muted" role="status">{{ notice }}</text>
           <view v-for="file in batch.files" :key="file.id" class="file-row">
             <!-- 缩略图（2026-12-15 用户拍板）。员工认的是纸，不是
@@ -467,7 +467,7 @@ onUnmounted(() => {
           </view>
         </view>
         <view v-if="chosenRows.length" class="files chosen">
-          <text class="section-title">这次要传的文件</text>
+          <text class="section-title" role="heading" aria-level="2">这次要传的文件</text>
           <text v-if="running" class="muted" role="status">{{ primaryHint }}</text>
           <view v-for="item in chosenRows" :key="item.key" class="file-row">
             <view class="file-main">
@@ -562,7 +562,11 @@ onUnmounted(() => {
 /* 红底只留给确认框里那一下（2026-12-15）。行上这个是红字：它还是红的，但不会让
    整页最重的视觉变成「删」。文字写着「删除」，不是只靠颜色。 */
 .ui-button.danger-text { border-color:transparent; background:transparent; color:var(--error); font-weight:650; }
-.ui-button.danger-text:disabled { opacity:1; color:var(--muted); font-weight:400; }
+/* ⚠️ 用 `[disabled]` 不是 `:disabled`：uni-app 的 `<button>` 渲染成 `<uni-button>`，
+   自定义元素匹配不上 `:disabled` 这个伪类，原来这条**从来没生效过**（2026-12-19 核实）。
+   另外要把 `tokens.css` 那条不可用底色挡回去：这是一行里重复出现的文字按钮，
+   给它一块灰底就凭空多出一个方块（DESIGN.md「轻重跟着邻居走」）。 */
+.ui-button.danger-text[disabled] { background:transparent !important; border-color:transparent !important; color:var(--muted) !important; font-weight:400; }
 .ui-button.danger { border-color:var(--error); background:var(--error); color:#fff; }
 .state-card { min-height:140px; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:12px; padding:24px; border:1px dashed var(--line); border-radius:9px; text-align:center; }
 .state-title { color:var(--ink); font-size:18px; font-weight:700; line-height:1.4; }

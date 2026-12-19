@@ -48,7 +48,8 @@ export const getInvoices = (query = '') =>
   apiRequest<Page<Invoice>>(`/api/invoices${query}`)
 /** 时间轴上的一段；`offset` / `count` 与相同筛选条件的列表一致。 */
 export interface InvoiceMonth { key: string; offset: number; count: number; label: string | null }
-export interface InvoiceSource { key: string; name: string }
+/** `count` 是这家在当前筛选条件下有几张单据，后端数出来的，不是库里的列。 */
+export interface InvoiceSource { key: string; name: string; count: number }
 export const getInvoiceMonths = (query = '') =>
   apiRequest<{ months: InvoiceMonth[]; sources: InvoiceSource[] }>(`/api/invoices/months${query}`)
 export const getInvoice = (id: number) =>

@@ -334,7 +334,13 @@ onUnmounted(() => {
         <view v-if="serviceState !== 'ready' || !isReview" class="connection-line" role="status" aria-live="polite">
           <text class="connection-dot" :class="serviceState" aria-hidden="true"></text>
           <text>{{ serviceText }}</text>
-          <button v-if="serviceState === 'error'" class="retry" @click="checkConnection(false)">重试</button>
+          <!-- ⚠️ 这一行上**没有「重试」按钮**（2026-12-19 第 8 次通查拆掉）。
+               断线时页面上原来有两个重试：这一行一个、下面那张失败卡片一个，
+               与「一个故障一个重试」不符。第 1 次保留它是因为当时这一行只在打开
+               页面时探一次，它是唯一的重探入口；第 2 次改成每 15 秒重探加浏览器的
+               online / offline / focus 事件之后，这个理由不成立了——网络一回来
+               这一行自己就变绿，不需要人点。真正要人点的那一下（把这一页的内容
+               重新读回来）在各页自己的失败卡片上，那才是一个故障对应的那一个重试。 -->
         </view>
         <!-- ⚠️ 这里原来还有一行红字，内容和下面各页自己的失败提示一字不差——
              同一个故障在页面上说三遍、给两个重试按钮（2026-12-14 实跑可见）。
@@ -380,8 +386,6 @@ onUnmounted(() => {
 .connection-dot { width: 8px; height: 8px; flex: none; border-radius: 50%; background: #889c8e; }
 .connection-dot.ready { background: var(--green); }
 .connection-dot.error { background: var(--error); }
-.retry { min-height: 44px; min-width: 44px; margin: 0 0 0 4px; padding: 8px; border: 0; background: transparent; color: var(--green); font-size: 14px; font-weight: 600; cursor: pointer; }
-.retry::after { border: 0; }
 @media (max-width: 899px), (max-width: 1199px) and (orientation: portrait), (max-width: 1199px) and (pointer: coarse) {
   /* 底栏模式下绿色回到侧栏自己身上，不然 shell 的绿会铺满整页。 */
   .shell { display: block; background: var(--canvas); }

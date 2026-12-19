@@ -2100,7 +2100,7 @@ class InvoiceService:
     def invoice_sources(
         self, *, completed: bool | None = None, date_from: Any = None,
         date_to: Any = None,
-    ) -> list[dict[str, str]]:
+    ) -> list[dict[str, str | int]]:
         parsed_from = _filter_date(date_from, field="date_from")
         parsed_to = _filter_date(date_to, field="date_to")
         if parsed_from and parsed_to and parsed_from > parsed_to:

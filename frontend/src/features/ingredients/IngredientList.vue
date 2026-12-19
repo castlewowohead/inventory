@@ -265,7 +265,7 @@ onUnmounted(() => {
     <view class="page-heading">
       <view>
         <text class="eyebrow">LIBRARY / 食材</text>
-        <text class="page-title">食材</text>
+        <text class="page-title" role="heading" aria-level="1">食材</text>
         <text class="muted heading-note">查看和维护标准食材</text>
       </view>
       <button class="ui-button" :disabled="categoryState !== 'ready'" @click="openPanel('create')">新增食材</button>
@@ -384,7 +384,7 @@ onUnmounted(() => {
 .never-filter { align-self: end; min-height: 44px; margin: 0; padding: 8px 12px; border: 1px solid var(--line); border-radius: 8px; background: white; color: var(--ink); white-space: nowrap; }
 .never-filter::after { border: 0; }
 .never-filter[aria-pressed='true'] { background: #edf3eb; border-color: var(--green); }
-.filter-help { margin-top: -18px; font-size: 13px; color: var(--muted); }
+.filter-help { margin-top: -18px; font-size: 14px; color: var(--muted); }
 .filter-field { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 8px; }
 .category-field { flex: 0 0 200px; position: relative; }
 .filter-label { font-size: 14px; font-weight: 600; }
@@ -398,7 +398,7 @@ onUnmounted(() => {
 .selection-note { margin-top: -14px; padding: 10px 12px; border: 1px solid #c9dccb; border-radius: 8px; background: #edf3eb; font-size: 14px; }
 .list-card { overflow: hidden; }
 .list-head, .list-row { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 1fr) minmax(0, .7fr); align-items: center; gap: 16px; padding: 16px 20px; }
-.list-head { background: #f3f6f0; color: var(--muted); font-size: 13px; font-weight: 700; }
+.list-head { background: #f3f6f0; color: var(--muted); font-size: 14px; font-weight: 700; }
 .list-row { width: 100%; min-height: 90px; margin: 0; border: 0; border-top: 1px solid var(--line); border-radius: 0; background: #fff; color: var(--ink); text-align: left; cursor: pointer; }
 .list-row::after { border: 0; }
 .list-row:hover { background: #f6f8f4; }
@@ -420,7 +420,7 @@ onUnmounted(() => {
 .detail-name { display: block; font-size: 24px; font-weight: 700; }
 .detail-fields { display: flex; flex-direction: column; gap: 16px; }
 .detail-fields > view { display: flex; flex-direction: column; gap: 4px; padding-bottom: 12px; border-bottom: 1px solid var(--line); }
-.detail-label { color: var(--muted); font-size: 13px; }
+.detail-label { color: var(--muted); font-size: 14px; }
 .detail-actions { display: flex; flex-wrap: wrap; gap: 10px; }
 .detail-fields > .detail-actions { flex-direction: row; }
 .delete-check { display: flex; flex-direction: column; gap: 10px; padding: 12px; border-radius: 8px; background: #fff4e6; font-size: 14px; }
@@ -429,7 +429,7 @@ onUnmounted(() => {
 @media (max-width: 899px) {
   .ingredients-layout { gap: 18px; }
   .page-title { font-size: 26px; }
-  .page-heading .ui-button { flex: none; max-width: 105px; padding: 8px; font-size: 13px; }
+  .page-heading .ui-button { flex: none; max-width: 105px; padding: 8px; font-size: 14px; }
   .filters { flex-direction: column; padding: 16px; }
   .category-field { flex: 1; }
   .list-head { display: none; }

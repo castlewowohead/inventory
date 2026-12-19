@@ -243,7 +243,7 @@ onUnmounted(stopGuard)
 
 <template>
   <view class="ui-card header-card" role="region" aria-label="单据信息">
-    <text class="section-title">单据信息</text>
+    <text class="section-title" role="heading" aria-level="2">单据信息</text>
     <text v-if="invoice.recognition.is_fake" class="muted">演示识别结果，请对照原件核对。</text>
     <text class="muted">系统已填入有把握的单据信息。请核对供应商和日期；这两项会用于食材价格记录。</text>
     <text v-if="invoice.intake_sources.length" class="muted">修改日期或供应商会同步这张单据关联的 {{ invoice.intake_sources.length }} 个整理内容，以及沿用整张单据信息的已入库采购记录。</text>

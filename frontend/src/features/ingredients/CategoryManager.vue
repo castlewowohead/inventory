@@ -164,12 +164,12 @@ async function remove(id: number) {
 .add-card, .category-row { display: flex; flex-direction: column; gap: 12px; padding: 16px; }
 .section-label { font-weight: 700; }
 .field { display: flex; flex-direction: column; gap: 6px; font-size: 14px; }
-.field-error { color: var(--error); font-size: 13px; line-height: 1.45; }
+.field-error { color: var(--error); font-size: 14px; line-height: 1.45; }
 .notice { color: var(--green); font-size: 14px; }
 .category-name { display: flex; flex-direction: column; gap: 4px; font-weight: 650; }
-.category-name .muted { font-size: 13px; font-weight: 400; }
-.field .muted { font-size: 13px; line-height: 1.45; color: var(--muted, #6b7280); }
-.kind-tag { margin-left: 8px; padding: 2px 8px; border-radius: 999px; font-size: 12px; font-weight: 600; }
+.category-name .muted { font-size: 14px; font-weight: 400; }
+.field .muted { font-size: 14px; line-height: 1.45; color: var(--muted, #6b7280); }
+.kind-tag { margin-left: 8px; padding: 2px 8px; border-radius: 999px; font-size: 14px; font-weight: 600; }
 .kind-tag.food { background: #e7f6ec; color: #1b6b3a; }
 .kind-tag.supplies { background: #eef2ff; color: #3730a3; }
 .row-actions { display: flex; flex-wrap: wrap; gap: 8px; }

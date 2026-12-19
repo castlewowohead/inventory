@@ -759,7 +759,7 @@ watch(() => props.invoiceId, () => {
         </view>
         <view v-show="documentVisible" class="ui-card document-pane">
           <view v-if="invoice.entry_source === 'import'" class="section">
-            <text class="section-title">原始表格</text>
+            <text class="section-title" role="heading" aria-level="2">原始表格</text>
             <text class="muted">表格没有原图，下载原始文件核对。</text>
             <button class="ui-button secondary" @click="toggleFiles">管理原件</button>
             <button v-for="file in invoice.files" :key="file.id" class="ui-button secondary" @click="downloadOriginal(file.id, file.original_name)">下载 {{ file.original_name }}</button>
@@ -819,7 +819,7 @@ watch(() => props.invoiceId, () => {
               </template>
               <text v-if="pageNote" class="auto-filled" role="status">{{ pageNote }}</text>
               <view v-if="closeoutOpen && canComplete" class="closeout-panel">
-                <text class="section-title">最后核对</text>
+                <text class="section-title" role="heading" aria-level="2">最后核对</text>
                 <view class="summary-grid">
                   <view><text class="label">原件内容</text><text>{{ invoice.files.length + invoice.intake_sources.length }} 个</text></view>
                   <view><text class="label">已入库 / 已跳过</text><text>{{ invoice.reconciliation.confirmed_count }} / {{ invoice.reconciliation.skipped_count }} 行</text></view>
@@ -828,7 +828,7 @@ watch(() => props.invoiceId, () => {
                   <view><text class="label">差额</text><text>{{ invoice.reconciliation.difference ?? '无法计算' }}</text></view>
                 </view>
                 <view v-if="invoice.reconciliation.status === 'mixed_currencies' || invoice.reconciliation.by_category.length || invoice.reconciliation.adjustment_total || invoice.reconciliation.notes.length" class="category-breakdown" aria-label="这张单花在哪">
-                  <text v-if="invoice.reconciliation.by_category.length" class="section-title">这张单花在哪</text>
+                  <text v-if="invoice.reconciliation.by_category.length" class="section-title" role="heading" aria-level="3">这张单花在哪</text>
                   <text v-if="invoice.reconciliation.status === 'mixed_currencies'" class="muted">这张单有多种币种，不按分类汇总。</text>
                   <template v-else>
                     <view v-if="invoice.reconciliation.by_category.length" class="category-list">
@@ -902,7 +902,7 @@ watch(() => props.invoiceId, () => {
           <view v-if="filesOpen" class="overlay" @click.self="filesOpen = false">
             <view class="ui-card files-sheet" role="dialog" aria-modal="true" aria-label="管理原件">
               <view class="files-sheet-head">
-                <text class="section-title">管理原件</text>
+                <text class="section-title" role="heading" aria-level="2">管理原件</text>
                 <button class="ui-button ghost" @click="filesOpen = false">关闭</button>
               </view>
               <view v-if="invoice.files.length" class="rows">

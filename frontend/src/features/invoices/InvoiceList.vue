@@ -14,6 +14,7 @@
 import { computed, nextTick, onMounted, onUnmounted, ref } from 'vue'
 import { deleteIntakeBatch, errorMessage, exportSelectedInvoices, getIntakeItems, getInvoiceMonths, getInvoices, getUnfinishedIntake, updateInvoice, voidInvoice, type Invoice, type InvoiceMonth, type InvoiceSource, type IntakeBatch, type IntakeBatchFile } from '../../shared/api'
 import { formatLocalClock } from '../../shared/format'
+import { createDialogFocus } from '../../shared/platform/dialogFocus'
 import { confirmLeave } from '../../shared/platform/leaveGuard'
 import { hasSeparateCameraEntry } from '../../shared/platform/filePicker'
 import { downloadAttachment } from '../../shared/platform/download'
@@ -272,20 +273,80 @@ function groupCount(key: string): number | null {
   return months.value.find((month) => month.key === key)?.count ?? null
 }
 /**
- * 时间轴刻度上的字。
+ * 时间轴：**一次只摊开一年，别的年份各收成一行**（2026-12-19 用户提的跨年问题）。
  *
- * ⚠️ 轨道只有 116px，减去刻度线和间距只剩约 70px，而「2026 年 11 月」要 85px——
- * 实测当前刻度的标签被截成「2026 年 …」，**截掉的正好是唯一有信息的那部分**，
- * 另外三个标签则是 `visibility: hidden`，只剩三条灰杠。现在年份只写在每一年的第一
- * 个刻度上，其余只写月份，于是标签可以一直显示，也不用加宽这一列。
+ * 问题是这样的：轨道只有 116px，减去刻度线和间距只剩约 70px，而「2026 年 11 月」
+ * 要 85px，所以年份只写在每一年**第一个**刻度上，其余只写月份。一年之内这样没问题；
+ * 一旦库里跨了年，轨道上就会出现两个「1 月」，要分清哪个是哪年只能顺着轨道往上找
+ * 最近的那个带年份的刻度——而轨道本身是会滚的，往上找的那一行可能已经滚出去了。
+ *
+ * 现在：**摊开的那一年就是你正看着的那一年**（`activeMonth` 所在的年），它的月份
+ * 一条条列出来；其余年份每年只占一行，写着年份。点那一行就跳到那一年最近的一个月，
+ * `activeMonth` 跟着变，于是那一年摊开、原来那年收起。滚动看到另一年时也会自己换，
+ * 因为 `activeMonth` 本来就跟着滚动走。
+ *
+ * ⚠️ 只有一年时一条收起来的行都不会出现，和原来一模一样。
+ * ⚠️ 摊开那一年的第一个刻度仍然带年份（「2027 年 3 月」），否则底下那串光秃秃的
+ * 「2 月」「1 月」还是不知道是哪一年——收起来的行只说明「还有别的年份」，没说
+ * 摊开的是哪一年。
  */
-function tickLabel(key: string, index: number): string {
-  if (key === 'undated') return '待填'
-  const [year, month] = key.split('-')
-  const previous = index > 0 ? months.value[index - 1]?.key : undefined
-  const sameYear = previous && previous !== 'undated' && previous.slice(0, 4) === year
-  return sameYear ? `${Number(month)} 月` : `${year} 年 ${Number(month)} 月`
+const activeRailYear = computed(() => {
+  const active = activeMonth.value
+  if (active && active !== 'undated') return active.slice(0, 4)
+  // 还没滚过（或停在「日期待填」那一段）时，摊开最近的那一年。
+  return months.value.find((month) => month.key !== 'undated')?.key.slice(0, 4) ?? ''
+})
+
+interface RailRow {
+  /** `month` 是某一个月的刻度，`year` 是收起来的一整年。 */
+  kind: 'month' | 'year'
+  /** `v-for` 的 key，也是判「当前在不在这一行上」的依据。 */
+  id: string
+  label: string
+  /** 点下去跳到哪个月；收起来的那一行跳到那一年最近的一个月。 */
+  target: InvoiceMonth
+  /** 这一行代表几张单据：月份行就是它自己，年份行是那一年的合计。 */
+  count: number
+  spoken: string
 }
+
+const railRows = computed<RailRow[]>(() => {
+  const rows: RailRow[] = []
+  const year = activeRailYear.value
+  let openedYear = false
+  for (const month of months.value) {
+    if (month.key === 'undated') {
+      rows.push({ kind: 'month', id: 'undated', label: '待填', target: month, count: month.count,
+        spoken: `跳到日期待填，${month.count} 张单据` })
+      continue
+    }
+    const rowYear = month.key.slice(0, 4)
+    if (rowYear === year) {
+      // 摊开的这一年：第一条带年份，其余只写月份。
+      rows.push({
+        kind: 'month', id: month.key,
+        label: openedYear ? `${Number(month.key.slice(5))} 月` : `${rowYear} 年 ${Number(month.key.slice(5))} 月`,
+        target: month, count: month.count,
+        spoken: `跳到 ${groupLabel(month.key)}，${month.count} 张单据`,
+      })
+      openedYear = true
+      continue
+    }
+    // 收起来的年份：`months` 是按月份倒序来的，所以同一年必然连在一起，
+    // 碰到第一条时建行，后面同年的并进去。
+    const last = rows[rows.length - 1]
+    if (last?.kind === 'year' && last.id === rowYear) {
+      last.count += month.count
+      last.spoken = `跳到 ${rowYear} 年，${last.count} 张单据，点开看这一年有哪几个月`
+      continue
+    }
+    rows.push({
+      kind: 'year', id: rowYear, label: `${rowYear} 年`, target: month, count: month.count,
+      spoken: `跳到 ${rowYear} 年，${month.count} 张单据，点开看这一年有哪几个月`,
+    })
+  }
+  return rows
+})
 /**
  * 按月份分段只留给「已完成」（2026-12-14 用户拍板，推翻 F04 里「待处理按录入月份
  * 分段」那一条，README 已同步）。
@@ -666,44 +727,17 @@ function closeDeleteBatch() {
  *
  * 它本来就写着 `role="dialog" aria-modal="true"`，但焦点从不进去、Esc 关不掉、
  * Tab 会一路走到背后那页上——用键盘的人等于被困在一个看不见的弹层后面。
+ *
+ * ⚠️ 2026-12-19 第 8 次通查：实现搬进了 `shared/platform/dialogFocus.ts`。这一套
+ * 原来在这里和导出对话框里各抄一遍，整理页的 10 张浮层一张都没有；三处现在共用
+ * 同一份，行为也就必然一致。
  */
-// #ifdef H5
-let lastFocused: HTMLElement | null = null
-function dialogFocusables(): HTMLElement[] {
-  const root = document.querySelector('.overlay .sheet')
-  if (!root) return []
-  return Array.from(root.querySelectorAll<HTMLElement>('button:not([disabled]), input:not([disabled]), [tabindex]:not([tabindex="-1"])'))
-}
-function dialogKeydown(event: KeyboardEvent) {
-  if (!deleteAsk.value) return
-  if (event.key === 'Escape') { event.preventDefault(); closeDeleteBatch(); return }
-  if (event.key !== 'Tab') return
-  const focusables = dialogFocusables()
-  if (!focusables.length) return
-  const first = focusables[0]!
-  const last = focusables[focusables.length - 1]!
-  const root = document.querySelector('.overlay .sheet')
-  const active = document.activeElement as HTMLElement | null
-  const outside = !active || !root?.contains(active)
-  if (event.shiftKey ? (outside || active === first) : (outside || active === last)) {
-    event.preventDefault()
-    ;(event.shiftKey ? last : first).focus()
-  }
-}
-// #endif
+const dialogFocus = createDialogFocus()
 function openDialogFocus() {
-  // #ifdef H5
-  lastFocused = document.activeElement as HTMLElement | null
-  document.addEventListener('keydown', dialogKeydown)
-  void nextTick(() => { dialogFocusables()[0]?.focus() })
-  // #endif
+  dialogFocus.open({ root: '.overlay .sheet', onEscape: closeDeleteBatch })
 }
 function closeDialogFocus() {
-  // #ifdef H5
-  document.removeEventListener('keydown', dialogKeydown)
-  lastFocused?.focus()
-  lastFocused = null
-  // #endif
+  dialogFocus.close()
 }
 
 async function confirmDeleteBatch() {
@@ -812,10 +846,32 @@ const SOURCE_TAG_MAX = 20
 const manySources = computed(() => sources.value.length > SOURCE_TAG_MAX)
 const sourcePanelOpen = ref(false)
 const sourceQuery = ref('')
+/**
+ * 面板里的两档排序（2026-12-19 用户要求加的第二档）。
+ *
+ * - `name`：按名字的字母序，**默认**。后端 `source_index()` 本来就是这个序
+ *   （按 `source_name_normalized` 排，`normalize_name` 会小写化，所以不分大小写），
+ *   所以这一档直接用原序，前端不再排一遍。
+ * - `count`：按张数从多到少。张数一样的还按名字排，不然同为 1 张的那十几家
+ *   会跟着后端的返回顺序乱跳，人每次打开看到的次序都不一样。
+ *
+ * ⚠️ **只管这个面板**。20 家以内那一行裸标签仍然固定按字母序：那一行是「扫一眼
+ * 就找到」，次序稳定比次序聪明重要；面板是「找」，才需要换个角度看。
+ * ⚠️ 张数印在每一行右边。不印的话，按张数排出来的顺序在人眼里就是没有理由的乱序。
+ */
+const SOURCE_ORDERS = [
+  { key: 'name', label: '按名字' },
+  { key: 'count', label: '按张数' },
+] as const
+type SourceOrder = typeof SOURCE_ORDERS[number]['key']
+const sourceOrder = ref<SourceOrder>('name')
 const sourceMatches = computed(() => {
   const query = sourceQuery.value.trim().toLowerCase()
-  if (!query) return sources.value
-  return sources.value.filter((source) => source.name.toLowerCase().includes(query))
+  const rows = query
+    ? sources.value.filter((source) => source.name.toLowerCase().includes(query))
+    : sources.value
+  if (sourceOrder.value === 'name') return rows
+  return [...rows].sort((a, b) => b.count - a.count || a.name.localeCompare(b.name))
 })
 function toggleSourcePanel() {
   sourcePanelOpen.value = !sourcePanelOpen.value
@@ -1207,6 +1263,7 @@ onUnmounted(() => {
   document.removeEventListener('keydown', sortMenuKeydown)
   document.removeEventListener('pointerdown', sortMenuOutside, true)
   // #endif
+  dialogFocus.dispose()
 })
 defineExpose({ refresh: load, showCompleted })
 </script>
@@ -1216,7 +1273,7 @@ defineExpose({ refresh: load, showCompleted })
     <view class="page-heading">
       <!-- 原来标题上头还有一行 12px 的英文「WORKSPACE / 单据库」：左边侧栏的高亮项
            已经说了人在哪儿，底下 30px 的大字又说了一遍，删掉（2026-12-14）。 -->
-      <view><text class="page-title">单据库</text><text class="muted">查看待处理与已完成的采购单据</text></view>
+      <view><text class="page-title" role="heading" aria-level="1">单据库</text><text class="muted">查看待处理与已完成的采购单据</text></view>
       <!-- U08：能拍照的设备上，「上传单据」拆成两个**并排**的按钮——大的「拍照」一下
            直达相机，「选择文件」还是今天那条路（系统选择器）。点哪个都是**一次**点击，
            都进同一个批次、同一张整理页；⚠️ 这不是恢复第 38 节撤掉的那个弹层。
@@ -1286,9 +1343,18 @@ defineExpose({ refresh: load, showCompleted })
         <button class="sort-toggle" :aria-expanded="sortMenuOpen" @click="sortMenuOpen = !sortMenuOpen">
           {{ SORT_LABEL[sortKey] }}<text class="caret" aria-hidden="true">▾</text>
         </button>
-        <view v-if="sortMenuOpen" class="sort-menu" role="menu">
+        <!-- ⚠️ 这里**不写 `role="menu"` / `menuitemradio`**（2026-12-19 第 8 次通查，
+             用户拍板）。原来写了，而那张标签等于向用键盘的人承诺「上下方向键能在
+             两项之间走」——方向键在这里什么都不做，只有 Tab 能走，承诺是空的。
+             两条路里选了「把标签改成实话」：它本来就是两个并排的按钮，就说它是
+             一组按钮。兑现承诺那条要为**两个**选项写一套上下键逻辑，还得绕开
+             uni-app 对 `role` 和 `tabindex` 的改写（`role="radio"` 会被改成
+             `button`、`tabindex="-1"` 会被改回 `0`，所以漫游焦点在这里做不出来，
+             得换成原生元素）——Tab 按一下就到了的东西，不值一处特例代码。
+             导出对话框里那三个版式选项早就是 `group` + `aria-pressed`，两处统一。 -->
+        <view v-if="sortMenuOpen" class="sort-menu" role="group" aria-label="单据排序方式">
           <button v-for="key in SORT_KEYS" :key="key" class="sort-item"
-            role="menuitemradio" :aria-checked="sortKey === key" @click="chooseSort(key)">
+            :aria-pressed="sortKey === key" @click="chooseSort(key)">
             {{ SORT_LABEL[key] }}
           </button>
         </view>
@@ -1347,11 +1413,25 @@ defineExpose({ refresh: load, showCompleted })
         </view>
         <view v-if="sourcePanelOpen" class="source-panel">
           <input v-model="sourceQuery" class="ui-input source-search" aria-label="按名字找供应商" placeholder="输入名字里的几个字" />
-          <text class="muted source-found" role="status" aria-live="polite">{{ sourceMatches.length ? `这里有 ${sourceMatches.length} 家` : '没有名字里带这几个字的供应商。' }}</text>
+          <view class="source-order">
+            <text class="muted source-found" role="status" aria-live="polite">{{ sourceMatches.length ? `这里有 ${sourceMatches.length} 家` : '没有名字里带这几个字的供应商。' }}</text>
+            <!-- 两个并排的按钮，`aria-pressed` 说明哪一档在用。⚠️ 不写 `role="menu"`
+                 那一套：和排序下拉同一个理由（第 8 次通查），这里本来就是两个按钮。 -->
+            <view v-if="sourceMatches.length" class="source-order-pick" role="group" aria-label="供应商排序方式">
+              <button v-for="option in SOURCE_ORDERS" :key="option.key" class="order-chip"
+                :class="{ active: sourceOrder === option.key }" :aria-pressed="sourceOrder === option.key"
+                @click="sourceOrder = option.key">{{ option.label }}</button>
+            </view>
+          </view>
           <view class="source-panel-list">
             <button v-for="source in sourceMatches" :key="`panel-${source.key}`" class="source-row"
-              :class="{ active: shown.source === source.key }" :aria-pressed="shown.source === source.key"
-              @click="pickSourceFromPanel(source.key)">{{ source.name }}</button>
+              :class="{ active: shown.source === source.key }"
+              :aria-pressed="shown.source === source.key"
+              :aria-label="`${source.name}，${source.count} 张`"
+              @click="pickSourceFromPanel(source.key)">
+              <text class="source-row-name">{{ source.name }}</text>
+              <text class="source-row-count">{{ source.count }} 张</text>
+            </button>
           </view>
         </view>
       </template>
@@ -1367,7 +1447,7 @@ defineExpose({ refresh: load, showCompleted })
          这一页只删整个任务——删一份文件去它的上传页，删一页去整理页。 -->
     <view v-if="state === 'ready' && selected === 'pending' && batches.length" class="intake-folders">
       <view class="folders-heading">
-        <text class="folders-title">还没整理完的上传任务 · {{ batchTotal }}</text>
+        <text class="folders-title" role="heading" aria-level="2">还没整理完的上传任务 · {{ batchTotal }}</text>
       </view>
       <view class="icon-grid" aria-label="还没整理完的上传任务">
         <view v-for="batch in batches" :key="`batch-${batch.id}`" class="ui-card icon-card icon-folder" :data-batch-id="batch.id">
@@ -1471,7 +1551,9 @@ defineExpose({ refresh: load, showCompleted })
         <view class="month-heading">
           <!-- 待处理只有一段，标题直接报「还剩多少」——老板想知道的就是这个数，
                而页签上没地方放第二个数（U05 的教训：两个数一旦并排就会对不上）。 -->
-          <text>{{ showMonthGroups ? `${groupLabel(group.key)}${groupCount(group.key) === null ? '' : ` · ${groupCount(group.key)} 张`}` : `没填完的单据 · ${total}` }}</text>
+          <!-- 月份分组是「已完成」这条长页上唯一的分段，所以它要有标题语义：
+               读屏软件按标题跳读时，跳的就是这几个月份（2026-12-19 第 8 次通查）。 -->
+          <text role="heading" aria-level="2">{{ showMonthGroups ? `${groupLabel(group.key)}${groupCount(group.key) === null ? '' : ` · ${groupCount(group.key)} 张`}` : `没填完的单据 · ${total}` }}</text>
           <button v-if="exportMode && selected === 'completed'" class="ui-button secondary group-pick"
             :disabled="groupBusy !== '' || exporting || refreshing"
             :aria-pressed="groupAllPicked(group.key) ? 'true' : 'false'"
@@ -1561,10 +1643,14 @@ defineExpose({ refresh: load, showCompleted })
       </view>
       </view>
       <view v-if="showMonthRail" class="month-rail" role="navigation" aria-label="月份时间轴">
-        <button v-for="(month, tick) in months" :key="month.key" class="month-tick"
-          :class="{ active: activeMonth === month.key }" :disabled="refreshing" :aria-label="`跳到 ${groupLabel(month.key)}，${month.count} 张单据`"
-          :aria-current="activeMonth === month.key ? 'location' : undefined"
-          @click="jumpToMonth(month)"><text class="tick-line" aria-hidden="true"></text><text class="tick-label">{{ tickLabel(month.key, tick) }}</text></button>
+        <!-- 一次只摊开一年，别的年份各收成一行（见 `railRows`）。收起来的那一行
+             用虚线刻度和「▾」区分，否则「2026 年」看着就像「2026 年 1 月」被截断了。 -->
+        <button v-for="row in railRows" :key="row.id" class="month-tick"
+          :class="{ active: activeMonth === row.id, 'year-tick': row.kind === 'year' }"
+          :disabled="refreshing" :aria-label="row.spoken"
+          :aria-expanded="row.kind === 'year' ? false : undefined"
+          :aria-current="activeMonth === row.id ? 'location' : undefined"
+          @click="jumpToMonth(row.target)"><text class="tick-line" aria-hidden="true"></text><text class="tick-label">{{ row.label }}<text v-if="row.kind === 'year'" class="tick-caret" aria-hidden="true"> ▾</text></text></button>
       </view>
     </view>
     <!-- 只有一页就不摆那两个永远按不动的按钮（原来 3 张单据也会显示「上一页 /
@@ -1608,6 +1694,32 @@ defineExpose({ refresh: load, showCompleted })
 .folders-heading { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; }
 .folders-title { color: var(--ink); font-size: 18px; font-weight: 700; }
 .folders-more { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; }
+
+/* F33（第 1 次 critique，2026-12-19 第 8 次通查修）：只有**一个**上传任务时，这张
+   卡原来缩在 230px 的格子里，右边空着约 950px（1440 下实测：内容区 1344px，
+   `repeat(auto-fill, minmax(230px, 1fr))` 排出 5 列，只填第 1 列）。而它正是这一页
+   「接着干什么」的唯一入口——整页最该被看见的东西，缩在左上角像一块剩料。
+
+   一张的时候就让它横着铺满一行：原件缩略图在左（还是 230px，那是认出「这叠是
+   哪一叠」要的宽度，再宽也不多认出什么），任务名、张数和按钮在右。两个以上照旧
+   并排平铺，那时格子本来就填得满。
+
+   ⚠️ 用 `:only-child` 而不是数 `batches.length`：这是纯排版的事，不该让模板多背
+   一个计数。窄屏（底栏模式）那一段把它改回竖排。 */
+.intake-folders .icon-card.icon-folder:only-child {
+  grid-column: 1 / -1;
+  display: grid;
+  grid-template-columns: 230px minmax(0, 1fr);
+  grid-template-areas: "tag tag" "face details";
+  align-items: start;
+  column-gap: 20px;
+}
+.intake-folders .icon-card.icon-folder:only-child .icon-heading { grid-area: tag; }
+.intake-folders .icon-card.icon-folder:only-child .icon-open { grid-area: face; }
+.intake-folders .icon-card.icon-folder:only-child .icon-details { grid-area: details; }
+/* 竖排时按钮沉到卡底（`margin-top: auto`）才好看；横过来之后它该跟在文字后面，
+   否则三个按钮被推到 324px 高的缩略图底下，和任务名隔着一大片空白。 */
+.intake-folders .icon-card.icon-folder:only-child .icon-actions { flex-direction: row; flex-wrap: wrap; margin-top: 12px; }
 .batch-notice { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; padding: 12px 16px; border-color: var(--green); background: #f3f8f3; color: var(--ink); font-size: 16px; line-height: 1.6; }
 .batch-notice > text { flex: 1 1 240px; min-width: 0; }
 .batch-notice .small { flex: none; min-height: 44px; padding: 10px 16px; font-size: 15px; }
@@ -1723,7 +1835,19 @@ defineExpose({ refresh: load, showCompleted })
 /* ⚠️ 面板自己滚。40 家供应商铺下来比整屏还高，而它只是个筛选器——下面的单据
    才是这一页的正事。 */
 .source-panel-list { display: flex; flex-direction: column; max-height: 288px; overflow-y: auto; }
-.source-row { display: flex; align-items: center; min-height: 44px; margin: 0; padding: 10px 12px; border: 0; border-bottom: 1px solid var(--line); border-radius: 0; background: #fff; color: var(--ink); font-size: 15px; line-height: 1.45; text-align: left; overflow-wrap: anywhere; cursor: pointer; }
+/* 「这里有 N 家」和排序切换同一行：一句读数加两个按钮，各占一头。 */
+.source-order { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
+.source-order-pick { display: flex; gap: 6px; }
+.order-chip { min-height: 44px; margin: 0; padding: 8px 12px; border: 1px solid var(--line); border-radius: 999px; background: #fff; color: var(--ink); font-size: 14px; line-height: 1.4; cursor: pointer; }
+.order-chip::after { border: 0; }
+.order-chip.active { border-color: var(--green); background: #eef5ef; color: var(--green); font-weight: 700; }
+.order-chip:focus-visible { outline: 3px solid var(--focus); outline-offset: 2px; }
+/* 名字吃掉剩余宽度，张数永远贴右边——两档排序切来切去时，这一列不动才看得出
+   顺序变了什么。 */
+.source-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 44px; margin: 0; padding: 10px 12px; border: 0; border-bottom: 1px solid var(--line); border-radius: 0; background: #fff; color: var(--ink); font-size: 15px; line-height: 1.45; text-align: left; overflow-wrap: anywhere; cursor: pointer; }
+.source-row-name { min-width: 0; flex: 1; }
+.source-row-count { flex: none; color: var(--muted); font-size: 14px; white-space: nowrap; }
+.source-row.active .source-row-count { color: var(--green); }
 .source-row::after { border: 0; }
 .source-row:last-child { border-bottom: 0; }
 .source-row.active { background: #eef5ef; color: var(--green); font-weight: 700; }
@@ -1761,10 +1885,15 @@ defineExpose({ refresh: load, showCompleted })
 .tick-line { flex: none; display: block; width: 18px; height: 3px; border-radius: 3px; background: var(--muted); transition: width .15s ease, background .15s ease; }
 /* 月份标签一直显示：藏起来的那一版，四个标签里三个是 `visibility: hidden`，
    第四个被 116px 的轨道截成「2026 年 …」——截掉的正好是月份。现在年份只出现在
-   每年第一个刻度上（见 `tickLabel`），短标签装得下，不用加宽这一列。 */
+   摊开那一年的第一个刻度上（见 `railRows`），短标签装得下，不用加宽这一列。 */
 .tick-label { order: -1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; text-align: right; font-size: 14px; }
 .month-tick.active { color: var(--green); font-weight: 700; }
 .month-tick.active .tick-line, .month-tick:hover .tick-line, .month-tick:focus-visible .tick-line { width: 34px; background: var(--green); }
+/* 收起来的一整年：虚线刻度加一个「▾」，和摊开的月份刻度分得开——不然「2026 年」
+   看着像「2026 年 1 月」被这一列的宽度截掉了后半截。 */
+.month-tick.year-tick .tick-line { width: 18px; height: 0; border-top: 2px dashed var(--muted); background: transparent; }
+.month-tick.year-tick:hover .tick-line, .month-tick.year-tick:focus-visible .tick-line { border-top-color: var(--green); background: transparent; }
+.tick-caret { font-size: 14px; }
 .icon-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 18px; align-items: stretch; }
 .icon-card { --type-color: #60726b; position: relative; min-width: 0; padding: 14px; display: flex; flex-direction: column; gap: 9px; overflow: hidden; border: 2px solid var(--type-color); border-radius: 11px; background: #fff; color: var(--type-color); }
 .icon-card.icon-pdf { --type-color: #ba4f42; border-radius: 11px 35px 11px 11px; background: #fff9f7; }
@@ -1831,5 +1960,8 @@ defineExpose({ refresh: load, showCompleted })
   .upload-pair { width: 100%; }.upload-pair .upload-primary { width: auto; }.upload-pair .upload-files { flex: 1 1 0; padding: 10px 8px; font-size: 15px; } }
 @media (max-width: 540px) { .month-layout.has-month-rail { grid-template-columns: minmax(0, 1fr) 42px; column-gap: 8px; }.month-rail { top: 72px; }.month-tick { width: 38px; }.tick-label { display: none; }.icon-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }.icon-card { padding: 8px; }.icon-heading { flex-wrap: wrap; }.icon-date { font-size: 15px; }.card-primary, .card-link, .card-danger { padding: 8px 6px; }
   /* 窄屏上这一行放不下，让它折行而不是把「还剩 N 张」截掉。 */
-  .icon-subtitle { overflow: visible; white-space: normal; }.icon-open :deep(.document) { height: 190px; }.folder-face { height: 190px; }.folder-count { font-size: 30px; } }
+  .icon-subtitle { overflow: visible; white-space: normal; }.icon-open :deep(.document) { height: 190px; }.folder-face { height: 190px; }.folder-count { font-size: 30px; }
+  /* 窄屏没有那片空白要填，唯一的那张文件夹卡回到竖排（F33 那条只对桌面有意义）。 */
+  .intake-folders .icon-card.icon-folder:only-child { display: flex; grid-template-columns: none; grid-template-areas: none; }
+  .intake-folders .icon-card.icon-folder:only-child .icon-actions { flex-direction: column; margin-top: auto; } }
 </style>

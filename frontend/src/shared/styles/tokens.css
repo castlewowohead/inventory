@@ -28,11 +28,35 @@ button:focus-visible, uni-button:focus-visible, input:focus-visible, select:focu
 .ui-button:active { background: var(--green-dark); }
 .ui-button.secondary { background: #fff; color: var(--ink); border-color: var(--line); }
 .ui-button.ghost { background: transparent; color: var(--green); border-color: transparent; }
-.ui-button[disabled] { opacity: .54; cursor: not-allowed; }
+/* 不可用：实心的浅绿灰，不再靠透明度（2026-12-19 第 8 次通查）。
+
+   原来这里只写 `opacity: .54`，底下露出来的是 uni-app 自己那套 disabled 灰化
+   （`background: #f7f7f7; color: rgb(0 0 0 / 30%)`），两层相乘合成出 `#d3d3d3`
+   压在 `#fafafa` 上——**实测对比度 1.45:1**。受害的全是各自页面最重要或最终点的
+   那个按钮：整理页每张卡上的「开始填表」、页尾的「确认完成所有填写」、补填面板的
+   「保存并看下一张」、已完成工具栏的「下载所选（0）」，看上去都像空框。
+   现在是 #5c6b61 压在 #eef1ec 上，4.9:1。
+
+   DESIGN.md 那条「不可用：透明度降到 0.54」当初假设的是绿底白字，没料到底下还有
+   uni-app 的一层，DESIGN.md 已同步。
+
+   ⚠️ `!important` 是必须的：`.ui-button.danger` / `.warning` 写在各组件的 scoped
+   样式里，带上 `[data-v-…]` 之后比这条选择器更具体。顺带的结果是**不可用的删除按钮
+   不再是红的**，这是对的——红色说的是「按下去会丢东西」，而它按不下去。
+   ⚠️ 缓解仍在位：每个 disabled 按钮旁边都有可见的文字原因，所以不违反
+   「状态不能只靠颜色传达」。 */
+.ui-button[disabled] { background: #eef1ec !important; border-color: #c6d2c8 !important; color: #5c6b61 !important; cursor: not-allowed; }
+/* 文字按钮没有底色可言，灰掉的只有字；给它补一块底反而凭空多出一个方块。 */
+.ui-button.ghost[disabled] { background: transparent !important; border-color: transparent !important; }
 .ui-input { display: block; min-height: 44px; width: 100%; padding: 10px 12px; background: #fff; border: 1px solid #aebeb3; border-radius: 7px; color: var(--ink); font: inherit; }
 .ui-input[disabled] { background: #f4f6f2; color: var(--muted); }
 .ui-card { background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); }
-.eyebrow { color: var(--green); font-size: 12px; font-weight: 700; letter-spacing: .08em; }
+/* ⚠️ 12px → 14px（2026-12-19 第 8 次通查）。`PRODUCT.md` 的硬要求是任何文字
+   不小于 14px，而这条规则是全产品共用的，所以第 1–6 次各页「本页 14px 以下清零」
+   时都够不着它：那几轮量的是组件自己的 `font-size` 声明，没有量继承自这里的那一层。
+   用到它的有 7 个组件（食材库、回执页、上传页、单据库、整理页、价格页、原件查看器），
+   屏幕上看得最清楚的是原件查看器那枚「单据原件」小标题。 */
+.eyebrow { color: var(--green); font-size: 14px; font-weight: 700; letter-spacing: .08em; }
 .muted { color: var(--muted); }
 .placeholder { color: var(--muted); font-size: 14px; line-height: 1.5; }
 .visually-hidden { position: absolute; height: 1px; width: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0,0,0,0); white-space: nowrap; border: 0; }

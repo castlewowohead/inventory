@@ -238,8 +238,13 @@ class InvoiceRepository:
     def source_index(
         self, *, completed: bool | None, date_from: date | None,
         date_to: date | None,
-    ) -> list[dict[str, str]]:
-        """Supplier tags for the current date range, independent of the active tag."""
+    ) -> list[dict[str, str | int]]:
+        """Supplier tags for the current date range, independent of the active tag.
+
+        每一项带 `count`（这家在当前筛选条件下有几张单据）。它是**数出来的**，
+        不是库里的列：同一条命令本来就把每一行都读了一遍，顺手数一下而已。
+        前端的供应商面板用它排「按张数」那一档（2026-12-19 用户要求）。
+        """
         conditions = [Invoice.voided_at.is_(None)]
         if completed is True:
             conditions.append(Invoice.completed_at.is_not(None))
@@ -254,11 +259,20 @@ class InvoiceRepository:
             .where(*conditions, Invoice.source_name_normalized.is_not(None))
             .order_by(Invoice.source_name_normalized, Invoice.id)
         )
+        # 顺序仍然是 `source_name_normalized` 的字母序（`normalize_name` 会小写化，
+        # 所以是不分大小写的字母序）。要按张数排的那一档在前端排，不另发一次请求。
         names: dict[str, str] = {}
+        counts: dict[str, int] = {}
         for key, name in rows:
-            if key and name and key not in names:
+            if not key:
+                continue
+            counts[key] = counts.get(key, 0) + 1
+            if name and key not in names:
                 names[key] = name
-        return [{"key": key, "name": name} for key, name in names.items()]
+        return [
+            {"key": key, "name": name, "count": counts[key]}
+            for key, name in names.items()
+        ]
 
     def add(self, invoice: Invoice) -> Invoice:
         self._session.add(invoice)

@@ -174,7 +174,7 @@ onMounted(() => { void loadUnits(); void loadSelected() })
   <view class="price-workspace">
     <button class="back-ingredients" @click="emit('back')">← 返回食材</button>
     <view class="heading">
-      <view><text class="eyebrow">价格历史</text><text class="title">{{ item?.name_zh || item?.name || '选择一条食材' }}</text><text v-if="item?.name_zh" class="muted">{{ item.name }}</text></view>
+      <view><text class="eyebrow">价格历史</text><text class="title" role="heading" aria-level="1">{{ item?.name_zh || item?.name || '选择一条食材' }}</text><text v-if="item?.name_zh" class="muted">{{ item.name }}</text></view>
       <button v-if="foodItemId !== null" class="ui-button secondary" @click="pickerOpen = true">切换食材</button>
     </view>
     <view v-if="pickerOpen" class="ui-card picker"><IngredientPicker mode="suggest" @select="selectItem" @close="pickerOpen = false" /></view>
@@ -188,7 +188,7 @@ onMounted(() => { void loadUnits(); void loadSelected() })
     <template v-if="item && activeTab !== 'alerts'">
       <view class="toolbar ui-card">
         <view>
-          <text class="section-title">采购价格</text>
+          <text class="section-title" role="heading" aria-level="2">采购价格</text>
           <!--
             ⚠️ 2026-12-17：原来这里印的是 `item.base_unit` 的原值（`ml` / `lb` / `case`）。
             现在印中文，而且有「平时怎么数」那个单位时**以它为主**（U24）：
@@ -274,7 +274,7 @@ onMounted(() => { void loadUnits(); void loadSelected() })
 .price-line, .notices { display: flex; flex-direction: column; gap: 5px; }
 .price-value { font-size: 18px; font-weight: 700; }
 .warning { color: #704007; line-height: 1.45; }
-.muted { color: var(--muted); font-size: 13px; line-height: 1.4; overflow-wrap: anywhere; }
+.muted { color: var(--muted); font-size: 14px; line-height: 1.4; overflow-wrap: anywhere; }
 .error { color: var(--error); line-height: 1.5; }
 .heading > button { flex: none; }
 .select-ingredient { width: 100%; min-height: 76px; font-size: 20px; }

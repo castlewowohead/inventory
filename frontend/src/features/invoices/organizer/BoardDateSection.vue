@@ -70,7 +70,7 @@ const isOpen = (sourceName: string | null): boolean =>
              ⚠️ 判的是 `itemCount`（这一天一共几项），不是组数：一天下面三家供应商各 1 项，
              整组改日期一次顶三次，仍然该给。 -->
         <view class="title-line">
-          <text class="date-label">{{ monthDayLabel(props.section.purchaseDate) }}</text>
+          <text class="date-label" role="heading" aria-level="2">{{ monthDayLabel(props.section.purchaseDate) }}</text>
           <button v-if="props.section.itemCount > 1" class="ui-button edit-chip"
             :disabled="props.loadingGroupEdit || props.moving || !props.canMove"
             :aria-label="`修改日期：${monthDayLabel(props.section.purchaseDate)}`"
@@ -103,7 +103,7 @@ const isOpen = (sourceName: string | null): boolean =>
              用户在这一页只需要认一种「可以改」的样子；**只有这一组不止 1 张时才给**，
              理由同上面那段。1 张时它和卡片上的「改供应商」是同一件事。 -->
         <view class="title-line">
-          <text class="group-name" :class="{ unknown: group.sourceName === null }">
+          <text class="group-name" role="heading" aria-level="3" :class="{ unknown: group.sourceName === null }">
             {{ group.sourceName ?? '供应商待填' }} · {{ group.itemCount }} 项
           </text>
           <button v-if="group.itemCount > 1" class="ui-button edit-chip"

@@ -33,12 +33,16 @@ const kind = computed(() => {
 })
 const typeLabel = computed(() => (props.invoice ? invoiceIconLabel(props.invoice) : ''))
 const isThumb = computed(() => props.variant === 'thumb')
-/** 这一页读不出来时，缩略图位置上写什么。缩略图位小，话要短。 */
-const fallbackText = computed(() => {
-  if (state.value === 'loading' || state.value === 'waiting') return '正在读取原件…'
-  if (isThumb.value) return '这一页读不出来'
-  return failure.value || '这张原件读不出来'
-})
+/**
+ * 这一页读不出来时，缩略图位置上写什么。缩略图位小，话要短。
+ *
+ * ⚠️ **只管「读不出来」**：还在读的时候画的是骨架块，不是一句字（2026-12-19 第 8 次
+ * 通查）。原来两种情况共用这一行字，于是「已完成」首屏一打开是 15 句「正在读取
+ * 原件…」排成三行——看上去像十五张都坏了。骨架块和单据库加载态用的是同一块
+ * （`.skeleton-face`），「在等」这件事全站长一个样。
+ */
+const loadingPreview = computed(() => state.value === 'loading' || state.value === 'waiting')
+const fallbackText = computed(() => (isThumb.value ? '这一页读不出来' : failure.value || '这张原件读不出来'))
 
 /** Spreadsheet lines keep the source cells in raw_fields; edits to draft values do not alter them. */
 const tableRows = computed(() => (props.invoice?.lines ?? []).slice(0, 7).map((line) => {
@@ -103,7 +107,12 @@ onMounted(() => {
   if (typeof IntersectionObserver !== 'undefined' && element) {
     observer = new IntersectionObserver((entries) => {
       if (entries.some((entry) => entry.isIntersecting)) { observer?.disconnect(); void load() }
-    }, { rootMargin: '180px' })
+      // ⚠️ 180px → 800px（2026-12-19 第 8 次通查）。180px 只够首屏下面小半张卡：
+      // 实测「已完成」首屏 17 张里有 15 张停在「正在读取原件…」，人一边往下滚一边
+      // 等图，而每一张都要取原件、解 PDF、裁一遍——边滚边起步是最慢的那种。
+      // 800px 约等于提前两行卡片开始读，滚到的时候图已经在了。
+      // 仍然不是「全部一上来就读」：一页几十张单据，那是几十次取原件。
+    }, { rootMargin: '800px' })
     observer.observe(element)
     return
   }
@@ -121,6 +130,11 @@ onUnmounted(() => { alive = false; observer?.disconnect(); rendered?.release() }
       <view v-else-if="state === 'ready' && tableRows.length" class="sheet-preview" aria-hidden="true">
         <view v-for="(row, index) in tableRows" :key="index" class="sheet-row"><text v-for="(cell, column) in row" :key="column" class="sheet-cell">{{ cell }}</text></view>
       </view>
+      <!-- 骨架块本身对读屏软件没有意义，所以「正在读取原件」写成一句看不见的
+           状态播报，屏幕上只留那块灰。 -->
+      <view v-else-if="loadingPreview" class="skeleton-face" role="status" aria-busy="true">
+        <text class="visually-hidden">正在读取原件</text>
+      </view>
       <text v-else class="preview-fallback">{{ fallbackText }}</text>
     </view>
   </view>
@@ -135,6 +149,8 @@ onUnmounted(() => { alive = false; observer?.disconnect(); rendered?.release() }
 .document.thumb .document-window { height: 100%; }
 .document-image { display: block; width: 100%; height: 100%; border: 0; border-radius: 0; background: #fff; }
 .preview-fallback { padding: 10px; color: var(--muted); font-size: 14px; line-height: 1.5; text-align: center; }
+/* 单据库加载态那块骨架（`InvoiceList.vue` 的 `.skeleton-face`）同款，撑满这个窗口。 */
+.skeleton-face { align-self: stretch; width: 100%; height: 100%; border-radius: 5px; background: #eef1ed; }
 .sheet-preview { align-self: stretch; width: 100%; overflow: hidden; padding: 8px; background: repeating-linear-gradient(#fff, #fff 35px, #e5eee8 36px); }
 .sheet-row { display: flex; height: 36px; border-bottom: 1px solid #dce9df; }
 /* 14px 下限（PRODUCT.md）：行高跟着放大，两列就够——这是认出「哦是那张表」用的，

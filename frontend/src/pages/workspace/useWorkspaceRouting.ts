@@ -8,7 +8,7 @@
  * 一次悄悄丢掉输入或者后退回一个已经没有的视图。
  */
 import { ref } from 'vue'
-import { getIntakeBatch } from '../../shared/api'
+import { ApiError, getIntakeBatch } from '../../shared/api'
 import { confirmLeave, pendingLeaveReason, watchPageUnload } from '../../shared/platform/leaveGuard'
 import {
   legacyWorkspaceView,
@@ -54,18 +54,45 @@ export function useWorkspaceRouting(options: WorkspaceRoutingOptions) {
   let stopHistory = () => {}
   let stopUnload = () => {}
 
-  /** 结束了的批次是存档，它的整理页不再是个落点。 */
+  /**
+   * 结束了的批次是存档，它的整理页不再是个落点。
+   *
+   * ⚠️ **「这一批已经结束」和「现在问不到后端」是两回事**（2026-12-19 第 8 次通查修）。
+   * 原来这里一个 `catch { return null }` 把两者并成一件事，于是后端停着的时候，
+   * 冷打开 `?view=organize&batch=1` 会被判成「这一批结束了」，**直接甩回单据库**，
+   * 地址栏里的 batch 还被 replace 掉，后退也回不去（2026-12-15 第 3 次实跑证实，
+   * 停掉 5001 后在 1440 和 1280 下各截过一张）。连带的后果是，第 3 次给整理页新加的
+   * 「打不开这个上传任务 + 重试读取」那个空态，只有「人已经站在整理页上、后端才掉」
+   * 时才看得到——冷打开这条路永远走不到它。
+   *
+   * 现在问不到就回 `'unknown'`：**留在整理页**，让那一页自己说「打不开这个上传任务」
+   * 并给一个「重试读取」。网络的事归网络说，不要替它改地址。
+   */
+  type BatchGate = { open: number } | 'closed' | 'unknown'
+  async function openBatchGate(batchId: number | null | undefined): Promise<BatchGate> {
+    if (batchId == null) return 'closed'
+    try { return (await getIntakeBatch(batchId)).status === 'open' ? { open: batchId } : 'closed' }
+    catch (error) {
+      // 后端答了「没有这一批」（404）就是真没有；连不上、超时、500 才算问不到。
+      // `networkError()` 造的那个 ApiError 的 `status` 是 null，正好落进 unknown。
+      return error instanceof ApiError && error.status === 404 ? 'closed' : 'unknown'
+    }
+  }
+
+  /** 只关心「能不能落在它的整理页」的调用方继续用这个。问不到当落不了处理。 */
   async function openBatchId(batchId: number | null | undefined): Promise<number | null> {
-    if (batchId == null) return null
-    try { return (await getIntakeBatch(batchId)).status === 'open' ? batchId : null }
-    catch { return null }
+    const gate = await openBatchGate(batchId)
+    return typeof gate === 'object' ? gate.open : null
   }
 
   /** 走成了返回 true；被「还没保存」拦下来返回 false。 */
   async function navigateTo(next: WorkspaceLocation, settings: NavigateOptions = {}): Promise<boolean> {
     if (settings.confirm !== false && !await confirmLeave()) return false
     let target = next
-    if (settings.checkBatch && target.view === 'organize' && await openBatchId(target.batchId) === null) {
+    // 同 `verifyInitialBoard()`：只有后端明确说这一批结束了才改落单据库。问不到
+    // 就照样落在整理页——那一页会说「打不开这个上传任务」并给一个重试，而甩回
+    // 单据库只会换一张同样连不上的页面，还把人要去的地方弄丢了。
+    if (settings.checkBatch && target.view === 'organize' && await openBatchGate(target.batchId) === 'closed') {
       target = { view: 'invoices', invoiceId: null }
     }
     location.value = target
@@ -89,9 +116,11 @@ export function useWorkspaceRouting(options: WorkspaceRoutingOptions) {
   async function verifyInitialBoard() {
     const initial = location.value
     if (initial.view !== 'organize') return
-    const openId = await openBatchId(initial.batchId)
+    const gate = await openBatchGate(initial.batchId)
     if (location.value === initial) {
-      if (openId === null) await replaceClosedBoard()
+      // 问不到（后端停着、网断了）就留在整理页：那一页会自己说「打不开这个上传
+      // 任务」并给一个「重试读取」。只有后端明确说它结束了／不存在才改落单据库。
+      if (gate === 'closed') await replaceClosedBoard()
       else if (legacyWorkspaceView()) writeWorkspaceLocation(initial, true)
     }
     boardRoutePending.value = false
@@ -109,7 +138,8 @@ export function useWorkspaceRouting(options: WorkspaceRoutingOptions) {
       writeWorkspaceLocation(current)
       return
     }
-    if (next.view === 'organize' && await openBatchId(next.batchId) === null) {
+    // 同 `verifyInitialBoard()`：后退／前进回到整理页时，问不到也留在整理页。
+    if (next.view === 'organize' && await openBatchGate(next.batchId) === 'closed') {
       await replaceClosedBoard()
       return
     }
