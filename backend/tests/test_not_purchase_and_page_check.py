@@ -23,8 +23,9 @@ import pytest
 from src.db import Database
 from src.errors import ConflictError
 from src.integrations.crosscheck import AGREEMENT_NOTE
-from src.models import Invoice, InvoiceLine, utcnow
-from src.services.catalog.ingredients import FoodItemView
+from src.models import FoodItem, Invoice, InvoiceLine, utcnow
+from src.services.catalog.ingredients import FoodItemView, IngredientService
+from src.services.purchasing.prices import PriceService
 from src.services.invoicing.invoices import (
     HINT_GOODS_KIND,
     HINT_MONEY_DIRECTION,
@@ -699,6 +700,77 @@ def test_the_hint_blocks_nothing(
     )
     outcome = invoice_service.confirm_lines(invoice_id)
     assert outcome.confirmed_count == 1
+
+
+def test_booking_uses_a_new_measurement_unit_for_existing_food_but_not_a_bag(
+    invoice_service: InvoiceService, migrated_database: Database,
+    ingredient_service: IngredientService, food_item: FoodItemView,
+) -> None:
+    def book(unit: str) -> None:
+        invoice_id = handwritten_invoice(migrated_database, amounts=["20"], total="20")
+        line = invoice_service.get_invoice(invoice_id).lines[0]
+        invoice_service.update_line(
+            invoice_id, line.id, description="Ground Beef", quantity="1",
+            purchase_unit=unit, unit_price="20", line_amount="20",
+            food_item_id=food_item.id, purchase_date="2026-12-04",
+        )
+        outcome = invoice_service.confirm_lines(invoice_id)
+        assert outcome.confirmed_count == 1, outcome.results
+
+    book("袋")
+    assert ingredient_service.get_food_item(food_item.id).base_unit == "lb"
+
+    book("kg")
+    assert ingredient_service.get_food_item(food_item.id).base_unit == "kg"
+
+
+def test_legacy_bag_base_asks_for_conversion_and_adopts_confirmed_unit(
+    invoice_service: InvoiceService, migrated_database: Database,
+    ingredient_service: IngredientService, price_service: PriceService,
+    food_item: FoodItemView,
+) -> None:
+    with migrated_database.unit_of_work() as session:
+        session.get(FoodItem, food_item.id).base_unit = "bag"
+
+    context = price_service.pack_spec_context(
+        food_item_id=food_item.id, purchase_unit="bag", source_name="Supplier A")
+    assert context["is_packaging"] is True
+    assert context["needs_confirmation"] is True
+
+    invoice_id = handwritten_invoice(migrated_database, amounts=["20"], total="20")
+    line = invoice_service.get_invoice(invoice_id).lines[0]
+    invoice_service.update_line(
+        invoice_id, line.id, description="Ground Beef", quantity="1",
+        purchase_unit="bag", unit_price="20", line_amount="20",
+        food_item_id=food_item.id, purchase_date="2026-12-04",
+        source_name="Supplier A",
+    )
+    result = invoice_service.confirm_lines(invoice_id, options=(ConfirmOption(
+        line_id=line.id, pack_spec={"mode": "confirmed", "purchase_unit": "bag",
+                                    "levels": [{"pack_size": "10", "pack_unit": "lb"}]},
+    ),))
+    assert result.confirmed_count == 1, result.results
+    assert ingredient_service.get_food_item(food_item.id).base_unit == "lb"
+    assert price_service.pack_spec_context(
+        food_item_id=food_item.id, purchase_unit="bag", source_name="Supplier A"
+    )["needs_confirmation"] is False
+
+    # 旧数据若已经有完整的袋→磅规格，也应直接沿用，不再问一遍。
+    with migrated_database.unit_of_work() as session:
+        session.get(FoodItem, food_item.id).base_unit = "bag"
+    assert price_service.pack_spec_context(
+        food_item_id=food_item.id, purchase_unit="bag", source_name="Supplier A"
+    )["needs_confirmation"] is False
+    another = handwritten_invoice(migrated_database, amounts=["20"], total="20")
+    next_line = invoice_service.get_invoice(another).lines[0]
+    invoice_service.update_line(
+        another, next_line.id, description="Ground Beef", quantity="1",
+        purchase_unit="bag", unit_price="20", line_amount="20",
+        food_item_id=food_item.id, purchase_date="2026-12-04",
+        source_name="Supplier A",
+    )
+    assert invoice_service.confirm_lines(another).confirmed_count == 1
+    assert ingredient_service.get_food_item(food_item.id).base_unit == "lb"
 
 
 # --- U01a：「这不是进货单」按钮（单据侧）--------------------------------------

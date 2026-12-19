@@ -5,7 +5,7 @@ import {
   type PackChainPreview, type PackDecision, type PackLevel, type PackSpecContext, type PriceUnits
 } from '../../shared/api'
 import UnitPicker from './UnitPicker.vue'
-import { isPackageUnit, loadUnitCatalog, resetUnitCatalog, unitLabel, unitsInterchangeable } from './unitCatalog'
+import { canBeBaseUnit, isPackageUnit, loadUnitCatalog, resetUnitCatalog, unitLabel, unitsInterchangeable } from './unitCatalog'
 
 const props = defineProps<{
   purchaseUnit: string | null
@@ -76,6 +76,13 @@ const filledLevels = computed<PackLevel[]>(() => {
     out.push({ pack_size: level.size.trim(), pack_unit: level.unit })
   }
   return out
+})
+const legacyPackageBase = computed(() =>
+  context.value?.is_packaging && isPackageUnit(catalog.value, context.value.base_unit))
+const previewBaseUnit = computed(() => {
+  if (!legacyPackageBase.value) return context.value?.base_unit
+  const inner = filledLevels.value[filledLevels.value.length - 1]?.pack_unit
+  return canBeBaseUnit(catalog.value, inner) ? inner : null
 })
 
 /**
@@ -149,7 +156,7 @@ watch(() => [props.purchaseUnit, props.foodItemId, props.baseUnit, props.descrip
 async function refreshPreview() {
   const serial = ++previewSerial
   const unit = context.value?.purchase_unit
-  const base = context.value?.base_unit
+  const base = previewBaseUnit.value
   if (!unit || !base || !filledLevels.value.length) { preview.value = null; return }
   try {
     const next = await previewPackChain({ purchase_unit: unit, base_unit: base, levels: filledLevels.value })
@@ -250,11 +257,12 @@ function retryUnits() { resetUnitCatalog(); void load() }
       <text v-else-if="!packaging && samePurchaseAndBase" class="pack-muted">按 {{ purchaseLabel }} 买，价格就按 <strong class="pack-compare-unit">{{ label(context.base_unit) }}</strong> 算——买的和算价的是同一个单位，这里不用再填。要改成按重量比价，先把这个食材的单位改成克或千克。</text>
       <text v-else-if="!packaging" class="pack-muted">按 {{ purchaseLabel }} 买，价格按 <strong class="pack-compare-unit">{{ label(context.base_unit) }}</strong> 算，这里不用再填。要改成按重量比价，先把这个食材的单位改成克或千克。</text>
       <template v-else>
-        <text class="pack-muted">按 <strong>{{ purchaseLabel }}</strong> 买，每 {{ purchaseLabel }} 多少钱照原样记着。要和别家比价，还得知道一 {{ purchaseLabel }} 里有多少 <strong class="pack-compare-unit">{{ label(context.base_unit) }}</strong>。</text>
+        <text v-if="legacyPackageBase" class="pack-muted">这条食材以前按 {{ purchaseLabel }} 算价。要能比较涨跌，请在下面填一 {{ purchaseLabel }} 装多少，并选克、磅等能比较的单位。</text>
+        <text v-else class="pack-muted">按 <strong>{{ purchaseLabel }}</strong> 买，每 {{ purchaseLabel }} 多少钱照原样记着。要和别家比价，还得知道一 {{ purchaseLabel }} 里有多少 <strong class="pack-compare-unit">{{ label(context.base_unit) }}</strong>。</text>
         <text v-if="context.existing" class="pack-muted">以前记过：1 {{ purchaseLabel }} = {{ context.existing.pack_size }} {{ label(context.existing.pack_unit) }}{{ context.existing.source_name ? `（${context.existing.source_name}）` : '' }}。</text>
         <text v-if="context.candidate" class="pack-muted">原件上写着「{{ context.candidate.spec_text }}」，看着是 1 {{ purchaseLabel }} = {{ context.candidate.pack_size }} {{ label(context.candidate.pack_unit) }}。请你确认一下。</text>
         <text v-if="chosen?.mode === 'confirmed'" class="pack-success" role="status">这一笔按 {{ chosenText || '刚才填的规格' }} 记。</text>
-        <text v-else-if="chosen?.mode === 'unknown'" class="pack-muted" role="status">这一笔先不填一{{ purchaseLabel }}里有多少。照样能入库，只是暂时算不出每 {{ label(context.base_unit) }} 多少钱。</text>
+        <text v-else-if="chosen?.mode === 'unknown'" class="pack-muted" role="status">这一笔先不填一{{ purchaseLabel }}里有多少。照样能入库，只是暂时算不出{{ legacyPackageBase ? '可比较的单位价格' : `每 ${label(context.base_unit)} 多少钱` }}。</text>
         <text v-else-if="chosen?.mode === 'existing'" class="pack-success" role="status">这一笔按以前记过的规格记。</text>
         <text v-else-if="context.existing && !context.needs_confirmation" class="pack-success">这一笔沿用以前记过的规格，不用再确认。</text>
         <template v-if="(context.needs_confirmation && !chosen) || editing">

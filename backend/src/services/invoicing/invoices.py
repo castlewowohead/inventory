@@ -105,10 +105,12 @@ from src.normalization import (
 )
 from src.repositories.catalog.ingredients import FoodItemRepository
 from src.repositories.purchasing.purchases import PurchaseRepository, PurchaseRevisionRepository
+from src.repositories.purchasing.prices import PackSpecRepository
 from src.services.catalog import matching
 from src.services.catalog.ingredients import (
     COUNTABLE_PACKAGE_UNITS,
     DEFAULT_LIMIT,
+    FOOD_ITEM_BASE_UNITS,
     MAX_LIMIT,
     UNSET,
     FoodItemView,
@@ -3288,6 +3290,41 @@ class InvoiceService:
                         "不会重复记价。",
                         details={"line_id": line.id, "purchase_id": existing.id},
                     )
+
+                # 填表时挑的是这笔采购的单位。若它本身能用于价格比较，沿用用户
+                # 刚挑的单位作为这条已有食材的长期计价单位；袋、箱等包装单位
+                # 则保留原计价单位，继续走包装规格换算。
+                chosen_unit = normalize_purchase_unit(line.purchase_unit or "")
+                if option.new_food_item is None and food_item_id is not None:
+                    food_item = FoodItemRepository(session).get(food_item_id)
+                    if food_item is not None:
+                        if chosen_unit in FOOD_ITEM_BASE_UNITS:
+                            food_item.base_unit = chosen_unit
+                        elif (food_item.base_unit in COUNTABLE_PACKAGE_UNITS
+                              and chosen_unit in COUNTABLE_PACKAGE_UNITS):
+                            # U21 遗留的「按袋计价」食材：这次确认了袋里装多少，
+                            # 就以链子最终落到的计量单位修正它的计价口径。
+                            decision = option.pack_spec
+                            target = None
+                            if decision and decision.get("mode") == "confirmed":
+                                levels = decision.get("levels")
+                                inner = (levels[-1].get("pack_unit") if isinstance(levels, list)
+                                         and levels and isinstance(levels[-1], dict)
+                                         else decision.get("pack_unit"))
+                                target = normalize_purchase_unit(inner or "")
+                            elif not decision or decision.get("mode") == "existing":
+                                from src.services.catalog.units import MAX_PACK_CHAIN_LEVELS
+                                source_name = _inherited(line, invoice, "source_name")
+                                chain = PackSpecRepository(session).chain_for_purchase(
+                                    food_item_id=food_item_id,
+                                    source_name_normalized=(normalize_name(source_name)
+                                                            if source_name else None),
+                                    purchase_unit_normalized=chosen_unit,
+                                    max_levels=MAX_PACK_CHAIN_LEVELS,
+                                )
+                                target = chain[-1].pack_unit if chain else None
+                            if target in FOOD_ITEM_BASE_UNITS:
+                                food_item.base_unit = target
 
                 purchase = self._purchases.create_purchase(
                     session=session,

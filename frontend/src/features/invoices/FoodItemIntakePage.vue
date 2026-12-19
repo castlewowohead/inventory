@@ -23,7 +23,7 @@
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import {
   assignFoodItemIntake, bookFoodItemIntake, createCategory, errorMessage,
-  getCategories, getFoodItem, getFoodItemIntake, getPriceHistory, updateFoodItem, createAndAssignFoodItemIntake,
+  getCategories, getFoodItemIntake, getPriceHistory, createAndAssignFoodItemIntake,
   unassignFoodItemIntake,
   type Category, type CategoryKind, type FoodItem, type FoodItemIntake, type FoodItemIntakeEntry,
   type PackDecision
@@ -88,11 +88,6 @@ const createPackPending = ref(false)
 const linePackDecisions = ref<Record<number, PackDecision>>({})
 const pendingPackLines = ref<Record<number, boolean>>({})
 const newlyCreatedFor = ref<Record<string, number>>({})
-const unitEditorFor = ref<string | null>(null)
-const unitEditItem = ref<FoodItem | null>(null)
-const unitEditValue = ref('')
-const unitEditError = ref('')
-const unitSaving = ref(false)
 const standalonePackLines = computed(() => (intake.value?.ready_lines ?? []).filter(line =>
   !line.pack_spec_decision && !displayedEntries.value.some(entry => entry.line_ids.includes(line.line_id))))
 const savedPrices = ref<string[]>([])
@@ -214,7 +209,6 @@ async function load() {
   state.value = 'loading'
   linePackDecisions.value = {}
   pendingPackLines.value = {}
-  unitEditorFor.value = null
   newlyCreatedFor.value = {}
   try {
     intake.value = await getFoodItemIntake(target.value)
@@ -307,7 +301,6 @@ async function applyAssignment(entry: FoodItemIntakeEntry, foodItemId: number, n
     delete linePackDecisions.value[lineId]
     delete pendingPackLines.value[lineId]
   }
-  unitEditorFor.value = null
   delete newlyCreatedFor.value[entry.description_normalized]
   actionNote.value = ''
   creatingFor.value = null
@@ -338,7 +331,6 @@ async function unassign(entry: FoodItemIntakeEntry) {
     const remaining = { ...selectedFoodItems.value }
     delete remaining[entry.description_normalized]
     selectedFoodItems.value = remaining
-    unitEditorFor.value = null
     for (const lineId of entry.line_ids) {
       delete linePackDecisions.value[lineId]
       delete pendingPackLines.value[lineId]
@@ -414,41 +406,6 @@ function closeCreate() {
 function toggleCreate(entry: FoodItemIntakeEntry) {
   if (creatingFor.value === entry.description_normalized) closeCreate()
   else openCreate(entry)
-}
-
-async function toggleUnitEditor(entry: FoodItemIntakeEntry) {
-  const key = entry.description_normalized
-  if (unitEditorFor.value === key) { unitEditorFor.value = null; return }
-  const selected = selectedFoodItems.value[key]
-  if (!selected) return
-  unitEditorFor.value = key
-  unitEditItem.value = null
-  unitEditValue.value = ''
-  unitEditError.value = ''
-  void loadUnits()
-  try {
-    const item = await getFoodItem(selected.id)
-    if (unitEditorFor.value !== key) return
-    unitEditItem.value = item
-    unitEditValue.value = item.base_unit
-  } catch (reason) { unitEditError.value = errorMessage(reason) }
-}
-
-async function saveUnit(entry: FoodItemIntakeEntry) {
-  if (!unitEditItem.value || !unitEditValue.value || unitSaving.value) return
-  const key = entry.description_normalized
-  unitSaving.value = true
-  unitEditError.value = ''
-  try {
-    unitEditItem.value = await updateFoodItem(unitEditItem.value.id, { base_unit: unitEditValue.value })
-    intake.value = await getFoodItemIntake(target.value)
-    for (const lineId of entry.line_ids) {
-      delete linePackDecisions.value[lineId]
-      delete pendingPackLines.value[lineId]
-    }
-    actionNote.value = `已将「${selectedFoodItems.value[key]?.name || unitEditItem.value.name}」的计价单位改为${unitDisplayLabel(unitCatalog.value, unitEditValue.value)}。`
-  } catch (reason) { unitEditError.value = errorMessage(reason) }
-  finally { unitSaving.value = false }
 }
 
 function closeMenu() {
@@ -569,11 +526,7 @@ async function createAndAssign(entry: FoodItemIntakeEntry) {
 async function book() {
   if (busy.value || readyCount.value === 0) return
   if (Object.values(pendingPackLines.value).some(Boolean)) {
-    const entry = displayedEntries.value.find(row => needsPackDecision(row))
-    if (entry && unitEditorFor.value !== entry.description_normalized) void toggleUnitEditor(entry)
-    bookError.value = entry
-      ? '还有商品的包装规格待确认。请在对应商品下展开「更改已选定食材单位」，填好规格或点「不知道，稍后补」。'
-      : '还有商品的包装规格待确认。请在对应商品下填好规格，或点「不知道，稍后补」。'
+    bookError.value = '还有商品的包装规格待确认。请在对应商品下填好规格，或点「不知道，稍后补」。'
     return
   }
   busy.value = true
@@ -696,14 +649,9 @@ async function book() {
         </button>
 
         <view class="selection-tools">
-          <text v-if="selectedFoodItems[entry.description_normalized] && needsPackDecision(entry) && unitEditorFor !== entry.description_normalized"
+          <text v-if="selectedFoodItems[entry.description_normalized] && needsPackDecision(entry)"
             class="pack-attention" role="status">这件商品还要确认包装规格。</text>
           <view class="tool-buttons">
-            <button v-if="selectedFoodItems[entry.description_normalized] && newlyCreatedFor[entry.description_normalized] !== selectedFoodItems[entry.description_normalized].id"
-              class="ui-button secondary unit-edit-toggle" :disabled="busy || unitSaving"
-              :aria-expanded="unitEditorFor === entry.description_normalized" @click="toggleUnitEditor(entry)">
-              更改已选定食材单位 <text aria-hidden="true">{{ unitEditorFor === entry.description_normalized ? '▲' : '▼' }}</text>
-            </button>
             <button class="ui-button secondary browse-button" :disabled="busy" @click="pickingFor = entry">
               查看其他已创建食材
             </button>
@@ -716,19 +664,10 @@ async function book() {
         </text>
 
         <view v-if="selectedFoodItems[entry.description_normalized] && newlyCreatedFor[entry.description_normalized] !== selectedFoodItems[entry.description_normalized].id"
-          v-show="unitEditorFor === entry.description_normalized" class="unit-edit-panel">
-          <text class="unit-edit-hint">修改的是食材库中「{{ selectedFoodItems[entry.description_normalized].name }}」的计价单位，会影响这条食材的价格比较；已入库的原始采购记录不变。</text>
-          <text v-if="unitEditorFor === entry.description_normalized && !unitEditItem && !unitEditError" class="muted">正在读取食材…</text>
-          <view v-if="unitEditorFor === entry.description_normalized && unitEditItem" class="field">
-            <text class="field-label">价格按什么单位算</text>
-            <UnitPicker :model-value="unitEditValue" :catalog="unitCatalog" label="价格按什么单位算"
-              :only-base-units="true" :loading="!unitCatalog && !unitsError" :failure="unitsError || null"
-              @update:model-value="unitEditValue = $event" @retry="retryUnits" />
-            <button class="ui-button save-unit" :disabled="unitSaving || unitEditValue === unitEditItem.base_unit"
-              @click="saveUnit(entry)">{{ unitSaving ? '保存中…' : '保存计价单位' }}</button>
-          </view>
-          <text v-if="unitEditorFor === entry.description_normalized && unitEditError" class="field-error" role="alert">{{ unitEditError }}</text>
-          <view v-for="line in packLinesFor(entry)" :key="line.line_id" class="line-pack">
+          v-show="packLinesFor(entry).some(line => pendingPackLines[line.line_id] || linePackDecisions[line.line_id])"
+          class="pack-lines">
+          <view v-for="line in packLinesFor(entry)" v-show="pendingPackLines[line.line_id] || linePackDecisions[line.line_id]"
+            :key="line.line_id" class="line-pack">
             <text class="line-pack-title">{{ line.source_name || '这笔采购' }} · 包装规格</text>
             <PackSpecConfirm :purchase-unit="line.purchase_unit" :food-item-id="line.food_item_id"
               :base-unit="line.base_unit" :description="line.description" :source-name="line.source_name"
@@ -968,11 +907,8 @@ async function book() {
 .kind-button { min-height: 44px; padding: 7px 14px; font-size: 15px; }
 .book { display: flex; flex-direction: column; gap: 10px; padding: 20px; }
 .book-all { align-self: flex-start; }
-.unit-edit-toggle { gap: 10px; }
-.unit-edit-panel { display: flex; flex-direction: column; gap: 14px; width: 100%; padding: 16px;
+.pack-lines { display: flex; flex-direction: column; gap: 14px; width: 100%; padding: 16px;
   border: 1px solid var(--line); border-radius: 8px; background: #f6faf6; }
-.unit-edit-hint { color: var(--muted); font-size: 15px; line-height: 1.55; }
-.save-unit { align-self: flex-start; margin-top: 10px; }
 .pack-attention { color: var(--warning); font-size: 15px; font-weight: 650; }
 .line-pack { display: flex; flex-direction: column; gap: 8px; padding-top: 14px; border-top: 1px solid var(--line); }
 .line-pack-title { font-size: 16px; font-weight: 650; }

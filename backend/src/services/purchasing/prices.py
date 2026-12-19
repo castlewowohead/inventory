@@ -733,12 +733,24 @@ class PriceService:
             with self._database.unit_of_work() as session:
                 item = self._require_food_item(session, food_item_id)
                 base = item.base_unit
-                spec = (PackSpecRepository(session).find_for_purchase(
+                specs = PackSpecRepository(session)
+                spec = (specs.find_for_purchase(
                     food_item_id=item.id,
                     source_name_normalized=normalize_name(source_name) if source_name else None,
                     purchase_unit_normalized=packaging,
                 ) if packaging else None)
                 existing = PackSpecView.of(spec) if spec else None
+                legacy_base = base in PACKAGING_UNIT_TOKENS
+                if legacy_base and packaging:
+                    remembered = specs.chain_for_purchase(
+                        food_item_id=item.id,
+                        source_name_normalized=normalize_name(source_name) if source_name else None,
+                        purchase_unit_normalized=packaging,
+                        max_levels=MAX_PACK_CHAIN_LEVELS,
+                    )
+                    if remembered and remembered[-1].pack_unit in FOOD_ITEM_BASE_UNITS:
+                        base = remembered[-1].pack_unit
+                legacy_needs_target = legacy_base and base == item.base_unit
                 existing_levels = (self._existing_chain(
                     session, food_item_id=item.id,
                     source_name_normalized=normalize_name(source_name) if source_name else None,
@@ -748,6 +760,8 @@ class PriceService:
             base = require_base_unit(base_unit, field="base_unit") if base_unit else None
             existing = None
             existing_levels = []
+            legacy_base = False
+            legacy_needs_target = False
         suggestion = ({"pack_size": format_decimal(candidate.pack_size),
                        "pack_unit": candidate.pack_unit, "spec_text": candidate.raw_text}
                       if candidate and candidate.usable else None)
@@ -757,7 +771,7 @@ class PriceService:
         ))
         return {
             "purchase_unit": token, "base_unit": base,
-            "is_packaging": bool(packaging and token != base),
+            "is_packaging": bool(packaging and (token != base or legacy_base)),
             "existing": ({
                 "id": existing.id,
                 "pack_size": format_decimal(existing.pack_size),
@@ -768,7 +782,8 @@ class PriceService:
             "existing_levels": existing_levels,
             "max_levels": MAX_PACK_CHAIN_LEVELS,
             "candidate": suggestion,
-            "needs_confirmation": bool(packaging and token != base and (existing is None or change)),
+            "needs_confirmation": bool(packaging and (token != base or legacy_base)
+                                       and (existing is None or change or legacy_needs_target)),
             "change_suspected": change,
         }
 
