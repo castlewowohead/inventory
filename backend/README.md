@@ -19,10 +19,15 @@
 | 想知道 | 看哪份 |
 | --- | --- |
 | 分层约定、为什么这样分、每个决定的代价 | [docs/struct.md](docs/struct.md) ——**加功能前必读，见第 1 节** |
-| 产品范围与需求 | [docs/imp_notes.md](docs/imp_notes.md) |
-| 开发总纲与各步骤契约 | [docs/stru_dev.md](docs/stru_dev.md) |
-| 当时怎么做到的、实测数据、历史实施细则 | [docs/impl_record.md](docs/impl_record.md) |
 | 多文件整理（M02—M12）的需求 | [docs/multifiles.md](docs/multifiles.md) |
+| 服务器部署、识别服务配置与更换 | [docs/deploy.md](docs/deploy.md) |
+| 产品范围与需求 | `docs/imp_notes.md` ——内部开发档案，未随仓库交付 |
+| 开发总纲与各步骤契约 | `docs/stru_dev.md` ——内部开发档案，未随仓库交付 |
+| 当时怎么做到的、实测数据、历史实施细则 | `docs/impl_record.md` ——内部开发档案，**含真实客户单据信息**，未随仓库交付 |
+
+> 带「未随仓库交付」的三份只存在于开发机上：它们引用了真实客户的单据、供应商与金额，
+> 不适合进入交付的仓库。识别准确率那部分结论已脱敏摘录进
+> [docs/deploy.md 第 3 节](docs/deploy.md)。
 
 ⚠️ **目录树只有一棵，在 `docs/struct.md` 里**，而且有测试守着它与磁盘一致
 （`tests/test_layering.py::test_struct_md_tree_matches_disk`）。本文原先另抄了一棵，没人守，

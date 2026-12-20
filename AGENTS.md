@@ -9,4 +9,6 @@
 
 `multifiles.md`、`stru_dev.md`、`impl_record.md` 是过去开发时的留档，不保证与现状一致——只当线索用，结论以代码和实跑为准，发现与现状不符时指出来，别照着过时描述动手。
 
+⚠️ `imp_notes.md`、`stru_dev.md`、`impl_record.md` 这三份**只存在于开发机上，不在交付的仓库里**（它们引用了真实客户的单据与供应商）。从 clone 出来的仓库工作时，它们打不开是正常的，别去找——以 `backend/docs/struct.md`、`backend/README.md`、`backend/docs/deploy.md` 和代码本身为准。
+
 每项工作以可核对的产出和验证结果结束；需求、实现与文档有分歧时，指出具体分歧并确认决策归属。

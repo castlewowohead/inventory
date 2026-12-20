@@ -2011,8 +2011,8 @@ def test_month_index_matches_completed_list_order_and_range(
         completed=True, order="invoice_date", date_from="2026-06-01"
     ) == [{"key": "2026-06", "offset": 0, "count": 1, "label": None}]
     assert invoice_service.invoice_sources(completed=True) == [
-        {"key": "costco", "name": "Costco"},
-        {"key": "restaurant depot", "name": "Restaurant Depot"},
+        {"key": "costco", "name": "Costco", "count": 1},
+        {"key": "restaurant depot", "name": "Restaurant Depot", "count": 1},
     ]
     assert invoice_service.invoice_months(
         completed=True, order="invoice_date", source="COSTCO"
@@ -2062,8 +2062,8 @@ def test_source_order_groups_by_merchant_with_the_latest_purchase_first(
         {"key": "costco", "offset": 2, "count": 2, "label": "COSTCO"},
     ]
     assert invoice_service.invoice_sources() == [
-        {"key": "costco", "name": "Costco"},
-        {"key": "restaurant depot", "name": "Restaurant Depot"},
+        {"key": "costco", "name": "Costco", "count": 2},
+        {"key": "restaurant depot", "name": "Restaurant Depot", "count": 1},
     ]
 
 
