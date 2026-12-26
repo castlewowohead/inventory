@@ -15,10 +15,21 @@ import {
   pickPhotos, type PickedFile
 } from '../../shared/platform/filePicker'
 import { countLocalPages } from '../../shared/platform/documentPreview'
+import { locale, setLocale, t } from '../../shared/i18n'
 import { useWorkspaceRouting, type InvoiceListHandle } from './useWorkspaceRouting'
 
+/**
+ * 右上角那一行的三档。
+ *
+ * ⚠️ 存的是**档位不是文字**（2026-12-26 英译）：原来这里存的是现成的中文串，
+ * 切成英文之后那一行会停在上一种语言。档位是 `computed` 出文字的，切语言就跟着变。
+ */
 const serviceState = ref<'checking' | 'ready' | 'error'>('checking')
-const serviceText = ref('正在连接…')
+const serviceText = computed(() => serviceState.value === 'ready'
+  ? t('shared.shell.connected')
+  : serviceState.value === 'error'
+    ? t('shared.shell.connectionLost')
+    : t('shared.shell.connecting'))
 const invoiceList = ref<InvoiceListHandle | null>(null)
 const uploadFiles = ref<PickedFile[]>([])
 const batchFiles = ref<PickedFile[]>([])
@@ -182,7 +193,7 @@ async function openUnfinishedBatch(id: number, view: 'batch' | 'organize' = 'bat
   try {
     const batch = await getIntakeBatch(id)
     if (batch.status === 'closed') await reopenIntakeBatch(id)
-    else if (batch.status !== 'open') throw new Error('这批单据已作废，无法继续整理。')
+    else if (batch.status !== 'open') throw new Error(t('shared.workspace.uploadVoided'))
     batchFiles.value = []
     await navigateTo({ view, invoiceId: null, batchId: id }, { confirm: false })
   } catch (error) { batchOpenError.value = errorMessage(error) }
@@ -285,15 +296,13 @@ async function checkConnection(silent = false) {
   // 具体是哪一个接口炸了，由各页自己的失败卡片说；这一行只回答「连上了没有」。
   if (health.status === 'rejected' || categories.status === 'rejected') {
     serviceState.value = 'error'
-    serviceText.value = '连接中断'
   } else if (categories.status === 'fulfilled') {
-    serviceState.value = 'ready'
     // 分类数是开发期的自检读数，对用着单据库的人没有意义（2026-12-14 用户确认）。
-    serviceText.value = '已连接'
+    serviceState.value = 'ready'
   }
 }
 let connectionTimer: ReturnType<typeof setInterval> | null = null
-function connectionLost() { serviceState.value = 'error'; serviceText.value = '连接中断' }
+function connectionLost() { serviceState.value = 'error' }
 function recheckConnection() { void checkConnection(true) }
 
 onMounted(() => {
@@ -320,14 +329,26 @@ onUnmounted(() => {
 
 <template>
   <view class="shell" :class="{ 'review-shell': isReview }">
-    <view id="workspace-sidebar" class="sidebar" role="navigation" aria-label="工作台导航">
+    <view id="workspace-sidebar" class="sidebar" role="navigation" :aria-label="t('shared.shell.nav')">
       <text class="sidebar-brand">Inventory</text>
-      <text class="sidebar-caption">采购单据工作台</text>
+      <text class="sidebar-caption">{{ t('shared.shell.brandCaption') }}</text>
       <!-- U10：**侧栏没有「接着整理」了**。没做完的上传任务是单据库「待处理」里的
            文件夹卡片，上传页与整理页都从那张卡进去——「没做完的东西」只有一个地方
            找，而不是横幅在这儿、清单在那儿。 -->
-      <button class="sidebar-link" :class="{ active: location.view === 'invoices' || location.view === 'review' || location.view === 'upload' || location.view === 'batch' || location.view === 'organize' }" :aria-current="location.view === 'invoices' ? 'page' : undefined" @click="navigate('invoices')">单据库</button>
-      <button class="sidebar-link" :class="{ active: location.view === 'ingredients' }" :aria-current="location.view === 'ingredients' ? 'page' : undefined" @click="navigate('ingredients')">食材</button>
+      <button class="sidebar-link" :class="{ active: location.view === 'invoices' || location.view === 'review' || location.view === 'upload' || location.view === 'batch' || location.view === 'organize' }" :aria-current="location.view === 'invoices' ? 'page' : undefined" @click="navigate('invoices')">{{ t('shared.shell.invoices') }}</button>
+      <button class="sidebar-link" :class="{ active: location.view === 'ingredients' }" :aria-current="location.view === 'ingredients' ? 'page' : undefined" @click="navigate('ingredients')">{{ t('shared.shell.ingredients') }}</button>
+      <!-- 中英开关（英文版开发计划第 1 次，2026-12-26）。
+           ⚠️ 放侧栏**底部**：侧栏是全站唯一每页都在的地方，而语言不是一个栏目，
+           不该混进上面那两项里（`margin-top: auto` 把它顶到底）。
+           ⚠️ **窄屏（底栏模式）下它不渲染**，和 brand / 副标题一样——底栏只有两格
+           是 U10 带日期的版面决定，这一轮不改版面（用户 2026-12-26 拍板）。
+           已知代价：只用手机的人切不了语言，留给移动端那一轮。
+           ⚠️ 两档都印各自语言的原文（`中文` / `English`），英文界面上那两个中文字
+           是给中文用户认路的，不算 CJK 泄漏。 -->
+      <view class="sidebar-language" role="group" :aria-label="t('shared.shell.language')">
+        <button class="language-option" :class="{ selected: locale === 'zh' }" :aria-pressed="locale === 'zh'" @click="setLocale('zh')">{{ t('shared.shell.languageZh') }}</button>
+        <button class="language-option" :class="{ selected: locale === 'en' }" :aria-pressed="locale === 'en'" @click="setLocale('en')">{{ t('shared.shell.languageEn') }}</button>
+      </view>
     </view>
     <view class="main-area">
       <view class="content-wrap">
@@ -377,6 +398,13 @@ onUnmounted(() => {
 .sidebar-link:hover:not(:disabled):not(.active), .sidebar-link:focus-visible:not(.active) { background: #ffffff24; }
 .sidebar-link.active:hover, .sidebar-link.active:focus-visible { background: #fff; }
 .sidebar-link:disabled { opacity: .45; cursor: not-allowed; }
+/* 中英开关：顶到侧栏底部，上面一条细分隔线。点击区 44px、字号 15px
+   （`PRODUCT.md` 的硬性要求：≥44×44px、次要说明 ≥14px）。 */
+.sidebar-language { display: flex; gap: 6px; margin: auto 12px 0; padding-top: 14px; border-top: 1px solid #ffffff2e; }
+.language-option { flex: 1; min-width: 0; min-height: 44px; margin: 0; padding: 8px 6px; border: 0; border-radius: 8px; background: transparent; color: #d8eee3; font-size: 15px; line-height: 1.25; cursor: pointer; }
+.language-option::after { border: 0; }
+.language-option.selected { background: #f0f7f2; color: var(--green); font-weight: 600; }
+.language-option:hover:not(.selected), .language-option:focus-visible:not(.selected) { background: #ffffff24; color: #fff; }
 .main-area { min-width: 0; flex: 1; background: var(--canvas); }
 .content-wrap { max-width: 1440px; margin: 0 auto; padding: 24px 32px 48px; }
 .review-shell .content-wrap { max-width: none; padding: 12px 20px 24px; }
@@ -392,7 +420,9 @@ onUnmounted(() => {
   /* U10 撤掉「接着整理」之后只剩两个栏目，格子也要跟着从 3 收到 2——
      留着三格会空出右边三分之一（2026-12-14 实跑可见）。 */
   .sidebar { position: fixed; z-index: 13; top: auto; right: 0; bottom: 0; left: 0; width: auto; min-height: 0; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: stretch; gap: 4px; padding: 7px 8px calc(7px + env(safe-area-inset-bottom)); box-shadow: 0 -4px 18px #153b2b24; }
-  .sidebar-brand, .sidebar-caption { display: none; }
+  /* 底栏模式：brand、副标题和中英开关都收起来。开关收起是 2026-12-26 用户拍板的，
+     理由是底栏只有两格（U10）属于带日期的版面决定，英译这一轮不改版面。 */
+  .sidebar-brand, .sidebar-caption, .sidebar-language { display: none; }
   .sidebar-link { min-width: 0; min-height: 52px; display: flex; align-items: center; justify-content: center; padding: 6px 4px; font-size: clamp(14px, 3.6vw, 16px); line-height: 1.25; text-align: center; }
   .content-wrap { padding: 12px 16px calc(92px + env(safe-area-inset-bottom)); }
   .review-shell .content-wrap { padding: 12px 16px calc(92px + env(safe-area-inset-bottom)); }

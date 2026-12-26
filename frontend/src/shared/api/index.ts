@@ -5,7 +5,7 @@ import type {
   , PackDecision, PackSpec, PackSpecContext, PackLevel, PackChainPreview
 } from './types'
 
-export { ApiError, errorMessage, userMessage } from './errors'
+export { ApiError, errorMessage, fieldName, userMessage } from './errors'
 export { apiRequestBinary } from './request'
 export type { BinaryResponse } from './request'
 export { apiRequest } from './request'

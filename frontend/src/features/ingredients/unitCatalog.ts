@@ -14,10 +14,59 @@
  * 不缓存，下一次调用会重试。
  */
 import { getPriceUnits, type DisplayUnit, type PriceUnits } from '../../shared/api'
+import { locale } from '../../shared/i18n'
 
 /** 一组单位，`name` 是量纲名（`mass` / `volume` / `count` / `package`）。 */
 export type UnitGroup = PriceUnits['dimensions'][number]
 export type UnitEntry = UnitGroup['units'][number]
+
+/**
+ * 单位的英文名（英文版开发计划第 1 次，2026-12-26）。
+ *
+ * ### 为什么前端要有这张表
+ *
+ * `GET /api/prices/units` 给的 `label` 是**中文**（后端
+ * `services/catalog/ingredients.py` 的 `UNIT_LABELS`，21 个，闭集），而它直接印在
+ * 单位选择器、包装规格面板、食材库列表和价格页上。**英文模式下不用服务端给的
+ * `label`，改查这张表**；后端一个字不改（见 `frontend/docs/ux-en.md`
+ * 「后端来的中文怎么办」第 1 条）。
+ *
+ * ### 为什么取的是符号而不是全称
+ *
+ * 重量和体积那十个本来就有国际符号（`UNIT_SYMBOLS`），而**英文名和符号是同一个词**：
+ * 中文那边「千克 (kg)」要加括号，是为了帮人把界面上的中文和原件上印的英文对上；
+ * 英文界面上界面词本身就是原件上印的那个词，再加一个 `(lb)` 是纯噪音。所以
+ * `unitDisplayLabel()` 在英文模式下不挂括号（见该函数）。
+ *
+ * ⚠️ 这张表是闭集，**key 必须和后端的 `UNIT_LABELS` 一一对应**。后端加一个单位而
+ * 这里没加，`unitLabel()` 会原样印出 token（`carton` 这种），不会崩——退化成
+ * 系统写法，和读不到目录时是同一个样子。
+ */
+const UNIT_LABELS_EN: Record<string, string> = {
+  lb: 'lb', oz: 'oz', g: 'g', kg: 'kg',
+  gallon: 'gal', qt: 'qt', pt: 'pt', fl_oz: 'fl oz',
+  l: 'L', ml: 'ml', each: 'each', dozen: 'dozen',
+  bag: 'bag', bottle: 'bottle', box: 'box', can: 'can',
+  carton: 'carton', case: 'case', cup: 'cup', jar: 'jar', pack: 'pack',
+}
+
+/**
+ * 量纲分组的英文名（`/api/prices/units` 的 `dimensions[].label` 同样是中文）。
+ *
+ * 四个，闭集。单位网格的分组标题用它（`UnitPicker.vue`、`PackSpecEditor.vue`）。
+ */
+const UNIT_GROUP_LABELS_EN: Record<string, string> = {
+  mass: 'By weight',
+  volume: 'By volume',
+  count: 'By count',
+  package: 'Counted by the piece (bottle / can / case…)',
+}
+
+/** 分组的显示名；英文模式查上面那张表，不用服务端给的中文 `label`。 */
+export function unitGroupLabel(group: UnitGroup): string {
+  if (locale.value !== 'en') return group.label
+  return UNIT_GROUP_LABELS_EN[group.name] || group.label
+}
 
 let cached: PriceUnits | null = null
 let inflight: Promise<PriceUnits> | null = null
@@ -39,14 +88,18 @@ export function resetUnitCatalog(): void {
 }
 
 /**
- * token 的中文显示名；不认识就原样返回。
+ * token 的显示名；不认识就原样返回。
  *
  * ⚠️ 要查**所有**分组，包括「按件计数」那一组。原先 `PackSpecConfirm` 把分组拍平成
  * 一个 token 数组再比较，于是瓶 / 罐 / 箱 这一组整组查不到名字，界面上直接露出
  * `bottle` 这种内部写法。
+ *
+ * ⚠️ **英文模式下根本不看 `catalog`**：服务端给的 `label` 是中文，查 `UNIT_LABELS_EN`
+ * （见上）。所以英文界面上就算单位目录没读到，单位名也是对的。
  */
 export function unitLabel(catalog: PriceUnits | null, token: string | null | undefined): string {
   if (!token) return ''
+  if (locale.value === 'en') return UNIT_LABELS_EN[token] || token
   for (const group of catalog?.dimensions ?? []) {
     for (const unit of group.units) if (unit.unit === token) return unit.label
   }
@@ -89,11 +142,16 @@ export function unitsInterchangeable(
  * ⚠️ **选单位的地方用这个，叙述句里用 `unitLabel()`**。
  * 「1 箱 = 24 罐 × 355 毫升 (ml)/罐」里那个 `(ml)` 是纯噪音——那句话里单位已经有
  * 上下文了。符号是给**正拿着单据找对应项**的那一刻用的。
+ *
+ * ⚠️ **英文模式下没有括号那一层**：加括号的理由是帮人把界面上的中文和原件上印的
+ * 英文对上，而英文界面上界面词本身就是原件上印的那个词——`lb (lb)` 是纯噪音
+ * （见 `UNIT_LABELS_EN` 的说明）。所以英文下它和 `unitLabel()` 给的是同一个串。
  */
 export function unitDisplayLabel(
   catalog: PriceUnits | null, token: string | null | undefined
 ): string {
   if (!token) return ''
+  if (locale.value === 'en') return unitLabel(catalog, token)
   const entry = findUnit(catalog, token)
   return entry?.display_label || entry?.label || token
 }
@@ -149,7 +207,12 @@ export function unitPriceText(
     : `${symbol}${options.base}/${unitLabel(catalog, options.baseUnit)}`
   if (!options.displayUnit || options.display === null) return baseText
   const displayText = `${symbol}${options.display}/${unitLabel(catalog, options.displayUnit.unit)}`
-  return baseText ? `${displayText}（${baseText}）` : displayText
+  // ⚠️ 括号跟着语言走：中文用全角「（）」、英文用半角并留一个空格，不然
+  // `$1.20/bottle（$0.0034/ml）` 里会混进两个中文标点。
+  if (!baseText) return displayText
+  return locale.value === 'en'
+    ? `${displayText} (${baseText})`
+    : `${displayText}（${baseText}）`
 }
 
 function findUnit(catalog: PriceUnits | null, token: string | null | undefined): UnitEntry | null {

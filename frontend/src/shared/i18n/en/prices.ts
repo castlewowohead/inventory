@@ -1,0 +1,148 @@
+import type { pricesZh } from '../zh/prices'
+
+/**
+ * 价格那一页的英文词条。
+ *
+ * 用词出处：`PRODUCT.md`「界面术语」2026-12-26 那张表——
+ * **Ingredients** / **Price history** / **Average price**（`Weekly average`、
+ * `Monthly average`）/ **Purchase history** / **Compare vendors** /
+ * **Price increases** / **purchase**（名词）/ **Vendor not filled in**，
+ * 以及更早拍板的 **What unit is the price counted by?** 与
+ * **How you usually count it**（两句都必须保持成句，不许缩成 `Price unit` /
+ * `Display unit`）。一个字都不许在这里自由发挥。
+ *
+ * ⚠️ 计数一律写成**不依赖单复数**的形状（`Purchases: 4`），不出现 `purchase(s)`。
+ */
+export const pricesEn: Record<keyof typeof pricesZh, string> = {
+  // --- `PriceWorkspace.vue` ----------------------------------------------
+  'prices.workspace.back': '← Back to ingredients',
+  'prices.workspace.eyebrow': 'Price history',
+  'prices.workspace.pickPrompt': 'Pick an ingredient',
+  'prices.workspace.switchItem': 'Switch ingredient',
+  'prices.workspace.pickItem': 'Pick an ingredient',
+  'prices.workspace.tablist': 'Price views',
+  'prices.workspace.tabAverage': 'Average price',
+  'prices.workspace.tabHistory': 'Purchase history',
+  'prices.workspace.tabSources': 'Compare vendors',
+  'prices.workspace.tabAlerts': 'Price increases',
+  'prices.workspace.sectionTitle': 'Purchase prices',
+  'prices.workspace.comparedPer': 'Compared per {unit}',
+  'prices.workspace.comparedPerNote': ' (stored per {base}; when another vendor\u2019s {display} is a different size, the comparison falls back to {base})',
+  'prices.workspace.displayUnit': 'How you usually count it: {text}',
+  // ⚠️ 这一句**不许为了排版砍短**：它要同时说清「这个口径已经作废」和那个后果
+  // （装少一点、单价看起来不涨）。英文放不下就放宽宽度或允许换行。
+  'prices.workspace.legacyBaseUnit': 'This ingredient\u2019s \u201cWhat unit is the price counted by?\u201d is still set to \u201c{unit}\u201d, and that no longer counts: one {unit} can be any size, so if the vendor packs a little less, the unit price will not look like it went up at all. Go to the ingredient list, change it to g / ml / each or another unit that can be compared, and fill in a conversion.',
+  'prices.workspace.unitsUnavailable': 'Could not load the unit names ({message}). The units below show the system spelling for now.',
+  'prices.workspace.currencyLabel': 'Currency',
+  'prices.workspace.currencyAll': 'All currencies (one at a time)',
+  'prices.workspace.currencyHint': 'Pick one currency to see averages or compare vendors.',
+  'prices.workspace.currencyRequired': 'Pick one currency to see prices.',
+  'prices.workspace.loadingHistory': 'Loading price history\u2026',
+  'prices.workspace.totalPurchases': 'Purchases: {n}',
+  'prices.workspace.historyEmpty': 'No purchase prices recorded yet.',
+  'prices.workspace.dateMissing': 'Date not filled in',
+  'prices.workspace.bought': 'Bought {quantity} {unit} \u00b7 {amount} in total',
+  'prices.workspace.packContent': 'What is inside, this purchase: 1 {unit} = {size} {packUnit}',
+  'prices.workspace.packLegacy': ' (old data, taken from the pack size most used at migration \u2014 needs checking)',
+  'prices.workspace.priceUncomparable': 'Unit price cannot be compared yet',
+  'prices.workspace.pendingPackSpec': 'What is inside this pack still needs filling in, so no comparable price is worked out.',
+  'prices.workspace.unitUnknown': 'The purchase unit was not recognized. Check the purchase record.',
+  'prices.workspace.incompatibleUnit': 'The purchase unit does not match the ingredient\u2019s unit. Check the purchase record.',
+  'prices.workspace.correctionOpen': 'Correct the pack size for this purchase',
+  'prices.workspace.correctionClose': 'Hide the pack size correction',
+  'prices.workspace.correctionNote': 'A correction changes only this purchase, and it is written to the change log. If the vendor changed the packaging, confirm the new pack size on the next purchase instead.',
+  'prices.workspace.correctionReason': 'Reason for the correction',
+  'prices.workspace.correctionReasonHint': 'Reason for the correction, for example checked the label on the box',
+  'prices.workspace.correctionIncomplete': 'Pick the pack size used for this purchase, and fill in a reason for the correction.',
+  'prices.workspace.correctionSave': 'Save this correction',
+
+  // --- `PriceAnalytics.vue` ----------------------------------------------
+  'prices.analytics.weeklyTitle': 'Weekly average',
+  'prices.analytics.monthlyTitle': 'Monthly average',
+  'prices.analytics.periodSelect': 'Average price period',
+  'prices.analytics.byWeek': 'By week',
+  'prices.analytics.byMonth': 'By month',
+  'prices.analytics.weeksShown': 'Weeks shown',
+  'prices.analytics.monthsShown': 'Months shown',
+  'prices.analytics.weeks6': '6 weeks',
+  'prices.analytics.weeks12': '12 weeks',
+  'prices.analytics.months6': '6 months',
+  'prices.analytics.months12': '12 months',
+  'prices.analytics.basis': 'The average unit price comes from the amounts paid and the quantities bought.',
+  'prices.analytics.loading': 'Loading prices\u2026',
+  'prices.analytics.thisWeek': 'This week',
+  'prices.analytics.thisMonth': 'This month',
+  'prices.analytics.lastWeek': 'Same days last week',
+  'prices.analytics.lastMonth': 'Same days last month',
+  'prices.analytics.period': '{from} to {to} ({days} days)',
+  'prices.analytics.periodLine': '{label} {period}: {price}',
+  'prices.analytics.change': 'Change {percent}% ({amount})',
+  'prices.analytics.noBaseData': 'No purchases in the period before this one, so there is no change to show.',
+  'prices.analytics.noCurrentData': 'No purchases in this period, so there is no change to show.',
+  'prices.analytics.basePriceZero': 'The average price in the period before this one was 0, so there is no change to show.',
+  'prices.analytics.noComparable': 'No purchases that can be compared yet.',
+  'prices.analytics.sameDaysWeek': 'This week and last week are compared over the same number of days.',
+  'prices.analytics.sameDaysMonth': 'This month and last month are compared over the same number of days.',
+  'prices.analytics.chartWeekly': 'Line chart of the weekly average price in {unit}; the line breaks where there were no purchases',
+  'prices.analytics.chartMonthly': 'Line chart of the monthly average price in {unit}; the line breaks where there were no purchases',
+  'prices.analytics.weekCell': '{from} to {to}',
+  'prices.analytics.purchaseCount': 'Purchases: {n}',
+  'prices.analytics.sourcesTitle': 'Compare vendors',
+  'prices.analytics.rangeLabel': 'Period',
+  'prices.analytics.last12Weeks': 'Last 12 weeks',
+  'prices.analytics.last3Months': 'Last 3 months',
+  'prices.analytics.loadingSources': 'Loading vendor prices\u2026',
+  'prices.analytics.sourcesBasis': '{period} \u00b7 compared per {unit}',
+  'prices.analytics.sourcesStoredPer': ' (stored per {base})',
+  // ⚠️ 英文这一条以**空格**开头，中文那一档以句号开头：两边都是紧跟在上面两条
+  // 后面拼成一句话（见 `../zh/prices.ts` 的说明）。
+  'prices.analytics.sourcesQuality': '. Price can also depend on the pack size and the quality.',
+  'prices.analytics.noSources': 'No vendors in this period can be compared.',
+  'prices.analytics.lowestAverage': 'Lowest average price: {name}',
+  'prices.analytics.vendorMissing': 'Vendor not filled in',
+  'prices.analytics.spread': 'The highest and lowest averages are {amount} apart.',
+  'prices.analytics.spreadWithPercent': 'The highest and lowest averages are {amount} apart ({percent}%).',
+  'prices.analytics.badgeLowest': 'Lowest average',
+  'prices.analytics.sourceMeta': 'Purchases: {n} \u00b7 {from} to {to} \u00b7 {quantity} {unit} in total',
+
+  // --- `PriceAlertsPanel.vue` --------------------------------------------
+  'prices.alerts.title': 'Price increases',
+  'prices.alerts.intro': 'See which ingredients went up in price.',
+  'prices.alerts.compareBy': 'Compare by',
+  'prices.alerts.byWeek': 'By week',
+  'prices.alerts.byMonth': 'By month',
+  'prices.alerts.loading': 'Loading price increases\u2026',
+  'prices.alerts.enable': 'Turn on alerts',
+  'prices.alerts.threshold': 'Alert me when a price goes up by (%)',
+  'prices.alerts.save': 'Save settings',
+  'prices.alerts.saving': 'Saving\u2026',
+  'prices.alerts.previewLabel': 'Just this once, show increases over (%)',
+  'prices.alerts.previewPlaceholder': 'for example 20',
+  'prices.alerts.previewShow': 'Show',
+  'prices.alerts.restore': 'Back to the saved setting',
+  'prices.alerts.thresholdInvalid': 'Enter 0 to 1000, with at most two decimal places.',
+  'prices.alerts.saved': 'Alert settings saved.',
+  'prices.alerts.previewNotice': 'Showing increases over {percent}% just this once. Your saved setting has not changed.',
+  'prices.alerts.settingsLineOn': 'Alerting at {percent}% and up \u00b7 Alerts are on',
+  'prices.alerts.settingsLineOff': 'Alerting at {percent}% and up \u00b7 Alerts are off',
+  'prices.alerts.periodsWeek': 'This week {current}; same days last week {base}.',
+  'prices.alerts.periodsMonth': 'This month {current}; same days last month {base}.',
+  'prices.alerts.resultsTitle': 'Price increases \u00b7 {n}',
+  'prices.alerts.none': 'No price went up by that much.',
+  'prices.alerts.rowTitle': '{name} \u00b7 {currency} \u00b7 up {percent}%',
+  'prices.alerts.rowPricesWeek': 'This week {current}; same days last week {base}',
+  'prices.alerts.rowPricesMonth': 'This month {current}; same days last month {base}',
+  'prices.alerts.skippedTitle': 'Cannot be compared yet',
+  'prices.alerts.skippedNoBase': 'No purchases in the period before this one',
+  'prices.alerts.skippedNoCurrent': 'No purchases in this period',
+  'prices.alerts.skippedBaseZero': 'Average price was 0 in the period before this one',
+  'prices.alerts.skippedOther': 'Not enough purchases yet',
+  'prices.alerts.skippedRow': '{reason}: {count}',
+
+  // --- `priceCopy.ts` ----------------------------------------------------
+  'prices.excluded.undated': 'Purchases with no date: {n}. They cannot be counted in the price figures.',
+  'prices.excluded.unitUnknown': 'Purchases whose unit was not recognized: {n}. Their unit price cannot be compared yet.',
+  'prices.excluded.pendingPackSpec': 'Purchases still missing what is inside the pack: {n}. Their unit price cannot be compared yet.',
+  'prices.excluded.incompatibleUnit': 'Purchases whose unit does not match the ingredient\u2019s unit: {n}. Their unit price cannot be compared yet.',
+  'prices.excluded.otherCurrency': 'Purchases in another currency: {n}. Look at those separately.',
+}

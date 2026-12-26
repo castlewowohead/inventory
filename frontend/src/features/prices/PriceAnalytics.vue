@@ -5,6 +5,7 @@ import type { MonthlyPrices, WeeklyPrices, PricePeriod, SourcePrices } from '../
 import { exclusionMessages } from './priceCopy'
 import { loadUnitCatalog, unitLabel, unitPriceText } from '../ingredients/unitCatalog'
 import type { DisplayUnit, PriceUnits } from '../../shared/api'
+import { t } from '../../shared/i18n'
 
 const props = defineProps<{ foodItemId: number; currency: string | null; mode: 'weekly' | 'monthly' | 'sources'; revision: number }>()
 const emit = defineEmits<{ currencies: [codes: string[]]; periodChange: [period: 'weekly' | 'monthly'] }>()
@@ -54,8 +55,9 @@ const trendRows = computed(() => props.mode === 'weekly' ? weekly.value?.weeks ?
 function money(value: string | null, code: string): string {
   return value === null ? '—' : `${code === 'USD' ? '$' : code === 'CNY' ? '¥' : `${code} `}${value}`
 }
+/** ⚠️ **日期不本地化**：`2026-12-26` 两种语言下都读得懂，只换「至 / 天」这类字样。 */
 function periodText(period: PricePeriod): string {
-  return `${period.date_from} 至 ${period.date_to}（${period.days} 天）`
+  return t('prices.analytics.period', { from: period.date_from, to: period.date_to, days: period.days })
 }
 function comparisonText(report: MonthlyPrices | WeeklyPrices): string {
   const comparison = report.comparison
@@ -64,12 +66,12 @@ function comparisonText(report: MonthlyPrices | WeeklyPrices): string {
     const amount = priceText(
       comparison.change_amount, comparison.change_amount_in_display_unit,
       report.base_unit, report.display_unit, report.currency)
-    return `变化 ${comparison.change_percent}%（${amount}）`
+    return t('prices.analytics.change', { percent: comparison.change_percent, amount })
   }
-  if (comparison.status === 'no_base_data') return '上个比较时段没有采购，暂无涨幅。'
-  if (comparison.status === 'no_current_data') return '这个比较时段没有采购，暂无涨幅。'
-  if (comparison.status === 'base_price_is_zero') return '上个比较时段的均价为 0，暂无涨幅。'
-  return '暂无可比较的采购记录。'
+  if (comparison.status === 'no_base_data') return t('prices.analytics.noBaseData')
+  if (comparison.status === 'no_current_data') return t('prices.analytics.noCurrentData')
+  if (comparison.status === 'base_price_is_zero') return t('prices.analytics.basePriceZero')
+  return t('prices.analytics.noComparable')
 }
 
 function selectTrendPeriod(event: Event) {
@@ -132,7 +134,7 @@ async function load() {
     if (current !== sequence) return
     if (error instanceof ApiError && error.status === 400 && Array.isArray(error.details?.available)) {
       emit('currencies', error.details.available.filter((value): value is string => typeof value === 'string'))
-      errorText.value = '请选择一种币种查看价格。'
+      errorText.value = t('prices.workspace.currencyRequired')
     } else errorText.value = errorMessage(error)
   } finally { if (current === sequence) loading.value = false }
 }
@@ -142,18 +144,18 @@ watch(() => [props.foodItemId, props.currency, props.mode, props.revision, month
 <template>
   <view class="analytics">
     <view v-if="mode === 'weekly' || mode === 'monthly'" class="panel ui-card">
-      <view class="heading"><view class="period-heading"><text class="section-title">{{ mode === 'weekly' ? '周均价' : '月均价' }}</text><select class="ui-input period-select" :value="mode" aria-label="均价周期" @change="selectTrendPeriod"><option value="weekly">按周</option><option value="monthly">按月</option></select></view><label v-if="mode === 'weekly'">查看周数 <select v-model.number="weekCount" class="ui-input"><option :value="6">6 周</option><option :value="12">12 周</option></select></label><label v-else>查看月数 <select v-model.number="monthCount" class="ui-input"><option :value="6">6 个月</option><option :value="12">12 个月</option></select></label></view>
-      <text class="muted">按购买金额和数量计算平均单价。</text>
-      <text v-if="loading" role="status">正在加载价格…</text>
-      <text v-if="errorText" class="error" role="alert">{{ errorText }} <button class="link-button" @click="load">重试</button></text>
+      <view class="heading"><view class="period-heading"><text class="section-title">{{ mode === 'weekly' ? t('prices.analytics.weeklyTitle') : t('prices.analytics.monthlyTitle') }}</text><select class="ui-input period-select" :value="mode" :aria-label="t('prices.analytics.periodSelect')" @change="selectTrendPeriod"><option value="weekly">{{ t('prices.analytics.byWeek') }}</option><option value="monthly">{{ t('prices.analytics.byMonth') }}</option></select></view><label v-if="mode === 'weekly'">{{ t('prices.analytics.weeksShown') }} <select v-model.number="weekCount" class="ui-input"><option :value="6">{{ t('prices.analytics.weeks6') }}</option><option :value="12">{{ t('prices.analytics.weeks12') }}</option></select></label><label v-else>{{ t('prices.analytics.monthsShown') }} <select v-model.number="monthCount" class="ui-input"><option :value="6">{{ t('prices.analytics.months6') }}</option><option :value="12">{{ t('prices.analytics.months12') }}</option></select></label></view>
+      <text class="muted">{{ t('prices.analytics.basis') }}</text>
+      <text v-if="loading" role="status">{{ t('prices.analytics.loading') }}</text>
+      <text v-if="errorText" class="error" role="alert">{{ errorText }} <button class="link-button" @click="load">{{ t('shared.action.retry') }}</button></text>
       <template v-if="trend && !loading">
         <view class="comparison">
-          <text>{{ mode === 'weekly' ? '本周' : '本月' }} {{ periodText(trend.comparison.current.period) }}：{{ priceText(trend.comparison.current.weighted_average_unit_price, trend.comparison.current.weighted_average_unit_price_in_display_unit, trend.base_unit, trend.display_unit, trend.currency) }}</text>
-          <text>{{ mode === 'weekly' ? '上周同期' : '上月同期' }} {{ periodText(trend.comparison.base.period) }}：{{ priceText(trend.comparison.base.weighted_average_unit_price, trend.comparison.base.weighted_average_unit_price_in_display_unit, trend.base_unit, trend.display_unit, trend.currency) }}</text>
+          <text>{{ t('prices.analytics.periodLine', { label: mode === 'weekly' ? t('prices.analytics.thisWeek') : t('prices.analytics.thisMonth'), period: periodText(trend.comparison.current.period), price: priceText(trend.comparison.current.weighted_average_unit_price, trend.comparison.current.weighted_average_unit_price_in_display_unit, trend.base_unit, trend.display_unit, trend.currency) }) }}</text>
+          <text>{{ t('prices.analytics.periodLine', { label: mode === 'weekly' ? t('prices.analytics.lastWeek') : t('prices.analytics.lastMonth'), period: periodText(trend.comparison.base.period), price: priceText(trend.comparison.base.weighted_average_unit_price, trend.comparison.base.weighted_average_unit_price_in_display_unit, trend.base_unit, trend.display_unit, trend.currency) }) }}</text>
           <text class="section-title">{{ comparisonText(trend) }}</text>
-          <text v-if="trend.comparison.current.period.basis === 'month_to_date' || trend.comparison.current.period.basis === 'week_to_date'" class="muted">{{ mode === 'weekly' ? '本周与上周' : '本月与上月' }}按相同天数比较。</text>
+          <text v-if="trend.comparison.current.period.basis === 'month_to_date' || trend.comparison.current.period.basis === 'week_to_date'" class="muted">{{ mode === 'weekly' ? t('prices.analytics.sameDaysWeek') : t('prices.analytics.sameDaysMonth') }}</text>
         </view>
-        <view class="chart" role="img" :aria-label="`${mode === 'weekly' ? '周' : '月'}均价折线，单位 ${trend.currency}/${axisUnit(trend)}；无数据时段断开`">
+        <view class="chart" role="img" :aria-label="t(mode === 'weekly' ? 'prices.analytics.chartWeekly' : 'prices.analytics.chartMonthly', { unit: `${trend.currency}/${axisUnit(trend)}` })">
           <text class="axis-title">{{ trend.currency }}/{{ axisUnit(trend) }}</text>
           <view class="plot">
             <view class="axis-labels"><text>{{ chart.max === null ? '—' : chart.max }}</text><text>{{ chart.min === null ? '—' : chart.min }}</text></view>
@@ -163,23 +165,25 @@ watch(() => [props.foodItemId, props.currency, props.mode, props.revision, month
               <circle v-for="(point, index) in chart.dots" :key="index" :cx="point.x" :cy="point.y" r="1.4" fill="#176b4d" />
             </svg>
           </view>
-          <view class="month-grid"><view v-for="row in trendRows" :key="row.period.key" class="month-cell"><text>{{ mode === 'weekly' ? `${row.period.date_from.slice(5)} 至 ${row.period.date_to.slice(5)}` : row.period.key }}</text><text>{{ money(row.weighted_average_unit_price, trend.currency) }}</text><text class="muted">{{ row.purchase_count }} 笔采购</text></view></view>
+          <view class="month-grid"><view v-for="row in trendRows" :key="row.period.key" class="month-cell"><text>{{ mode === 'weekly' ? t('prices.analytics.weekCell', { from: row.period.date_from.slice(5), to: row.period.date_to.slice(5) }) : row.period.key }}</text><text>{{ money(row.weighted_average_unit_price, trend.currency) }}</text><text class="muted">{{ t('prices.analytics.purchaseCount', { n: row.purchase_count }) }}</text></view></view>
         </view>
         <view v-if="exclusionMessages(trend.excluded).length" class="footnotes"><text v-for="message in exclusionMessages(trend.excluded)" :key="message">{{ message }}</text></view>
       </template>
     </view>
     <view v-else class="panel ui-card">
-      <view class="heading"><text class="section-title">采购来源比价</text><label>查看范围 <select v-model="sourcePeriod" class="ui-input"><option value="week">近 12 周</option><option value="month">近 3 个月</option></select></label></view>
-      <text v-if="loading" role="status">正在加载来源价格…</text>
-      <text v-if="errorText" class="error" role="alert">{{ errorText }} <button class="link-button" @click="load">重试</button></text>
+      <view class="heading"><text class="section-title">{{ t('prices.analytics.sourcesTitle') }}</text><label>{{ t('prices.analytics.rangeLabel') }} <select v-model="sourcePeriod" class="ui-input"><option value="week">{{ t('prices.analytics.last12Weeks') }}</option><option value="month">{{ t('prices.analytics.last3Months') }}</option></select></label></view>
+      <text v-if="loading" role="status">{{ t('prices.analytics.loadingSources') }}</text>
+      <text v-if="errorText" class="error" role="alert">{{ errorText }} <button class="link-button" @click="load">{{ t('shared.action.retry') }}</button></text>
       <template v-if="sources && !loading">
-        <text class="muted">{{ periodText(sources.period) }} · 按每{{ axisUnit(sources) }}比较<template v-if="sources.display_unit">（库里按{{ unitText(sources.base_unit) }}存）</template>。价格也可能受规格和品质影响。</text>
-        <text v-if="!sources.sources.length">该期间没有可比较的采购来源。</text>
-        <text v-else class="section-title">平均价格最低：{{ sources.sources[0].source_name || '来源未填' }}</text>
-        <text v-if="sources.sources.length > 1 && sources.spread_amount !== null">最高与最低均价相差 {{ priceText(sources.spread_amount, sources.spread_amount_in_display_unit, sources.base_unit, sources.display_unit, sources.currency) }}<template v-if="sources.spread_percent !== null">（{{ sources.spread_percent }}%）</template>。</text>
+        <text class="muted">{{ t('prices.analytics.sourcesBasis', { period: periodText(sources.period), unit: axisUnit(sources) }) }}<template v-if="sources.display_unit">{{ t('prices.analytics.sourcesStoredPer', { base: unitText(sources.base_unit) }) }}</template>{{ t('prices.analytics.sourcesQuality') }}</text>
+        <text v-if="!sources.sources.length">{{ t('prices.analytics.noSources') }}</text>
+        <text v-else class="section-title">{{ t('prices.analytics.lowestAverage', { name: sources.sources[0].source_name || t('prices.analytics.vendorMissing') }) }}</text>
+        <text v-if="sources.sources.length > 1 && sources.spread_amount !== null">{{ sources.spread_percent !== null
+          ? t('prices.analytics.spreadWithPercent', { amount: priceText(sources.spread_amount, sources.spread_amount_in_display_unit, sources.base_unit, sources.display_unit, sources.currency), percent: sources.spread_percent })
+          : t('prices.analytics.spread', { amount: priceText(sources.spread_amount, sources.spread_amount_in_display_unit, sources.base_unit, sources.display_unit, sources.currency) }) }}</text>
         <view v-for="(row, index) in sources.sources" :key="`${row.source_name_normalized}-${index}`" class="source-row">
-          <view class="source-head"><text class="section-title">{{ row.source_name || '来源未填' }} <text v-if="index === 0" class="badge">最低均价</text></text><text class="price">{{ priceText(row.weighted_average_unit_price, row.weighted_average_unit_price_in_display_unit, sources.base_unit, sources.display_unit, sources.currency) }}</text></view>
-          <text class="muted">{{ row.purchase_count }} 笔采购 · {{ row.first_purchase_date }} 至 {{ row.latest_purchase_date }} · 共 {{ row.total_base_quantity }} {{ unitText(sources.base_unit) }}</text>
+          <view class="source-head"><text class="section-title">{{ row.source_name || t('prices.analytics.vendorMissing') }} <text v-if="index === 0" class="badge">{{ t('prices.analytics.badgeLowest') }}</text></text><text class="price">{{ priceText(row.weighted_average_unit_price, row.weighted_average_unit_price_in_display_unit, sources.base_unit, sources.display_unit, sources.currency) }}</text></view>
+          <text class="muted">{{ t('prices.analytics.sourceMeta', { n: row.purchase_count, from: row.first_purchase_date, to: row.latest_purchase_date, quantity: row.total_base_quantity, unit: unitText(sources.base_unit) }) }}</text>
           <text v-for="(description, i) in row.descriptions" :key="i">{{ description }}</text>
         </view>
         <view v-if="exclusionMessages(sources.excluded).length" class="footnotes"><text v-for="message in exclusionMessages(sources.excluded)" :key="message">{{ message }}</text></view>

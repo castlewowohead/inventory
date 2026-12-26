@@ -45,8 +45,8 @@ AI 只填它有把握的内容：多个模型读出的结果一致才自动填�
 再改代码**——不许在代码里先造一个词、回头再补进表。「不再使用」那一列现在同时列中文和英文的
 禁用词（`` `反引号` `` 包着的是英文）。计划见 `frontend/docs/ux-en.md`。
 
-本节往下一共七张表都有了 `English` 列：四张词表、单据状态、上传任务状态，以及最后那张
-**「尚未确认」表——它的中英两边都只是暂定**，那一条单独写在该表下面。
+本节往下一共八张表都有了 `English` 列：四张词表、单据状态、上传任务状态、价格页与全站外框那张，
+以及最后那张**「尚未确认」表——它的中英两边都只是暂定**，那一条单独写在该表下面。
 
 2026-12-14 由用户拍板的：
 
@@ -124,6 +124,25 @@ AI 只填它有把握的内容：多个模型读出的结果一致才自动填�
 
 其余由第 1 次拍板的界面写法：卡片上空的供应商写「**供应商待填**」；文件类型写「**照片**」「**PDF**」「**表格**」，不写 JPG / HEIC / EXCEL 这类扩展名；文件夹卡片的主按钮写「**接着整理这 N 张**」。
 
+2026-12-26 英文版开发计划第 1 次对话拍板的（价格页与全站外框）。这一批中文全是现成的，
+**定的只是英文**：
+
+| 用这个词 | English | 不再使用 | 指什么 |
+|---|---|---|---|
+| **食材** | **Ingredient**（单数）／ **Ingredients**（那一页、那个库） | `Food item`、`Food`（指这一项时） | 库里的一条货品，以及它所在的那一页。侧栏第二项印 **Ingredients**，按钮写 `Pick an ingredient` / `Switch ingredient` / `← Back to ingredients`。⚠️ 英文**不用** `Food item`（`food_items` 表和 `/api/food-items` 是数据库那一层的说法，术语表一贯的取向是给员工看的词不跟数据库走），也**不用** `Food`——导出表头里的「食材 Food」是分类的**食材 / 杂货**之分，而侧栏这一项连杂货也装在里面，两件事不能同词。 |
+| **价格历史** | **Price history** | — | 价格那一页整体（`?view=ingredients&tab=prices`）。页首那行小字就是它。 |
+| **均价** | **Average price** | `Avg.`、`Mean` | 按采购总金额除以总数量算出来的那个价。两档分别是 **Weekly average**（周均价）和 **Monthly average**（月均价），周期选择器写 `By week` / `By month`。 |
+| **采购历史** | **Purchase history** | `Transactions`、`Records` | 逐笔列出买了多少、花了多少的那个页签。 |
+| **采购** | **purchase**（当名词，一笔） | `transaction`、`order` | 一条采购记录。计数一律写成不依赖单复数的形状：`Purchases: 4`，不写 `4 purchase(s)`。 |
+| **来源比价** | **Compare vendors** | 来源、采购来源；`Sources`、`Source comparison` | 把同一条食材在各家的均价摆在一起比的那个页签，版块标题同词。⚠️ 中文这一页至今写的是「来源 / 采购来源」，而术语表 2026-12-14 已把这两个词划进「不再使用」——**英文一律用 vendor，中文那边本轮不动**（本轮只做翻译）。「来源未填」写 **Vendor not filled in**（与卡片上的「供应商待填」同一个写法），「平均价格最低」写 `Lowest average price`，角标「最低均价」写 `Lowest average`。 |
+| **涨价提醒** | **Price increases**（页签、面板标题）；设置那几行说 **alert** | `Price alerts`（当页签时）、`Warnings` | 哪些食材涨价了。⚠️ **页签和设置用的不是同一个词，这是知情后选的**：`Price increase alerts` 那 20 个字符会在 1280 的四格页签里换两到三行，比别的页签高一截。设置那几行照旧说 alert：`Turn on alerts`、`Alert me when a price goes up by (%)`、`Alert settings saved.`。 |
+| **连上了没有**（右上角那一行） | **Connecting…** / **Connected** / **Connection lost** | `Online`、`Offline`、`Disconnected` | 三档原样对应「正在连接… / 已连接 / 连接中断」。这一行上没有重试按钮（见 `frontend/README.md`「跨页的几条规矩」）。 |
+| **单据库**（页名、侧栏第一项） | **Invoices** | `Invoice library`、`Documents` | 单据那一页。词根就是已拍板的「单据 Invoice」，不另造一个「库」字。 |
+
+> 中英开关放**侧栏底部**，两档写「中文 / English」——`中文` 这两个字在英文界面上照样印中文，那是给中文用户认的，不算 CJK 泄漏。
+> ⚠️ **窄屏（底栏模式）下这个开关不渲染**（2026-12-26 用户拍板）：底栏只有两格是 U10 带日期的版面决定，
+> 这一轮不动它。代价写明——**只用手机的人切不了语言**，留给移动端那一轮。
+
 下面这些按现有界面的多数用法提出，**尚未经用户确认**。改各页时如果需要调整，先问用户，再更新本表：
 
 | 用这个词 | English | 不再使用 | 指什么 |
@@ -139,7 +158,8 @@ AI 只填它有把握的内容：多个模型读出的结果一致才自动填�
 
 界面上不出现以下词：OCR、批次、收口、映射、坐标、行级覆盖、送审。
 英文界面上同样不出现：`OCR`、`batch`、`task`（指上传任务时）、`Review`（指填表时）、`Remove`（指删除时）、
-`mapping`、`coordinates`、`row-level override`、`Price unit`、`Display unit`、`Base unit`。
+`mapping`、`coordinates`、`row-level override`、`Price unit`、`Display unit`、`Base unit`、
+`Food item`（指食材时）、`Source`（指供应商时）。
 
 ## Evidence on Hand
 

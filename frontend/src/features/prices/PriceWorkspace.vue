@@ -9,7 +9,8 @@ import {
   canBeBaseUnit, loadUnitCatalog, resetUnitCatalog, unitLabel, unitPriceText
 } from '../ingredients/unitCatalog'
 import { ApiError, correctPurchasePackSpec, errorMessage, getFoodItem, getPriceHistory } from '../../shared/api'
-import type { FoodItem, PackDecision, PriceHistory, PriceUnits } from '../../shared/api'
+import type { DisplayUnit, FoodItem, PackDecision, PriceHistory, PriceUnits } from '../../shared/api'
+import { displayName, locale, t } from '../../shared/i18n'
 
 const props = defineProps<{ foodItemId: number | null }>()
 const emit = defineEmits<{ select: [id: number | null]; back: [] }>()
@@ -47,10 +48,32 @@ async function loadUnits() {
 }
 function retryUnits() { resetUnitCatalog(); unitCatalog.value = null; void loadUnits() }
 
-/** 单位的中文名；目录还没到就先用 token，不留空。 */
+/** 单位的显示名；目录还没到就先用 token，不留空。英文模式下不看目录（见 `unitLabel`）。 */
 function unitText(token: string | null | undefined): string {
   return unitLabel(unitCatalog.value, token) || token || ''
 }
+
+/**
+ * 「1 袋 = 5 磅」这句话。
+ *
+ * ⚠️ 服务端给的 `display_unit.text` 是**拼好的中文**，英文模式下不能用它
+ * （`backend/.../prices.py::display_unit_for`）。英文这一支按 token 和 `per_base`
+ * 重拼一遍——两个成分都是数据，不是文案，所以重拼不会和服务端算的数对不上。
+ */
+function displayUnitText(unit: DisplayUnit): string {
+  if (locale.value !== 'en') return unit.text
+  return `1 ${unitText(unit.unit)} = ${unit.per_base} ${unitText(unit.base_unit)}`
+}
+
+/** 主显名：英文模式印 `name`，缺英文名才回退中文名（「已定的决定」第 4 条）。 */
+const primaryName = computed(() => displayName(item.value) || t('prices.workspace.pickPrompt'))
+/** 副显名：另一种语言的那个名字，和主显重复时不印。 */
+const secondaryName = computed(() => {
+  const current = item.value
+  if (!current) return ''
+  const other = locale.value === 'en' ? current.name_zh : current.name
+  return other && other !== displayName(current) ? other : ''
+})
 
 /**
  * 「$1.20/瓶（$0.0034/毫升）」——主显人话单位，副显可比单位（U24，2026-12-17）。
@@ -112,7 +135,7 @@ async function loadSelected(offset = 0) {
     if (current !== requestId) return
     if (error instanceof ApiError && error.status === 400 && Array.isArray(error.details?.available)) {
       availableCurrencies.value = error.details.available.filter((value): value is string => typeof value === 'string')
-      errorText.value = '请选择一种币种查看价格。'
+      errorText.value = t('prices.workspace.currencyRequired')
     } else {
       errorText.value = errorMessage(error)
     }
@@ -152,7 +175,7 @@ function openCorrection(id: number) {
 
 async function saveCorrection(id: number) {
   if (!correctionDecision.value || correctionPending.value || !correctionReason.value.trim()) {
-    correctionError.value = '请选择本笔采用的规格，并填写更正原因。'
+    correctionError.value = t('prices.workspace.correctionIncomplete')
     return
   }
   correcting.value = true
@@ -172,85 +195,81 @@ onMounted(() => { void loadUnits(); void loadSelected() })
 
 <template>
   <view class="price-workspace">
-    <button class="back-ingredients" @click="emit('back')">← 返回食材</button>
+    <button class="back-ingredients" @click="emit('back')">{{ t('prices.workspace.back') }}</button>
     <view class="heading">
-      <view><text class="eyebrow">价格历史</text><text class="title" role="heading" aria-level="1">{{ item?.name_zh || item?.name || '选择一条食材' }}</text><text v-if="item?.name_zh" class="muted">{{ item.name }}</text></view>
-      <button v-if="foodItemId !== null" class="ui-button secondary" @click="pickerOpen = true">切换食材</button>
+      <view><text class="eyebrow">{{ t('prices.workspace.eyebrow') }}</text><text class="title" role="heading" aria-level="1">{{ primaryName }}</text><text v-if="secondaryName" class="muted">{{ secondaryName }}</text></view>
+      <button v-if="foodItemId !== null" class="ui-button secondary" @click="pickerOpen = true">{{ t('prices.workspace.switchItem') }}</button>
     </view>
     <view v-if="pickerOpen" class="ui-card picker"><IngredientPicker mode="suggest" @select="selectItem" @close="pickerOpen = false" /></view>
     <text v-if="errorText && activeTab === 'history'" class="error" role="alert">{{ errorText }}</text>
 
-    <view class="price-tabs" role="tablist" aria-label="价格视图">
-      <button v-for="tab in ([['average', '均价'], ['history', '采购历史'], ['sources', '来源比价'], ['alerts', '涨价提醒']] as const)" :key="tab[0]" class="price-tab" :class="{ selected: activeTab === tab[0] }" role="tab" :aria-selected="activeTab === tab[0]" @click="activeTab = tab[0]">{{ tab[1] }}</button>
+    <view class="price-tabs" role="tablist" :aria-label="t('prices.workspace.tablist')">
+      <button v-for="tab in ([['average', 'prices.workspace.tabAverage'], ['history', 'prices.workspace.tabHistory'], ['sources', 'prices.workspace.tabSources'], ['alerts', 'prices.workspace.tabAlerts']] as const)" :key="tab[0]" class="price-tab" :class="{ selected: activeTab === tab[0] }" role="tab" :aria-selected="activeTab === tab[0]" @click="activeTab = tab[0]">{{ t(tab[1]) }}</button>
     </view>
     <PriceAlertsPanel v-if="activeTab === 'alerts'" @select="selectFromAlert" />
 
     <template v-if="item && activeTab !== 'alerts'">
       <view class="toolbar ui-card">
         <view>
-          <text class="section-title" role="heading" aria-level="2">采购价格</text>
+          <text class="section-title" role="heading" aria-level="2">{{ t('prices.workspace.sectionTitle') }}</text>
           <!--
             ⚠️ 2026-12-17：原来这里印的是 `item.base_unit` 的原值（`ml` / `lb` / `case`）。
             现在印中文，而且有「平时怎么数」那个单位时**以它为主**（U24）：
             「按每瓶比较（库里按毫升存）」。
           -->
-          <text class="muted">
-            按每{{ unitText(history?.display_unit?.unit ?? item.base_unit) }}比较<template
-              v-if="history?.display_unit">（库里按{{ unitText(item.base_unit) }}存，换别家的{{ unitText(history.display_unit.unit) }}大小不一样时按{{ unitText(item.base_unit) }}比）</template>
-          </text>
-          <text v-if="history?.display_unit" class="muted">平时怎么数：{{ history.display_unit.text }}</text>
-          <text v-if="legacyBaseUnit" class="warning" role="alert">
-            这条食材的「价格按什么单位算」还停在「{{ unitText(item.base_unit) }}」，这个口径已经作废：{{ unitText(item.base_unit) }}有大有小，供应商装少一点，单价看起来一分都不会涨。请到食材库把它改成克 / 毫升 / 个之类能比较的单位，并填一条换算。
-          </text>
-          <text v-if="unitsError" class="muted">单位名称没读到（{{ unitsError }}），下面先按系统写法显示。<button class="ui-button secondary" @click="retryUnits">重试</button></text>
+          <text class="muted">{{ t('prices.workspace.comparedPer', { unit: unitText(history?.display_unit?.unit ?? item.base_unit) }) }}<template
+            v-if="history?.display_unit">{{ t('prices.workspace.comparedPerNote', { base: unitText(item.base_unit), display: unitText(history.display_unit.unit) }) }}</template></text>
+          <text v-if="history?.display_unit" class="muted">{{ t('prices.workspace.displayUnit', { text: displayUnitText(history.display_unit) }) }}</text>
+          <text v-if="legacyBaseUnit" class="warning" role="alert">{{ t('prices.workspace.legacyBaseUnit', { unit: unitText(item.base_unit) }) }}</text>
+          <text v-if="unitsError" class="muted">{{ t('prices.workspace.unitsUnavailable', { message: unitsError }) }}<button class="ui-button secondary" @click="retryUnits">{{ t('shared.action.retry') }}</button></text>
         </view>
         <view v-if="availableCurrencies.length > 1" class="currency-control">
-          <label for="price-currency">币种</label>
+          <label for="price-currency">{{ t('prices.workspace.currencyLabel') }}</label>
           <select id="price-currency" class="ui-input" :value="currency || ''" @change="selectCurrency(($event.target as HTMLSelectElement).value)">
-            <option value="">全部币种（逐条查看）</option>
+            <option value="">{{ t('prices.workspace.currencyAll') }}</option>
             <option v-for="code in availableCurrencies" :key="code" :value="code">{{ code }}</option>
           </select>
-          <text class="muted">查看均价或来源比价时，请选择一种币种。</text>
+          <text class="muted">{{ t('prices.workspace.currencyHint') }}</text>
         </view>
       </view>
       <PriceAnalytics v-if="activeTab === 'average' || activeTab === 'sources'" :food-item-id="item.id" :currency="currency" :mode="activeTab === 'average' ? averagePeriod : 'sources'" :revision="revision" @currencies="updateCurrencies" @period-change="averagePeriod = $event" />
-      <text v-if="busy && activeTab === 'history'" role="status">正在加载价格历史…</text>
+      <text v-if="busy && activeTab === 'history'" role="status">{{ t('prices.workspace.loadingHistory') }}</text>
       <template v-if="history && !busy && activeTab === 'history'">
         <view class="summary ui-card">
-          <text>共 {{ history.total }} 笔采购</text>
+          <text>{{ t('prices.workspace.totalPurchases', { n: history.total }) }}</text>
           <view v-if="exclusionMessages(history.excluded).length" class="notices"><text v-for="message in exclusionMessages(history.excluded)" :key="message">{{ message }}</text></view>
         </view>
-        <view v-if="history.items.length === 0" class="empty ui-card">暂无采购价格记录。</view>
+        <view v-if="history.items.length === 0" class="empty ui-card">{{ t('prices.workspace.historyEmpty') }}</view>
         <view v-for="row in history.items" :key="row.purchase.id" class="history-row ui-card">
-          <view class="row-head"><text class="section-title">{{ row.purchase.purchase_date || '日期未填' }}<template v-if="row.purchase.source_name"> · {{ row.purchase.source_name }}</template></text></view>
+          <view class="row-head"><text class="section-title">{{ row.purchase.purchase_date || t('prices.workspace.dateMissing') }}<template v-if="row.purchase.source_name"> · {{ row.purchase.source_name }}</template></text></view>
           <text v-if="row.purchase.original_description" class="description">{{ row.purchase.original_description }}</text>
-          <text>购买 {{ row.purchase.quantity ?? '—' }} {{ row.purchase.purchase_unit || '' }} · 共 {{ currencySymbol(row.purchase.currency) }}{{ row.purchase.line_amount ?? '—' }}</text>
-          <text v-if="row.purchase.pack_size" class="muted">本笔内容量：1 {{ unitText(row.purchase.purchase_unit) }} = {{ row.purchase.pack_size }} {{ unitText(row.purchase.pack_unit) }}{{ row.purchase.pack_spec_provenance === 'legacy_inferred' ? '（旧数据按迁移时常用规格推定，待核实）' : '' }}</text>
+          <text>{{ t('prices.workspace.bought', { quantity: row.purchase.quantity ?? '—', unit: row.purchase.purchase_unit || '', amount: `${currencySymbol(row.purchase.currency)}${row.purchase.line_amount ?? '—'}` }) }}</text>
+          <text v-if="row.purchase.pack_size" class="muted">{{ t('prices.workspace.packContent', { unit: unitText(row.purchase.purchase_unit), size: row.purchase.pack_size, packUnit: unitText(row.purchase.pack_unit) }) }}{{ row.purchase.pack_spec_provenance === 'legacy_inferred' ? t('prices.workspace.packLegacy') : '' }}</text>
           <view class="price-line">
             <text v-if="row.conversion.status === 'available'" class="price-value">{{ priceText(showPrice(row.conversion.normalized_unit_price), row.conversion.normalized_unit_price_in_display_unit, row.purchase.currency) }}</text>
-            <text v-else class="price-value muted">暂不能比较单价</text>
-            <text v-if="row.conversion.status === 'pending_pack_spec'" class="warning">本笔包装内容量待补，暂不生成标准化价格。</text>
-            <text v-else-if="row.conversion.status === 'unit_unknown'" class="warning">采购单位无法识别，请检查采购记录。</text>
-            <text v-else-if="row.conversion.status === 'incompatible_unit'" class="warning">采购单位与食材单位不一致，请检查采购记录。</text>
+            <text v-else class="price-value muted">{{ t('prices.workspace.priceUncomparable') }}</text>
+            <text v-if="row.conversion.status === 'pending_pack_spec'" class="warning">{{ t('prices.workspace.pendingPackSpec') }}</text>
+            <text v-else-if="row.conversion.status === 'unit_unknown'" class="warning">{{ t('prices.workspace.unitUnknown') }}</text>
+            <text v-else-if="row.conversion.status === 'incompatible_unit'" class="warning">{{ t('prices.workspace.incompatibleUnit') }}</text>
           </view>
           <button v-if="row.purchase.pack_size || row.conversion.status === 'pending_pack_spec'"
-            class="ui-button secondary" @click="openCorrection(row.purchase.id)">{{ correctionId === row.purchase.id ? '收起规格更正' : '更正本笔包装规格' }}</button>
+            class="ui-button secondary" @click="openCorrection(row.purchase.id)">{{ correctionId === row.purchase.id ? t('prices.workspace.correctionClose') : t('prices.workspace.correctionOpen') }}</button>
           <view v-if="correctionId === row.purchase.id" class="correction-form">
-            <text class="muted">更正只修改这笔采购并写入修改日志；供应商换包装请在下一笔采购确认新规格。</text>
+            <text class="muted">{{ t('prices.workspace.correctionNote') }}</text>
             <PackSpecConfirm :purchase-unit="row.purchase.purchase_unit" :food-item-id="item.id"
               :base-unit="item.base_unit" :description="row.purchase.original_description"
               :source-name="row.purchase.source_name" :ready="true"
               @decision="correctionDecision = $event" @pending="correctionPending = $event" />
-            <input v-model="correctionReason" class="ui-input" aria-label="更正原因" placeholder="更正原因，例如核对原包装标签" />
+            <input v-model="correctionReason" class="ui-input" :aria-label="t('prices.workspace.correctionReason')" :placeholder="t('prices.workspace.correctionReasonHint')" />
             <text v-if="correctionError" class="error" role="alert">{{ correctionError }}</text>
-            <button class="ui-button" :disabled="correcting" @click="saveCorrection(row.purchase.id)">保存本笔更正</button>
+            <button class="ui-button" :disabled="correcting" @click="saveCorrection(row.purchase.id)">{{ t('prices.workspace.correctionSave') }}</button>
           </view>
         </view>
-        <view v-if="history.total > history.limit" class="pager"><button class="ui-button secondary" :disabled="history.offset === 0" @click="loadSelected(Math.max(0, history.offset - history.limit))">上一页</button><text>{{ history.offset + 1 }}–{{ Math.min(history.offset + history.items.length, history.total) }} / {{ history.total }}</text><button class="ui-button secondary" :disabled="history.offset + history.limit >= history.total" @click="loadSelected(history.offset + history.limit)">下一页</button></view>
+        <view v-if="history.total > history.limit" class="pager"><button class="ui-button secondary" :disabled="history.offset === 0" @click="loadSelected(Math.max(0, history.offset - history.limit))">{{ t('shared.action.prevPage') }}</button><text>{{ history.offset + 1 }}–{{ Math.min(history.offset + history.items.length, history.total) }} / {{ history.total }}</text><button class="ui-button secondary" :disabled="history.offset + history.limit >= history.total" @click="loadSelected(history.offset + history.limit)">{{ t('shared.action.nextPage') }}</button></view>
       </template>
 
     </template>
-    <button v-else-if="foodItemId === null && !pickerOpen && activeTab !== 'alerts'" class="ui-button select-ingredient" @click="pickerOpen = true">选择食材</button>
+    <button v-else-if="foodItemId === null && !pickerOpen && activeTab !== 'alerts'" class="ui-button select-ingredient" @click="pickerOpen = true">{{ t('prices.workspace.pickItem') }}</button>
   </view>
 </template>
 

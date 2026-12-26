@@ -71,6 +71,37 @@
   `navigateTo(落点, { confirm, checkBatch, replace, list })`，前进后退、未保存提示、
   旧链接改写和「真的落在单据库时招呼那张清单」都在它一处。
 
+**`shared/i18n/` —— 中英两套界面文字（2026-12-26 加，英文版开发计划第 1 次）。**
+中英**共存、运行时切换**，不是把中文替换掉；**默认中文**，本地没存过偏好时进中文界面。
+
+- `index.ts` 约 40 行，**没装 `vue-i18n`**：一个响应式的 `locale`（`'zh' | 'en'`）、
+  `setLocale()`、支持 `{n}` 参数代入的 `t(key, params?)`，外加一个 `displayName()`
+  （英文模式印 `name`、缺英文名才回退 `name_zh`）。切换走 Vue 的响应式，**不刷新页面、
+  不重建组件**，所以页码、页签、展开状态都不会丢（实测 10 次来回切，状态保留）。
+- 字典按 feature 分文件、和 `src/features/` 一一对应：`zh/{shared,prices}.ts` 与
+  `en/` 同构。**两份字典的 key 集合由 typecheck 守着**——`en` 那一侧声明成
+  `Record<keyof typeof <对应的 zh 字典>, string>`，少一条报缺属性、多一条报多余属性，
+  `npm.cmd run typecheck` 就是那道门，不靠人肉比对。key 用 `feature.component.what`。
+  ⚠️ 目前只有 `shared` 和 `prices` 两份；`invoices` / `ingredients` 由后面几次补。
+- **开关在侧栏底部**，两档「中文 / English」，偏好存 `uni.setStorageSync('inventory:locale')`。
+  ⚠️ **窄屏（底栏模式）下开关不渲染**（2026-12-26 用户拍板）：底栏只有两格是 U10 带日期的
+  版面决定，英译这一轮不改版面。**已知代价：只用手机的人切不了语言**，留给移动端那一轮。
+  ⚠️ 不做浏览器语言自动探测，也不进地址栏 `?lang=`。
+- **后端来的中文有两处在前端兜住**：① 单位名——`GET /api/prices/units` 的 `label` 是中文，
+  英文模式查 `features/ingredients/unitCatalog.ts` 里的 `UNIT_LABELS_EN`（21 个，闭集）和
+  `UNIT_GROUP_LABELS_EN`（4 个），**后端一个字不改**；英文那一档取的是符号写法
+  （`lb` / `fl oz` / `case`），所以 `unitDisplayLabel()` 在英文下不挂 `(kg)` 那层括号。
+  ② 报错——`shared/api/errors.ts` 在英文模式下**按 `code` 给一句通用英文**，不显示后端那句中文。
+- 术语出处是 `PRODUCT.md`「界面术语」的八张表，**英文词是硬约束**：表里没有的新说法要先改
+  `PRODUCT.md`、经用户确认，再改代码。计划与进度见 `docs/ux-en.md`。
+
+⚠️ **三条已知代价**（2026-12-26 用户知情后接受，别当 bug 报上来）：
+① 英文模式下的报错**不如中文模式具体**——中文说「采购单位 不能是 留空」，英文只说
+"Check the information you entered and try again."；翻译后端 541 处抛错是另一个项目。
+② 各页把报错存进 `ref<string>`，所以**报错已经显示在屏幕上时切语言，那一句会停在原来的语言**，
+直到下一次重试；根治要改 122 处调用点，那不是翻译。
+③ 只填了中文名的食材、分类，在英文界面上仍显示中文——**数据缺口，不替用户编英文名**。
+
 **已下架：财务表格（M11）。** 2026-12-13 起整理页标题旁那个「▾」和它唯一的去处都没了，
 `index.vue` 不再 import / 挂载它。`IntakeLedger.vue` 与它用到的接口函数**留在树里、
 照常参与类型检查**，只是没有任何一条路通到它。要重新接上得做三件事：
@@ -287,6 +318,19 @@ npm.cmd run dev:h5
 
 ## 价格历史（F19）
 
+⚠️ **2026-12-26 全页英译**（英文版开发计划第 1 次，这一页是样板页）：`PriceWorkspace.vue`、
+`PriceAnalytics.vue`、`PriceAlertsPanel.vue`、`priceCopy.ts` 的界面文字全部走 `t()`，
+词条在 `src/shared/i18n/{zh,en}/prices.ts`。**中文文案一个字没改**（改动前后对比过，
+界面上的中文串集合完全一致，只多了侧栏那个开关）。英文用词照 `PRODUCT.md` 的术语表：
+**Price history** / **Average price**（`Weekly average`、`Monthly average`）/
+**Purchase history** / **Compare vendors** / **Price increases** / **purchase**（名词）。
+⚠️ 页面上的「来源 / 采购来源」是一处**中文旧不一致**：术语表 2026-12-14 已经把这两个词
+划进「不再使用」，该叫「供应商」。英文这边一律 `Vendor`（`Vendor not filled in`），
+**中文那边本轮没动**——本轮只做翻译。要拉直中文，先问用户。
+⚠️ 排版只修了一处真断：`.period-control` 加 `white-space:nowrap`，英文「Compare by」
+原来被断成 `Compa / re by`（`.ui-input` 的 `width:100%` 把宽度抢光 + `overflow-wrap:anywhere`
+允许词中间断行）。中文这一侧跟着从两行变一行，是同一条宽度规则的连带变化。
+
 食材页的「价格」标签用食材建议选择器选定食材，逐条列出购买数量、总价和每单位价格。可比较的价格保留服务端的四位小数精度；单位未统一、未知单位、量纲不兼容时用简短提示说明暂不能比较，0 元赠品仍显示 0。多币种可显式按币种筛选。
 
 **2026-11-18 调整**：当前业务按约定的食材单位录入采购，价格页不再提供箱规清单、补录、修改或删除。服务端保留已有接口与表以兼容历史数据；前端不再调用它们，也不修改既有采购记录。两条早期示例赠品使用 `case`，仍作为原始记录保留，价格页将其列为单位待统一。食材新增与编辑的基础单位继续从 `/api/prices/units` 读取。
@@ -349,6 +393,17 @@ npm.cmd run dev:h5
 价格页默认展示「周均价」，并保留「月度均价」「采购历史」「来源比价」「涨价提醒」。周从周一开始；本周未结束时，与上周相同天数比较。周度和月度均价都按采购总金额除以总数量计算，折线遇到没有采购的时段即断开，不将缺失价格画作 0。来源比价默认查看近 12 周，可切换为近 3 个月；列表展示采购描述供人工判断规格、品质是否可比。
 
 提醒默认按周比较，可切换按月比较。提醒按食材和币种分组，提供启用开关、提醒涨幅和只影响本次查看的临时涨幅。涨价提醒与暂时无法比较的项目分开列示；只有存在未参与比较的采购时，才显示简短原因。多币种统计须显式选币种，界面不混算。
+
+⚠️ **2026-12-26 英译**（同 F19）：这一块的英文页签叫 **Price increases**，而面板里的设置那几行
+仍说 alert（`Turn on alerts`、`Alert me when a price goes up by (%)`、`Alert settings saved.`）。
+**页签和设置用的不是同一个词，这是用户知情后选的**：`Price increase alerts` 那 20 个字符
+会在 1280 的四格页签里换两到三行，比别的页签高一截。出处在 `PRODUCT.md`「界面术语」。
+⚠️ 服务端给的 `display_unit.text`（「1 袋 = 5 磅」）是**拼好的中文**，英文模式下由
+`PriceWorkspace.vue` 的 `displayUnitText()` 按 token 和 `per_base` 重拼成 `1 bag = 5 lb`；
+两个成分都是数据不是文案，所以重拼不会和服务端算的数对不上。
+⚠️ 这一页**没有多币种的实跑证据**：开发机的 `backend/var/inventory.db` 里 129 笔采购全是 USD，
+所以「币种」选择器（`availableCurrencies.length > 1` 才出现）这一次没截到英文图。词条已经写好
+（`currencyLabel` / `currencyAll` / `currencyHint` / `currencyRequired`），第 4 次通查时补一张。
 
 F01 的布局截图（桌面单据、桌面审核、手机审核、桌面与手机食材）留在开发机的 `docs/f01/`，未随仓库交付：那是 2026-11-11 的布局占位，之后经过 8 轮 UX 调整早已不是现在的样子，留着会误导人。当前页面以实际运行结果为准。
 
