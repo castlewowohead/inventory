@@ -23,6 +23,7 @@ import InvoiceIconPreview from './InvoiceIconPreview.vue'
 import { invoiceIconKind } from './invoiceIcon'
 import SpreadsheetImport from './SpreadsheetImport.vue'
 import { isCalendarDay, rangeLabel, rangeQuery } from './invoiceRange'
+import { t, type DictKey } from '../../shared/i18n'
 
 const emit = defineEmits<{
   open: [id: number]; openBatch: [id: number]; openOrganize: [id: number]; upload: []; shoot: []
@@ -148,9 +149,9 @@ const SORT_KEYS = ['invoice_date', 'created_at'] as const
  * 200px。这一条推翻了 `frontend/README.md`「已完成是翻历史」里记的旧标签，README
  * 已同步。
  */
-const SORT_LABEL: Record<SortKey, string> = {
-  invoice_date: '按单据日期排序',
-  created_at: '按创建时间排序',
+const SORT_KEY_LABEL: Record<SortKey, DictKey> = {
+  invoice_date: 'invoices.list.sortByInvoiceDate',
+  created_at: 'invoices.list.sortByCreatedAt',
 }
 const sortKey = ref<SortKey>('invoice_date')
 const selectedSource = ref('')
@@ -200,24 +201,30 @@ const rangeText = computed(() => rangeLabel(
  */
 const emptyFilterText = computed(() => {
   const when = rangeActive.value ? rangeText.value : ''
-  const who = selectedSource.value ? (selectedSourceName.value || '这家供应商') : ''
-  if (when && who) return `${when} 这段时间里，${who} 没有已完成的单据。`
-  if (who) return `${who} 没有已完成的单据。`
-  if (when) return `${when} 这段时间里没有已完成的单据。`
-  return '没有已完成的单据。'
+  const who = selectedSource.value ? (selectedSourceName.value || t('invoices.list.sourceThisOne')) : ''
+  if (when && who) return t('invoices.list.emptyFilteredWhenWho', { when, who })
+  if (who) return t('invoices.list.emptyFilteredWho', { who })
+  if (when) return t('invoices.list.emptyFilteredWhen', { when })
+  return t('invoices.list.emptyFilteredNone')
 })
 const pageLabel = computed(() => total.value === 0
-  ? '0 张'
-  : `${offset.value + 1}–${Math.min(offset.value + items.value.length, total.value)} / ${total.value} 张`)
+  ? t('invoices.list.pageRangeEmpty')
+  : t('invoices.list.pageRange', {
+    from: offset.value + 1,
+    to: Math.min(offset.value + items.value.length, total.value),
+    total: total.value
+  }))
 /**
  * 状态标记上的字（2026-12-14 用户拍板）。
  *
  * 原来写的是「草稿 / 审核中 / 待完成」——术语表里 单据 取代了 草稿、填表 取代了
  * 审核，而「待完成」看不出差在哪一步。后三个状态在待处理页签不出现，按原样留着。
  */
-const statusLabel: Record<Invoice['status'], string> = {
-  draft: '还没填', in_review: '填表中', ready_to_complete: '填完没入库', completed: '已完成',
-  voided: '已作废', not_purchase: '不是进货单'
+const STATUS_KEY: Record<Invoice['status'], DictKey> = {
+  draft: 'invoices.list.statusDraft', in_review: 'invoices.list.statusInReview',
+  ready_to_complete: 'invoices.list.statusReadyToComplete',
+  completed: 'invoices.list.statusCompleted',
+  voided: 'invoices.list.statusVoided', not_purchase: 'invoices.list.statusNotPurchase'
 }
 /**
  * 标记的颜色按 DESIGN.md 的那套走：黄 = 缺东西要人看，蓝 = 正在填表，绿 = 填完了。
@@ -247,8 +254,8 @@ function primaryLabel(invoice: Invoice): string {
   // 对 `not_purchase` 渲染的是归档横幅、`canManage` 为 false——表是锁住的，没有
   // 「继续填」这回事。卡片右上角的标记写着「不是进货单」，按钮却叫人接着填，
   // 读起来是两件事。
-  if (invoice.status === 'completed' || invoice.status === 'not_purchase') return '查看单据'
-  return invoice.status === 'draft' ? '开始填表' : '继续填表'
+  if (invoice.status === 'completed' || invoice.status === 'not_purchase') return t('invoices.list.openInvoice')
+  return t(invoice.status === 'draft' ? 'invoices.list.startFilling' : 'invoices.list.keepFilling')
 }
 
 /** 这张单据落在时间轴的哪一段。 */
@@ -259,9 +266,9 @@ function groupOf(invoice: Invoice): string {
 }
 /** 分段标题上的月份。 */
 function groupLabel(key: string): string {
-  if (key === 'undated') return '日期待填'
+  if (key === 'undated') return t('invoices.list.groupUndated')
   const [year, month] = key.split('-')
-  return `${year} 年 ${Number(month)} 月`
+  return t('invoices.list.groupMonth', { year, month: Number(month), mm: month })
 }
 /**
  * 分段标题右边那个数：「2026 年 9 月 · 6 张」。
@@ -316,8 +323,8 @@ const railRows = computed<RailRow[]>(() => {
   let openedYear = false
   for (const month of months.value) {
     if (month.key === 'undated') {
-      rows.push({ kind: 'month', id: 'undated', label: '待填', target: month, count: month.count,
-        spoken: `跳到日期待填，${month.count} 张单据` })
+      rows.push({ kind: 'month', id: 'undated', label: t('invoices.list.railUndated'), target: month, count: month.count,
+        spoken: t('invoices.list.railSpokenUndated', { n: month.count }) })
       continue
     }
     const rowYear = month.key.slice(0, 4)
@@ -325,9 +332,11 @@ const railRows = computed<RailRow[]>(() => {
       // 摊开的这一年：第一条带年份，其余只写月份。
       rows.push({
         kind: 'month', id: month.key,
-        label: openedYear ? `${Number(month.key.slice(5))} 月` : `${rowYear} 年 ${Number(month.key.slice(5))} 月`,
+        label: t(openedYear ? 'invoices.list.railMonth' : 'invoices.list.railYearMonth', {
+          year: rowYear, month: Number(month.key.slice(5)), mm: month.key.slice(5)
+        }),
         target: month, count: month.count,
-        spoken: `跳到 ${groupLabel(month.key)}，${month.count} 张单据`,
+        spoken: t('invoices.list.railSpokenMonth', { label: groupLabel(month.key), n: month.count }),
       })
       openedYear = true
       continue
@@ -337,12 +346,12 @@ const railRows = computed<RailRow[]>(() => {
     const last = rows[rows.length - 1]
     if (last?.kind === 'year' && last.id === rowYear) {
       last.count += month.count
-      last.spoken = `跳到 ${rowYear} 年，${last.count} 张单据，点开看这一年有哪几个月`
+      last.spoken = t('invoices.list.railSpokenYear', { year: rowYear, n: last.count })
       continue
     }
     rows.push({
-      kind: 'year', id: rowYear, label: `${rowYear} 年`, target: month, count: month.count,
-      spoken: `跳到 ${rowYear} 年，${month.count} 张单据，点开看这一年有哪几个月`,
+      kind: 'year', id: rowYear, label: t('invoices.list.railYear', { year: rowYear }), target: month, count: month.count,
+      spoken: t('invoices.list.railSpokenYear', { year: rowYear, n: month.count }),
     })
   }
   return rows
@@ -469,8 +478,9 @@ const duplicateNotice = computed(() => {
   }
   const hits = [...groups.values()].filter((group) => group.length > 1)
   if (!hits.length) return ''
-  const named = hits.map((group) => `${group[0]!.invoice_date} ${totalLabel(group[0]!)}`).join('；')
-  return `选中的单据里有 ${hits.length} 组是同一天、同一个金额（${named}）。先确认不是同一张纸记了两遍，再导出。`
+  const named = hits.map((group) => `${group[0]!.invoice_date} ${totalLabel(group[0]!)}`)
+    .join(t('invoices.board.readingJoin'))
+  return t('invoices.list.duplicateWarning', { n: hits.length, named })
 })
 
 /**
@@ -600,10 +610,11 @@ const failedFiles = (batch: IntakeBatch): IntakeBatchFile[] =>
  * 具体名单在它自己的上传页上。
  */
 function batchLabel(batch: IntakeBatch): string {
-  if (!batch.files.length) return '还没有文件'
+  if (!batch.files.length) return t('invoices.list.folderNoFiles')
   if (batch.files.length === 1) return batch.files[0]!.original_name
   const clock = formatLocalClock(batch.created_at)
-  return clock ? `${clock} 传的` : `${batch.files.length} 个文件`
+  return clock ? t('invoices.list.folderUploadedAt', { clock })
+    : t('invoices.list.folderFileCount', { n: batch.files.length })
 }
 
 /**
@@ -614,15 +625,15 @@ function batchLabel(batch: IntakeBatch): string {
  * 恰恰是「这堆还得你来做」。
  */
 function batchStatusLabel(batch: IntakeBatch): string {
-  if (failedFiles(batch).length) return '有文件处理失败'
-  return batch.status === 'closed' ? '已传完' : '还没整理完'
+  if (failedFiles(batch).length) return t('invoices.list.folderFileFailed')
+  return t(batch.status === 'closed' ? 'invoices.list.folderStatusClosed' : 'invoices.list.folderStatusOpen')
 }
 
 /** 文件夹卡的主按钮：说清它要带人去干嘛，不只是「打开」。 */
 function batchPrimaryLabel(batch: IntakeBatch): string {
   return batch.unfinished_item_count
-    ? `接着整理这 ${batch.unfinished_item_count} 张`
-    : '打开这个上传任务'
+    ? t('invoices.list.folderOrganize', { n: batch.unfinished_item_count })
+    : t('invoices.list.folderOpen')
 }
 
 function batchStatusKind(batch: IntakeBatch): string {
@@ -638,10 +649,11 @@ function batchStatusKind(batch: IntakeBatch): string {
  * 由卡片标题负责（多文件的任务就以它命名）。
  */
 function batchCountLine(batch: IntakeBatch): string {
-  const total = `共 ${batch.item_count} 张`
   return batch.unfinished_item_count
-    ? `${total} · 还剩 ${batch.unfinished_item_count} 张没做完`
-    : `${total} · 都做完了`
+    ? t('invoices.list.folderTotalLeft', {
+      total: batch.item_count, left: batch.unfinished_item_count
+    })
+    : t('invoices.list.folderTotalDone', { total: batch.item_count })
 }
 
 /**
@@ -679,20 +691,27 @@ function goUndoBatch() {
 function deletedNotice(
   batch: IntakeBatch, result: Awaited<ReturnType<typeof deleteIntakeBatch>>
 ): string {
-  const head = `已删掉${batchLabel(batch) === '还没有文件' ? '这个上传任务' : `「${batchLabel(batch)}」`}`
-    + `：${result.removed_item_count} 张`
-    + (result.removed_file_count ? `、${result.removed_file_count} 份文件` : '')
-  if (!result.kept_items.length) return `${head}。`
+  const head = t('invoices.list.deleteBatchDoneHead', {
+    what: batchLabel(batch) === t('invoices.list.folderNoFiles')
+      ? t('invoices.list.deleteBatchDoneThis')
+      : t('invoices.list.deleteBatchDoneNamed', { label: batchLabel(batch) }),
+    items: result.removed_item_count
+  }) + (result.removed_file_count
+    ? t('invoices.list.deleteBatchDoneFiles', { n: result.removed_file_count }) : '')
+  if (!result.kept_items.length) return t('invoices.list.deleteBatchDoneEnd', { head })
   const invoiceIds = [...new Set(result.kept_items
     .map((item) => item.invoice_id)
     .filter((invoiceId): invoiceId is number => invoiceId !== null))]
   const one = result.kept_items.length === 1
   const named = invoiceIds.map(invoiceCardName).filter((text) => text !== '')
   const where = named.length
-    ? `就是${named.join('、')}${named.length === 1 ? '那张' : '那几张'}单据`
-    : `${one ? '它' : '它们'}已经各自成了一张单据`
-  return `${head}；还有 ${result.kept_items.length} 张已经开始填表，所以留了下来，`
-    + `${where}，要删请到${one ? '那张卡片' : '各自的卡片'}上删。`
+    ? t(named.length === 1 ? 'invoices.list.deleteBatchKeptNamed' : 'invoices.list.deleteBatchKeptNamedMany',
+      { named: named.join(t('invoices.card.proposedJoin')) })
+    : t(one ? 'invoices.list.deleteBatchKeptOne' : 'invoices.list.deleteBatchKeptMany')
+  return t('invoices.list.deleteBatchKeptTail', {
+    head, n: result.kept_items.length, where,
+    card: t(one ? 'invoices.list.deleteBatchKeptCardOne' : 'invoices.list.deleteBatchKeptCardMany')
+  })
 }
 
 /**
@@ -705,8 +724,8 @@ function deletedNotice(
 function invoiceCardName(invoiceId: number): string {
   const invoice = items.value.find((row) => row.id === invoiceId)
   if (!invoice) return ''
-  const name = invoice.source_name || '供应商待填'
-  return invoice.invoice_date ? `${name}（${invoice.invoice_date}）` : name
+  const name = invoice.source_name || t('invoices.list.vendorBlank')
+  return invoice.invoice_date ? t('invoices.list.keptLabelDated', { name, date: invoice.invoice_date }) : name
 }
 
 function askDeleteBatch(batch: IntakeBatch) {
@@ -860,9 +879,9 @@ const sourceQuery = ref('')
  * ⚠️ 张数印在每一行右边。不印的话，按张数排出来的顺序在人眼里就是没有理由的乱序。
  */
 const SOURCE_ORDERS = [
-  { key: 'name', label: '按名字' },
-  { key: 'count', label: '按张数' },
-] as const
+  { key: 'name', label: 'invoices.list.sourceOrderByName' },
+  { key: 'count', label: 'invoices.list.sourceOrderByCount' },
+] as const satisfies readonly { key: string; label: DictKey }[]
 type SourceOrder = typeof SOURCE_ORDERS[number]['key']
 const sourceOrder = ref<SourceOrder>('name')
 const sourceMatches = computed(() => {
@@ -996,9 +1015,9 @@ function groupAllPicked(key: string): boolean {
 
 /** 分段标题旁那个按钮上的字。 */
 function groupPickLabel(key: string): string {
-  if (groupBusy.value === key) return '正在选…'
-  if (groupAllPicked(key)) return '取消全选'
-  return '全选本月'
+  if (groupBusy.value === key) return t('invoices.list.exportPicking')
+  if (groupAllPicked(key)) return t('invoices.list.exportUnpickAll')
+  return t('invoices.list.exportPickMonth')
 }
 
 /**
@@ -1022,7 +1041,7 @@ async function toggleGroup(key: string) {
   let ids = groupIds.value[key]
   if (!ids) {
     const slice = months.value.find((month) => month.key === key)
-    if (!slice) { exportError.value = '这一段的位置读不到了，请点一下「刷新」再试。'; return }
+    if (!slice) { exportError.value = t('invoices.list.exportSliceLost'); return }
     groupBusy.value = key
     try {
       const found: number[] = []
@@ -1043,13 +1062,14 @@ async function toggleGroup(key: string) {
       return
     } finally { groupBusy.value = '' }
   }
-  if (!ids.length) { exportError.value = '这一段里没有可以导出的已完成单据。'; return }
+  if (!ids.length) { exportError.value = t('invoices.list.exportSliceEmpty'); return }
   const union = [...new Set([...selectedInvoiceIds.value, ...ids])]
   // ⚠️ 超了就**一张都不勾**，并把三个数字都说出来。勾一部分会让人以为选的是
   // 整个月，而下载出来的是半个月——这种错在账上最难发现。
   if (union.length > EXPORT_MAX) {
-    exportError.value = `这一段有 ${ids.length} 张，和已勾选的合起来 ${union.length} 张，`
-      + `超过一次最多 ${EXPORT_MAX} 张。请先下载这一批，或分两次选。`
+    exportError.value = t('invoices.list.exportSliceTooMany', {
+      n: ids.length, union: union.length, max: EXPORT_MAX
+    })
     return
   }
   selectedInvoiceIds.value = union
@@ -1088,16 +1108,17 @@ async function exportMonth(key: string) {
 
 /** 月份标题旁那个按钮上的字：张数知道就写出来。 */
 function exportMonthLabel(key: string): string {
-  if (groupBusy.value === key) return '正在选…'
+  if (groupBusy.value === key) return t('invoices.list.exportPicking')
   const count = groupCount(key)
-  return count === null ? '导出这个月' : `导出这个月（${count} 张）`
+  return count === null ? t('invoices.list.exportMonth')
+    : t('invoices.list.exportMonthWithCount', { n: count })
 }
 
 function toggleExport(invoice: Invoice) {
   if (!exportMode.value || invoice.status !== 'completed') return
   const ids = selectedInvoiceIds.value
   if (!ids.includes(invoice.id) && ids.length >= EXPORT_MAX) {
-    exportError.value = `一次最多选择 ${EXPORT_MAX} 张单据，请先下载这一批。`
+    exportError.value = t('invoices.list.exportTooMany', { max: EXPORT_MAX })
     return
   }
   selectedInvoiceIds.value = ids.includes(invoice.id)
@@ -1114,9 +1135,9 @@ function unpick(id: number) {
 
 /** 勾选清单里一行上的那句话：「2026-11-03 · $787.60」。 */
 function pickedMeta(row: RowStub): string {
-  const when = row.invoice_date || '日期待填'
-  const money = row.invoice_total === null ? '金额待填' : totalLabel(row)
-  return `${when} · ${money}`
+  const when = row.invoice_date || t('invoices.list.dateBlank')
+  const money = row.invoice_total === null ? t('invoices.list.amountBlank') : totalLabel(row)
+  return t('invoices.list.exportPickedMeta', { when, money })
 }
 
 function cancelExport() {
@@ -1136,7 +1157,7 @@ async function downloadSelected() {
     const response = await exportSelectedInvoices(exportFormat.value, selectedInvoiceIds.value)
     downloadAttachment(response, name)
     // 先把结果写下来，再退出勾选模式——否则屏幕上不会留下任何痕迹。
-    exportDone.value = `已导出 ${count} 张单据 · ${name}`
+    exportDone.value = t('invoices.list.exportDone', { n: count, name })
     cancelExport()
   } catch (error) {
     exportError.value = errorMessage(error)
@@ -1177,12 +1198,16 @@ async function removeInvoice(invoice: Invoice) {
   if (deletingId.value !== null) return
   // 按卡片上认得出的样子点名，不印 invoices.id（F04）。
   const name = invoice.source_name
-    ? `${invoice.source_name}${invoice.invoice_date ? `（${invoice.invoice_date}）` : ''}`
-    : (invoice.invoice_date ? `${invoice.invoice_date} 这张单据` : '这张单据')
+    ? (invoice.invoice_date
+      ? t('invoices.list.keptLabelDated', { name: invoice.source_name, date: invoice.invoice_date })
+      : invoice.source_name)
+    : (invoice.invoice_date
+      ? t('invoices.list.deleteInvoiceDated', { date: invoice.invoice_date })
+      : t('invoices.list.deleteInvoiceThis'))
   const confirmed = await new Promise<boolean>((resolve) => uni.showModal({
-    title: '删除这张单据',
-    content: `${name}会连同上传的原件一起删掉。同一个文件之后可以重新上传。`,
-    confirmText: '删除', cancelText: '取消',
+    title: t('invoices.list.deleteInvoiceTitle'),
+    content: t('invoices.list.deleteInvoiceText', { name }),
+    confirmText: t('invoices.list.deleteInvoiceConfirm'), cancelText: t('invoices.list.deleteInvoiceCancel'),
     confirmColor: '#9a3b2f',
     success: (result) => resolve(Boolean(result.confirm)), fail: () => resolve(false)
   }))
@@ -1190,9 +1215,9 @@ async function removeInvoice(invoice: Invoice) {
   const bookedIds = invoice.lines.filter((line) => line.status === 'confirmed').map((line) => line.id)
   if (bookedIds.length) {
     const confirmedBooked = await new Promise<boolean>((resolve) => uni.showModal({
-      title: '这张单据有已入库的行',
-      content: `这张单据有 ${bookedIds.length} 行已经入库。删掉之后，这些采购记录会作废，不再计入价格统计；原件也会一起删掉。`,
-      confirmText: '仍要删除', cancelText: '保留单据',
+      title: t('invoices.list.deleteBookedTitle'),
+      content: t('invoices.list.deleteBookedText', { n: bookedIds.length }),
+      confirmText: t('invoices.list.deleteBookedConfirm'), cancelText: t('invoices.list.deleteBookedCancel'),
       confirmColor: '#9a3b2f',
       success: (result) => resolve(Boolean(result.confirm)), fail: () => resolve(false)
     }))
@@ -1273,7 +1298,7 @@ defineExpose({ refresh: load, showCompleted })
     <view class="page-heading">
       <!-- 原来标题上头还有一行 12px 的英文「WORKSPACE / 单据库」：左边侧栏的高亮项
            已经说了人在哪儿，底下 30px 的大字又说了一遍，删掉（2026-12-14）。 -->
-      <view><text class="page-title" role="heading" aria-level="1">单据库</text><text class="muted">查看待处理与已完成的采购单据</text></view>
+      <view><text class="page-title" role="heading" aria-level="1">{{ t('invoices.list.title') }}</text><text class="muted">{{ t('invoices.list.caption') }}</text></view>
       <!-- U08：能拍照的设备上，「上传单据」拆成两个**并排**的按钮——大的「拍照」一下
            直达相机，「选择文件」还是今天那条路（系统选择器）。点哪个都是**一次**点击，
            都进同一个批次、同一张整理页；⚠️ 这不是恢复第 38 节撤掉的那个弹层。
@@ -1282,7 +1307,7 @@ defineExpose({ refresh: load, showCompleted })
       <!-- 连不上后端时整个上传入口暗下来，并在旁边写出原因：手机上没有悬停提示，
            不能只靠按钮变灰表达（DESIGN.md）。原来它在断线时照样最醒目，员工拍完
            照、选完文件才会撞上失败。 -->
-      <view class="heading-actions"><button class="ui-button secondary" :aria-expanded="importing" :disabled="offline" @click="toggleImport">{{ importing ? '收起表格' : '导入表格' }}</button><view v-if="cameraEntry" class="upload-pair"><button class="upload-primary" :disabled="offline" @click="emit('shoot')"><text class="upload-primary-title">＋ 拍照</text><text class="upload-primary-hint">保留本张，继续拍下一张</text></button><button class="ui-button secondary upload-files" :disabled="offline" @click="emit('upload')">选择文件</button></view><button v-else class="upload-primary" :disabled="offline" @click="emit('upload')"><text class="upload-primary-title">＋ 上传单据</text><text class="upload-primary-hint">拍照或选择文件</text></button><text v-if="offline" class="upload-blocked">连不上服务器，现在传不上去。</text></view>
+      <view class="heading-actions"><button class="ui-button secondary" :aria-expanded="importing" :disabled="offline" @click="toggleImport">{{ t(importing ? 'invoices.list.importToggleOpen' : 'invoices.list.importToggleClosed') }}</button><view v-if="cameraEntry" class="upload-pair"><button class="upload-primary" :disabled="offline" @click="emit('shoot')"><text class="upload-primary-title">{{ t('invoices.list.shootTitle') }}</text><text class="upload-primary-hint">{{ t('invoices.list.shootHint') }}</text></button><button class="ui-button secondary upload-files" :disabled="offline" @click="emit('upload')">{{ t('invoices.list.chooseFiles') }}</button></view><button v-else class="upload-primary" :disabled="offline" @click="emit('upload')"><text class="upload-primary-title">{{ t('invoices.list.uploadTitle') }}</text><text class="upload-primary-hint">{{ t('invoices.list.uploadHint') }}</text></button><text v-if="offline" class="upload-blocked">{{ t('invoices.list.uploadBlocked') }}</text></view>
     </view>
 
     <SpreadsheetImport v-if="importing" @created="uploaded" @open-existing="uploaded" @select-export="beginExport" @close="importing = false" />
@@ -1291,34 +1316,34 @@ defineExpose({ refresh: load, showCompleted })
     <SpreadsheetImport v-if="exportPicker" export-only @select-export="beginExport" @exported="exportDone = $event" @close="exportPicker = false" />
 
     <!-- 重取时不再把整页换掉，只在这儿说一声；卡片留在原地，人可以接着看。 -->
-    <text v-if="refreshing" class="refreshing-note" role="status" aria-live="polite">正在更新…</text>
+    <text v-if="refreshing" class="refreshing-note" role="status" aria-live="polite">{{ t('invoices.list.refreshing') }}</text>
 
-    <view class="tabs" aria-label="单据状态">
-      <button :class="{ active: selected === 'pending' }" :aria-current="selected === 'pending' ? 'page' : undefined" @click="selectTab('pending')">待处理</button>
-      <button :class="{ active: selected === 'completed' }" :aria-current="selected === 'completed' ? 'page' : undefined" @click="selectTab('completed')">已完成</button>
+    <view class="tabs" :aria-label="t('invoices.list.tablist')">
+      <button :class="{ active: selected === 'pending' }" :aria-current="selected === 'pending' ? 'page' : undefined" @click="selectTab('pending')">{{ t('invoices.list.tabPending') }}</button>
+      <button :class="{ active: selected === 'completed' }" :aria-current="selected === 'completed' ? 'page' : undefined" @click="selectTab('completed')">{{ t('invoices.list.tabCompleted') }}</button>
     </view>
 
     <!-- ⚠️ 这条栏是 sticky 的：已完成有 4000px 长，栏在页顶，而人要勾的六月那几张
          在页底——实测滚到 3461px 时栏顶在 −3184px，页面上既没有「已选几张」，也
          够不到「下载所选」。 -->
-    <view v-if="exportMode" class="export-bar" role="group" aria-label="采购清单导出">
-      <text>{{ selected === 'completed' ? '勾选下面要导出的已完成单据。' : '待处理单据不能勾选导出，请切到「已完成」。' }}已选 {{ selectedInvoiceIds.length }} 张，导出成 {{ exportFormat.toUpperCase() }}。</text>
-      <button class="ui-button" :disabled="selectedInvoiceIds.length === 0 || exporting" @click="downloadSelected">{{ exporting ? '正在下载…' : `下载所选（${selectedInvoiceIds.length}）` }}</button>
-      <button class="ui-button secondary" :disabled="exporting" @click="cancelExport">取消</button>
+    <view v-if="exportMode" class="export-bar" role="group" :aria-label="t('invoices.list.exportBar')">
+      <text>{{ t(selected === 'completed' ? 'invoices.list.exportHintCompleted' : 'invoices.list.exportHintPending') }} {{ t('invoices.list.exportChosen', { n: selectedInvoiceIds.length, format: exportFormat.toUpperCase() }) }}</text>
+      <button class="ui-button" :disabled="selectedInvoiceIds.length === 0 || exporting" @click="downloadSelected">{{ exporting ? t('invoices.list.exportDownloading') : t('invoices.list.exportDownload', { n: selectedInvoiceIds.length }) }}</button>
+      <button class="ui-button secondary" :disabled="exporting" @click="cancelExport">{{ t('invoices.list.exportCancel') }}</button>
       <text v-if="duplicateNotice" class="export-dupe" role="status" aria-live="polite">{{ duplicateNotice }}</text>
       <text v-if="exportError" class="card-error" role="alert">{{ exportError }}</text>
       <!-- F5：栏上原来只有一个数字。「全选本月」一下勾进来 6 张、翻两页再勾 3 张，
            然后呢？23 这个数字不说是哪 23 张，而其中多半根本不在眼前这一页上——
            想核对就只能退出勾选、一页页翻回去看哪些打了勾，退出那一下勾选还全没了。 -->
       <button v-if="selectedInvoiceIds.length" class="ui-button secondary small picked-toggle"
-        :aria-expanded="pickedOpen" @click="pickedOpen = !pickedOpen">{{ pickedOpen ? '收起这份清单' : `看看选了哪些（${selectedInvoiceIds.length}）` }}</button>
-      <view v-if="pickedOpen && pickedRows.length" class="picked-list" role="group" aria-label="这次要导出的单据">
+        :aria-expanded="pickedOpen" @click="pickedOpen = !pickedOpen">{{ pickedOpen ? t('invoices.list.exportPickedClose') : t('invoices.list.exportPickedOpen', { n: selectedInvoiceIds.length }) }}</button>
+      <view v-if="pickedOpen && pickedRows.length" class="picked-list" role="group" :aria-label="t('invoices.list.exportPickedList')">
         <view v-for="row in pickedRows" :key="`picked-${row.id}`" class="picked-row">
           <view class="picked-text">
-            <text class="picked-name">{{ row.source_name || '供应商待填' }}</text>
+            <text class="picked-name">{{ row.source_name || t('invoices.list.vendorBlank') }}</text>
             <text class="picked-meta">{{ pickedMeta(row) }}</text>
           </view>
-          <button class="card-link picked-drop" :aria-label="`从这次导出里去掉 ${row.source_name || '供应商待填'} ${pickedMeta(row)}`" @click="unpick(row.id)">去掉</button>
+          <button class="card-link picked-drop" :aria-label="t('invoices.list.exportPickedDropLabel', { name: row.source_name || t('invoices.list.vendorBlank'), meta: pickedMeta(row) })" @click="unpick(row.id)">{{ t('invoices.list.exportPickedDrop') }}</button>
         </view>
       </view>
     </view>
@@ -1334,14 +1359,14 @@ defineExpose({ refresh: load, showCompleted })
          再 `cancelExport`），所以两个都占 `top: 0` 不会打架。 -->
     <view v-if="exportDone" class="ui-card export-done" role="status" aria-live="polite">
       <text>{{ exportDone }}</text>
-      <button class="ui-button secondary small" @click="exportDone = ''">知道了</button>
+      <button class="ui-button secondary small" @click="exportDone = ''">{{ t('invoices.list.exportDoneClose') }}</button>
     </view>
 
     <!-- 已完成页签保留排序和日期筛选，导出入口也在这里。 -->
-    <view v-if="showFilters" class="list-toolbar" role="group" aria-label="单据筛选工具栏">
+    <view v-if="showFilters" class="list-toolbar" role="group" :aria-label="t('invoices.list.toolbar')">
       <view class="sort">
         <button class="sort-toggle" :aria-expanded="sortMenuOpen" @click="sortMenuOpen = !sortMenuOpen">
-          {{ SORT_LABEL[sortKey] }}<text class="caret" aria-hidden="true">▾</text>
+          {{ t(SORT_KEY_LABEL[sortKey]) }}<text class="caret" aria-hidden="true">▾</text>
         </button>
         <!-- ⚠️ 这里**不写 `role="menu"` / `menuitemradio`**（2026-12-19 第 8 次通查，
              用户拍板）。原来写了，而那张标签等于向用键盘的人承诺「上下方向键能在
@@ -1352,22 +1377,22 @@ defineExpose({ refresh: load, showCompleted })
              `button`、`tabindex="-1"` 会被改回 `0`，所以漫游焦点在这里做不出来，
              得换成原生元素）——Tab 按一下就到了的东西，不值一处特例代码。
              导出对话框里那三个版式选项早就是 `group` + `aria-pressed`，两处统一。 -->
-        <view v-if="sortMenuOpen" class="sort-menu" role="group" aria-label="单据排序方式">
+        <view v-if="sortMenuOpen" class="sort-menu" role="group" :aria-label="t('invoices.list.sortMenu')">
           <button v-for="key in SORT_KEYS" :key="key" class="sort-item"
             :aria-pressed="sortKey === key" @click="chooseSort(key)">
-            {{ SORT_LABEL[key] }}
+            {{ t(SORT_KEY_LABEL[key]) }}
           </button>
         </view>
       </view>
 
       <button class="chip" :class="{ active: rangeActive }" :aria-expanded="rangeOpen" @click="toggleRangePanel">
-        {{ rangeActive ? rangeText : '选定时间范围' }}
+        {{ rangeActive ? rangeText : t('invoices.list.rangePick') }}
       </button>
 
       <!-- 这一页从不说自己有多少张：`pageLabel` 只长在分页块里，而分页块
            `v-if="total > limit"`——恰好在一页装得下的时候，数字就没了。月底收口
            的人问的第一句话就是「是不是都在这儿了」。 -->
-      <text v-if="state === 'ready'" class="list-count" role="status" aria-live="polite">共 {{ total }} 张</text>
+      <text v-if="state === 'ready'" class="list-count" role="status" aria-live="polite">{{ t('invoices.list.countAll', { n: total }) }}</text>
 
       <!-- 导出入口（2026-12-16 拆出来的那一半）。导出模式里不再显示：人已经在里面了。 -->
       <!-- ⚠️ 一张已完成单据都没有时**不渲染这个按钮**（2026-12-17 补）。实测空库：
@@ -1375,22 +1400,22 @@ defineExpose({ refresh: load, showCompleted })
            是格式对话框 →「下一步」→ 一条没有东西可勾的导出栏。这和用户当天拍板的
            「挡住空导出」是同一条规则，只是换了个入口。筛到空时按钮要留着——那时空的是
            筛选结果，不是这个页签，空状态卡里自己有「看全部」。 -->
-      <button v-if="!exportMode && !(total === 0 && !rangeActive && !selectedSource)" class="ui-button toolbar-export" :disabled="offline" @click="openExportPicker">导出单据</button>
+      <button v-if="!exportMode && !(total === 0 && !rangeActive && !selectedSource)" class="ui-button toolbar-export" :disabled="offline" @click="openExportPicker">{{ t('invoices.list.exportOpen') }}</button>
     </view>
 
     <view v-if="showFilters && rangeOpen" class="range-panel">
-      <DateFieldInput :model-value="rangeFrom" label="开始" @update:model-value="rangeTyped('from', $event)" />
-      <text class="muted" aria-hidden="true">至</text>
-      <DateFieldInput :model-value="rangeTo" label="结束" @update:model-value="rangeTyped('to', $event)" />
-      <button class="ui-button secondary small" :disabled="!rangeFrom && !rangeTo" @click="clearRange">清除</button>
-      <text class="muted range-note">按单据上的采购日期筛，不是录入时间。留空一端表示那一端不限。</text>
+      <DateFieldInput :model-value="rangeFrom" :label="t('invoices.list.rangeFrom')" @update:model-value="rangeTyped('from', $event)" />
+      <text class="muted" aria-hidden="true">{{ t('invoices.list.rangeBetween') }}</text>
+      <DateFieldInput :model-value="rangeTo" :label="t('invoices.list.rangeTo')" @update:model-value="rangeTyped('to', $event)" />
+      <button class="ui-button secondary small" :disabled="!rangeFrom && !rangeTo" @click="clearRange">{{ t('invoices.list.rangeClear') }}</button>
+      <text class="muted range-note">{{ t('invoices.list.rangeNote') }}</text>
     </view>
 
-    <view v-if="showFilters && shown.tab === 'completed' && (sources.length || selectedSource)" class="source-filter" role="group" aria-label="按供应商筛选单据">
-      <text class="source-filter-title">供应商</text>
+    <view v-if="showFilters && shown.tab === 'completed' && (sources.length || selectedSource)" class="source-filter" role="group" :aria-label="t('invoices.list.sourceFilter')">
+      <text class="source-filter-title">{{ t('invoices.list.sourceTitle') }}</text>
       <!-- 20 家以内照旧全铺出来：这种数量扫一眼就找得到，多一层展开反而更慢。 -->
       <view v-if="!manySources" class="source-tags">
-        <button class="source-tag" :class="{ active: shown.source === '' }" :aria-pressed="shown.source === ''" @click="chooseSource('')">全部供应商</button>
+        <button class="source-tag" :class="{ active: shown.source === '' }" :aria-pressed="shown.source === ''" @click="chooseSource('')">{{ t('invoices.list.sourceAll') }}</button>
         <button v-for="source in sources" :key="source.key" class="source-tag"
           :class="{ active: shown.source === source.key }" :aria-pressed="shown.source === source.key"
           @click="chooseSource(source.key)">{{ source.name }}</button>
@@ -1402,35 +1427,35 @@ defineExpose({ refresh: load, showCompleted })
            （2026-12-17 用户拍板的新界面，见 `SOURCE_TAG_MAX`）。 -->
       <template v-else>
         <view class="source-tags">
-          <button class="source-tag" :class="{ active: shown.source === '' }" :aria-pressed="shown.source === ''" @click="chooseSource('')">全部供应商</button>
+          <button class="source-tag" :class="{ active: shown.source === '' }" :aria-pressed="shown.source === ''" @click="chooseSource('')">{{ t('invoices.list.sourceAll') }}</button>
           <!-- 正在筛哪一家，在收起状态下也要写在脸上——否则把面板一关，屏幕上就
                只剩一个没被选中的「全部供应商」，看起来像没在筛。 -->
           <button v-if="selectedSource" class="source-tag active" :aria-pressed="true"
-            :aria-label="`现在只看 ${selectedSourceName || '这家供应商'}，点开换一家`"
-            @click="toggleSourcePanel">现在只看：{{ selectedSourceName || '这家供应商' }}</button>
+            :aria-label="t('invoices.list.sourceOnlyNowLabel', { name: selectedSourceName || t('invoices.list.sourceThisOne') })"
+            @click="toggleSourcePanel">{{ t('invoices.list.sourceOnlyNow', { name: selectedSourceName || t('invoices.list.sourceThisOne') }) }}</button>
           <button class="ui-button secondary source-open" :aria-expanded="sourcePanelOpen"
-            @click="toggleSourcePanel">{{ sourcePanelOpen ? '收起供应商列表' : `挑一家供应商（共 ${sources.length} 家）` }}</button>
+            @click="toggleSourcePanel">{{ sourcePanelOpen ? t('invoices.list.sourcePanelClose') : t('invoices.list.sourcePanelOpen', { n: sources.length }) }}</button>
         </view>
         <view v-if="sourcePanelOpen" class="source-panel">
-          <input v-model="sourceQuery" class="ui-input source-search" aria-label="按名字找供应商" placeholder="输入名字里的几个字" />
+          <input v-model="sourceQuery" class="ui-input source-search" :aria-label="t('invoices.list.sourceSearchLabel')" :placeholder="t('invoices.list.sourceSearchPlaceholder')" />
           <view class="source-order">
-            <text class="muted source-found" role="status" aria-live="polite">{{ sourceMatches.length ? `这里有 ${sourceMatches.length} 家` : '没有名字里带这几个字的供应商。' }}</text>
+            <text class="muted source-found" role="status" aria-live="polite">{{ sourceMatches.length ? t('invoices.list.sourceFound', { n: sourceMatches.length }) : t('invoices.list.sourceNoneFound') }}</text>
             <!-- 两个并排的按钮，`aria-pressed` 说明哪一档在用。⚠️ 不写 `role="menu"`
                  那一套：和排序下拉同一个理由（第 8 次通查），这里本来就是两个按钮。 -->
-            <view v-if="sourceMatches.length" class="source-order-pick" role="group" aria-label="供应商排序方式">
+            <view v-if="sourceMatches.length" class="source-order-pick" role="group" :aria-label="t('invoices.list.sourceOrder')">
               <button v-for="option in SOURCE_ORDERS" :key="option.key" class="order-chip"
                 :class="{ active: sourceOrder === option.key }" :aria-pressed="sourceOrder === option.key"
-                @click="sourceOrder = option.key">{{ option.label }}</button>
+                @click="sourceOrder = option.key">{{ t(option.label) }}</button>
             </view>
           </view>
           <view class="source-panel-list">
             <button v-for="source in sourceMatches" :key="`panel-${source.key}`" class="source-row"
               :class="{ active: shown.source === source.key }"
               :aria-pressed="shown.source === source.key"
-              :aria-label="`${source.name}，${source.count} 张`"
+              :aria-label="t('invoices.list.sourceRowLabel', { name: source.name, n: source.count })"
               @click="pickSourceFromPanel(source.key)">
               <text class="source-row-name">{{ source.name }}</text>
-              <text class="source-row-count">{{ source.count }} 张</text>
+              <text class="source-row-count">{{ t('invoices.list.sourceRowCount', { n: source.count }) }}</text>
             </button>
           </view>
         </view>
@@ -1439,7 +1464,7 @@ defineExpose({ refresh: load, showCompleted })
 
     <view v-if="batchNotice" class="ui-card batch-notice" role="status" aria-live="polite">
       <text>{{ batchNotice }}</text>
-      <button class="ui-button secondary small" @click="batchNotice = ''">知道了</button>
+      <button class="ui-button secondary small" @click="batchNotice = ''">{{ t('invoices.list.folderNoticeClose') }}</button>
     </view>
 
     <!-- U10：没做完的上传任务是**文件夹卡片**，一次上传一张，与下面的单据并排在
@@ -1447,9 +1472,9 @@ defineExpose({ refresh: load, showCompleted })
          这一页只删整个任务——删一份文件去它的上传页，删一页去整理页。 -->
     <view v-if="state === 'ready' && selected === 'pending' && batches.length" class="intake-folders">
       <view class="folders-heading">
-        <text class="folders-title" role="heading" aria-level="2">还没整理完的上传任务 · {{ batchTotal }}</text>
+        <text class="folders-title" role="heading" aria-level="2">{{ t('invoices.list.foldersTitle', { n: batchTotal }) }}</text>
       </view>
-      <view class="icon-grid" aria-label="还没整理完的上传任务">
+      <view class="icon-grid" :aria-label="t('invoices.list.foldersTitle', { n: batchTotal })">
         <view v-for="batch in batches" :key="`batch-${batch.id}`" class="ui-card icon-card icon-folder" :data-batch-id="batch.id">
           <!-- ⚠️ 这里原来印着 `#{{ batch.id }}`，而且摆在单据卡放日期的那个大字位上。
                库里的编号不上卡片（F04 对 invoices.id 的规矩，批次同理），它只留在
@@ -1457,9 +1482,9 @@ defineExpose({ refresh: load, showCompleted })
           <view class="icon-heading">
             <text class="card-tag" :class="`folder-${batchStatusKind(batch)}`">{{ batchStatusLabel(batch) }}</text>
           </view>
-          <button class="icon-open" :aria-label="`打开上传任务 ${batchLabel(batch)}`" @click="emit('openBatch', batch.id)">
+          <button class="icon-open" :aria-label="t('invoices.list.folderOpenLabel', { name: batchLabel(batch) })" @click="emit('openBatch', batch.id)">
             <view class="document folder-face">
-              <view class="document-top"><text>上传任务</text></view>
+              <view class="document-top"><text>{{ t('invoices.list.folderKind') }}</text></view>
               <!-- 原件缩略图最多两张：这张卡要回答「这叠是哪一叠」。读不到就退回
                    原来那个数字样式，不在卡上多写一句解释。 -->
               <view v-if="previewsReady && batchPreviews[batch.id]?.length" class="document-window folder-window folder-sheet">
@@ -1469,7 +1494,7 @@ defineExpose({ refresh: load, showCompleted })
               </view>
               <view v-else class="document-window folder-window">
                 <text class="folder-count">{{ batch.item_count }}</text>
-                <text class="folder-count-unit">张单据</text>
+                <text class="folder-count-unit">{{ t('invoices.list.folderCountUnit') }}</text>
               </view>
             </view>
           </button>
@@ -1477,24 +1502,24 @@ defineExpose({ refresh: load, showCompleted })
             <text class="icon-title" :title="batchLabel(batch)">{{ batchLabel(batch) }}</text>
             <text class="icon-subtitle" :title="batchCountLine(batch)">{{ batchCountLine(batch) }}</text>
             <text v-for="file in failedFiles(batch)" :key="`failed-${file.id}`" class="card-error" role="alert">
-              {{ file.original_name }}：{{ file.error ? file.error.message : '处理失败' }}
+              {{ t('invoices.list.folderFileError', { name: file.original_name, message: file.error ? file.error.message : t('invoices.list.folderFileErrorFallback') }) }}
             </text>
             <!-- ⚠️ 这一批里有已经开始填表的项时，**按钮当场就换成「去撤回填表」**，
                  不再让人点开删除对话框才被拒绝（2026-12-06 第四轮反馈定的是「不给删、
                  只给一条去撤销的路」，这里只是把那条路提到点之前）。 -->
             <view class="icon-actions">
               <button class="card-primary" @click="emit('openBatch', batch.id)">{{ batchPrimaryLabel(batch) }}</button>
-              <button v-if="keptAhead(batch)" class="card-link" @click="emit('openOrganize', batch.id)">去撤回填表</button>
+              <button v-if="keptAhead(batch)" class="card-link" @click="emit('openOrganize', batch.id)">{{ t('invoices.list.folderGoUndo') }}</button>
               <!-- 「要扔的是一整个任务」那一层只在这里；一份文件在上传页，几页在整理页。 -->
-              <button v-else class="card-danger" @click="askDeleteBatch(batch)">删除整个任务</button>
+              <button v-else class="card-danger" @click="askDeleteBatch(batch)">{{ t('invoices.list.folderDelete') }}</button>
             </view>
-            <text v-if="keptAhead(batch)" class="card-hint">有 {{ keptAhead(batch) }} 张已经开始填表，整个任务删不掉。</text>
+            <text v-if="keptAhead(batch)" class="card-hint">{{ t('invoices.list.folderKeptHint', { n: keptAhead(batch) }) }}</text>
           </view>
         </view>
       </view>
       <view v-if="batches.length < batchTotal" class="folders-more">
         <button class="ui-button secondary small" :disabled="moreBusy" @click="loadMoreBatches">
-          {{ moreBusy ? '正在加载…' : `加载更多任务（共 ${batchTotal} 个）` }}
+          {{ moreBusy ? t('invoices.list.folderMoreBusy') : t('invoices.list.folderMore', { n: batchTotal }) }}
         </button>
         <text v-if="moreError" class="card-error" role="alert">{{ moreError }}</text>
       </view>
@@ -1503,7 +1528,7 @@ defineExpose({ refresh: load, showCompleted })
     <!-- 三种状态长得不一样：加载是骨架格子，失败是红框，空是虚线框。原来三者
          都是同一个虚线框加一行字，员工分不出「在转」「空的」还是「坏了」。 -->
     <view v-if="state === 'loading'" class="skeleton-grid" role="status" aria-live="polite" aria-busy="true">
-      <text class="skeleton-note">正在加载单据…</text>
+      <text class="skeleton-note">{{ t('invoices.list.skeletonNote') }}</text>
       <view class="icon-grid" aria-hidden="true">
         <view v-for="n in 3" :key="`sk-${n}`" class="ui-card icon-card skeleton-card"><view class="skeleton-face"></view><view class="skeleton-line"></view><view class="skeleton-line short"></view></view>
       </view>
@@ -1518,9 +1543,9 @@ defineExpose({ refresh: load, showCompleted })
 
          具体报错不再显示：这张卡只在读单据库失败时出现，那串话员工拿着没有用。 -->
     <view v-else-if="state === 'error'" class="state-card state-error" role="alert">
-      <text class="state-title">连接不上服务器，请检查网络</text>
-      <text class="muted state-text">已经填好的内容都已经保存好了。</text>
-      <button class="ui-button secondary" @click="load">重试</button>
+      <text class="state-title">{{ t('invoices.list.errorTitle') }}</text>
+      <text class="muted state-text">{{ t('invoices.list.errorText') }}</text>
+      <button class="ui-button secondary" @click="load">{{ t('invoices.list.errorRetry') }}</button>
     </view>
     <view v-else-if="items.length === 0 && (selected === 'completed' || !batches.length)" class="state-card" role="status">
       <!-- ⚠️ 这里原来是两段插值直接相连，拼出来是「2026年12月1日 起GRAND ADVANCE
@@ -1529,17 +1554,17 @@ defineExpose({ refresh: load, showCompleted })
       <text v-if="showFilters && (rangeActive || selectedSource)" class="state-title">{{ emptyFilterText }}</text>
       <!-- 空状态不再摆第二个绿色大按钮：右上角那个就是同一个动作（DESIGN.md
            「每个区域只放一个账本绿的主按钮」）。这里改成告诉第一次用的人这页是干嘛的。 -->
-      <text v-else class="state-title">{{ selected === 'pending' ? '这里还没有要处理的单据。' : '暂无已完成单据' }}</text>
-      <text v-if="selected === 'pending' && !(showFilters && rangeActive)" class="muted state-text">拍一张进货单的照片，系统先读一遍，读不准的地方会标出来让你核对。</text>
+      <text v-else class="state-title">{{ t(selected === 'pending' ? 'invoices.list.emptyPending' : 'invoices.list.emptyCompleted') }}</text>
+      <text v-if="selected === 'pending' && !(showFilters && rangeActive)" class="muted state-text">{{ t('invoices.list.emptyPendingHint') }}</text>
       <!-- 两个筛选都在生效时分开给退路；只有一个时还是一个「看全部」。 -->
       <view v-if="showFilters && rangeActive && selectedSource" class="state-actions">
-        <button class="ui-button secondary" @click="clearCompletedFilters('range')">清除时间范围</button>
-        <button class="ui-button secondary" @click="clearCompletedFilters('source')">看全部供应商</button>
+        <button class="ui-button secondary" @click="clearCompletedFilters('range')">{{ t('invoices.list.emptyClearRange') }}</button>
+        <button class="ui-button secondary" @click="clearCompletedFilters('source')">{{ t('invoices.list.emptyClearSource') }}</button>
       </view>
-      <button v-else-if="showFilters && (rangeActive || selectedSource)" class="ui-button secondary" @click="clearCompletedFilters()">看全部</button>
-      <text v-else-if="selected === 'completed'" class="muted">填完并入库的单据会显示在这里。</text>
+      <button v-else-if="showFilters && (rangeActive || selectedSource)" class="ui-button secondary" @click="clearCompletedFilters()">{{ t('invoices.list.emptyClearAll') }}</button>
+      <text v-else-if="selected === 'completed'" class="muted">{{ t('invoices.list.emptyCompletedHint') }}</text>
     </view>
-    <view v-else-if="items.length" class="month-layout" :class="{ 'has-month-rail': showMonthRail }" aria-label="单据">
+    <view v-else-if="items.length" class="month-layout" :class="{ 'has-month-rail': showMonthRail }" :aria-label="t('invoices.list.gridLabel')">
       <view class="month-stream">
       <!-- ⚠️ key 带上序号：分段的 key 是月份，口径和数据一旦错开就可能
            重复，而重复 key 会让 Vue 留下回收不掉的旧节点（见 `shown`）。根因已经
@@ -1553,11 +1578,15 @@ defineExpose({ refresh: load, showCompleted })
                而页签上没地方放第二个数（U05 的教训：两个数一旦并排就会对不上）。 -->
           <!-- 月份分组是「已完成」这条长页上唯一的分段，所以它要有标题语义：
                读屏软件按标题跳读时，跳的就是这几个月份（2026-12-19 第 8 次通查）。 -->
-          <text role="heading" aria-level="2">{{ showMonthGroups ? `${groupLabel(group.key)}${groupCount(group.key) === null ? '' : ` · ${groupCount(group.key)} 张`}` : `没填完的单据 · ${total}` }}</text>
+          <text role="heading" aria-level="2">{{ showMonthGroups
+            ? (groupCount(group.key) === null
+              ? groupLabel(group.key)
+              : t('invoices.list.groupWithCount', { label: groupLabel(group.key), n: groupCount(group.key) ?? 0 }))
+            : t('invoices.list.groupUnfinished', { n: total }) }}</text>
           <button v-if="exportMode && selected === 'completed'" class="ui-button secondary group-pick"
             :disabled="groupBusy !== '' || exporting || refreshing"
             :aria-pressed="groupAllPicked(group.key) ? 'true' : 'false'"
-            :aria-label="`${groupAllPicked(group.key) ? '取消全选' : '全选'} ${groupLabel(group.key)} 的全部已完成单据`"
+            :aria-label="t('invoices.list.exportPickGroupLabel', { action: t(groupAllPicked(group.key) ? 'invoices.list.exportPickGroupOff' : 'invoices.list.exportPickGroupOn'), label: groupLabel(group.key) })"
             @click="toggleGroup(group.key)">{{ groupPickLabel(group.key) }}</button>
           <!-- 浏览的时候这里是「导出这个月（6 张）」：月底要做的那件事，一下就进到
                「这个月全勾上」（2026-12-17 用户拍板）。取数复用「全选本月」那条路，
@@ -1565,22 +1594,22 @@ defineExpose({ refresh: load, showCompleted })
           <button v-else-if="showMonthGroups && selected === 'completed' && group.key !== 'undated'"
             class="ui-button secondary group-pick"
             :disabled="groupBusy !== '' || refreshing || offline"
-            :aria-label="`把 ${groupLabel(group.key)} 的已完成单据全部勾上，去导出`"
+            :aria-label="t('invoices.list.exportMonthLabel', { label: groupLabel(group.key) })"
             @click="exportMonth(group.key)">{{ exportMonthLabel(group.key) }}</button>
           <view aria-hidden="true"></view>
         </view>
-        <view class="icon-grid" aria-label="单据">
+        <view class="icon-grid" :aria-label="t('invoices.list.gridLabel')">
       <view v-for="invoice in group.items" :key="invoice.id" class="ui-card icon-card" :class="`icon-${invoiceIconKind(invoice)}`" :data-invoice-id="invoice.id">
         <view class="icon-heading">
           <!-- `role="checkbox"` 在这里是假的：uni-app 的 `<button>` 会把它改写成
                `role="button"`（实测），`aria-checked` 落在 button 上不成立。用
                `aria-pressed` 说渲染出来真实的那套语义。 -->
           <button v-if="exportMode" class="export-check"
-            :aria-label="invoice.status === 'completed' ? `导出${invoice.source_name || '单据'}` : '待处理单据不能导出'"
+            :aria-label="invoice.status === 'completed' ? t('invoices.list.exportBoxLabel', { name: invoice.source_name || t('invoices.list.exportBoxFallback') }) : t('invoices.list.exportBoxBlocked')"
             :aria-pressed="selectedInvoiceIds.includes(invoice.id)" :disabled="invoice.status !== 'completed'"
             @click="toggleExport(invoice)"><text class="export-box" aria-hidden="true">{{ selectedInvoiceIds.includes(invoice.id) ? '✓' : '' }}</text></button>
-          <text class="card-tag" :class="`tag-${statusKind[invoice.status]}`">{{ statusLabel[invoice.status] }}</text>
-          <text class="icon-date">{{ invoice.invoice_date || '日期待填' }}</text>
+          <text class="card-tag" :class="`tag-${statusKind[invoice.status]}`">{{ t(STATUS_KEY[invoice.status]) }}</text>
+          <text class="icon-date">{{ invoice.invoice_date || t('invoices.list.dateBlank') }}</text>
         </view>
         <!-- 缩略图不是一个 Tab 停留点：它和下面那个主按钮去的是同一个地方，而它
              没有名字、没有可点的样子，键盘走到这儿只会多停一下。
@@ -1592,9 +1621,9 @@ defineExpose({ refresh: load, showCompleted })
           <InvoiceIconPreview :invoice="invoice" />
         </view>
         <view class="icon-details">
-          <text class="icon-title" :title="invoice.source_name || '供应商待填'">{{ invoice.source_name || '供应商待填' }}</text>
-          <text v-if="invoice.invoice_total !== null" class="icon-subtitle" :title="`总金额 ${totalLabel(invoice)}`">总金额 {{ totalLabel(invoice) }}</text>
-          <text v-if="missingCurrency(invoice)" class="icon-review-note">币种待填</text>
+          <text class="icon-title" :title="invoice.source_name || t('invoices.list.vendorBlank')">{{ invoice.source_name || t('invoices.list.vendorBlank') }}</text>
+          <text v-if="invoice.invoice_total !== null" class="icon-subtitle" :title="t('invoices.list.totalAmountLabel', { amount: totalLabel(invoice) })">{{ t('invoices.list.totalAmount', { amount: totalLabel(invoice) }) }}</text>
+          <text v-if="missingCurrency(invoice)" class="icon-review-note">{{ t('invoices.list.currencyMissing') }}</text>
           <!-- 同一天、同一个金额的那几张，在卡片上也点一下——只写在导出栏里的话，
                人知道有重复却不知道是哪几张。
                ⚠️ **平时浏览也显示**（2026-12-17 用户拍板，推翻前一天我自己加的
@@ -1603,13 +1632,13 @@ defineExpose({ refresh: load, showCompleted })
                同一批素材**，真实店里同一家同一天开两张同额单据几乎不存在，所以这个
                标签在实际使用中是稀有事件，而重复录入发现得越早越好，不该等到月底
                导出那一刻才说。 -->
-          <text v-if="looksDuplicated(invoice)" class="icon-review-note">可能重复</text>
-          <text v-if="invoice.reconciliation.pending_count" class="icon-review-note">待核对 {{ invoice.reconciliation.pending_count }}</text>
+          <text v-if="looksDuplicated(invoice)" class="icon-review-note">{{ t('invoices.list.maybeDuplicate') }}</text>
+          <text v-if="invoice.reconciliation.pending_count" class="icon-review-note">{{ t('invoices.list.pendingCheck', { n: invoice.reconciliation.pending_count }) }}</text>
           <view v-if="renamingId === invoice.id" class="icon-rename">
-            <input v-model="renameText" class="ui-input" aria-label="单据的供应商名称" placeholder="输入单据名称" maxlength="120" @confirm="saveRename(invoice.id)" />
-            <button class="ui-button" :disabled="renamingBusy" @click="saveRename(invoice.id)">保存</button>
-            <button class="ui-button secondary" :disabled="renamingBusy" @click="renamingId = null">取消</button>
-            <text v-if="invoice.status === 'completed'" class="muted rename-note">已入库的采购记录不会跟着改名。</text>
+            <input v-model="renameText" class="ui-input" :aria-label="t('invoices.list.renameInputLabel')" :placeholder="t('invoices.list.renameInputPlaceholder')" maxlength="120" @confirm="saveRename(invoice.id)" />
+            <button class="ui-button" :disabled="renamingBusy" @click="saveRename(invoice.id)">{{ t('invoices.list.renameSave') }}</button>
+            <button class="ui-button secondary" :disabled="renamingBusy" @click="renamingId = null">{{ t('invoices.list.renameCancel') }}</button>
+            <text v-if="invoice.status === 'completed'" class="muted rename-note">{{ t('invoices.list.renameNote') }}</text>
             <text v-if="renameError" class="card-error" role="alert">{{ renameError }}</text>
           </view>
           <!-- ⚠️ 一张卡只有一个绿色主按钮（DESIGN.md），而且它说清了点下去要干嘛。
@@ -1630,10 +1659,10 @@ defineExpose({ refresh: load, showCompleted })
           <view v-else class="icon-actions">
             <!-- 缩略图退出 Tab 顺序之后，这个按钮就是这张卡唯一的落点，所以它要
                  自己说清是哪一张单据。 -->
-            <button class="card-primary" :aria-label="`${primaryLabel(invoice)}：${invoice.source_name || '供应商待填'}${invoice.invoice_date ? ` ${invoice.invoice_date}` : ''}`" @click="emit('open', invoice.id)">{{ primaryLabel(invoice) }}</button>
+            <button class="card-primary" :aria-label="t('invoices.list.primaryLabel', { action: primaryLabel(invoice), name: invoice.source_name || t('invoices.list.vendorBlank'), date: invoice.invoice_date ? ` ${invoice.invoice_date}` : '' })" @click="emit('open', invoice.id)">{{ primaryLabel(invoice) }}</button>
             <view v-if="invoice.status !== 'completed'" class="card-minor">
-              <button class="card-link" :aria-label="`重命名：${invoice.source_name || '供应商待填'}`" @click="startRename(invoice)">重命名</button>
-              <button class="card-danger" :aria-label="`删除：${invoice.source_name || '供应商待填'}`" :disabled="deletingId === invoice.id" @click="removeInvoice(invoice)">{{ deletingId === invoice.id ? '删除中…' : '删除' }}</button>
+              <button class="card-link" :aria-label="t('invoices.list.renameLabel', { name: invoice.source_name || t('invoices.list.vendorBlank') })" @click="startRename(invoice)">{{ t('invoices.list.rename') }}</button>
+              <button class="card-danger" :aria-label="t('invoices.list.deleteLabel', { name: invoice.source_name || t('invoices.list.vendorBlank') })" :disabled="deletingId === invoice.id" @click="removeInvoice(invoice)">{{ t(deletingId === invoice.id ? 'invoices.list.deleting' : 'invoices.list.delete') }}</button>
             </view>
           </view>
           <text v-if="deleteError[invoice.id]" class="card-error" role="alert">{{ deleteError[invoice.id] }}</text>
@@ -1642,7 +1671,7 @@ defineExpose({ refresh: load, showCompleted })
         </view>
       </view>
       </view>
-      <view v-if="showMonthRail" class="month-rail" role="navigation" aria-label="月份时间轴">
+      <view v-if="showMonthRail" class="month-rail" role="navigation" :aria-label="t('invoices.list.railLabel')">
         <!-- 一次只摊开一年，别的年份各收成一行（见 `railRows`）。收起来的那一行
              用虚线刻度和「▾」区分，否则「2026 年」看着就像「2026 年 1 月」被截断了。 -->
         <button v-for="row in railRows" :key="row.id" class="month-tick"
@@ -1657,7 +1686,7 @@ defineExpose({ refresh: load, showCompleted })
          下一页」，而且这个数只数单据，和上面文件夹卡里的张数不是一回事）。 -->
     <view v-if="state === 'ready' && total > limit" class="pagination">
       <text>{{ pageLabel }}</text>
-      <view class="page-actions"><button class="ui-button secondary" :disabled="offset === 0" @click="changePage(-1)">上一页</button><button class="ui-button secondary" :disabled="offset + items.length >= total" @click="changePage(1)">下一页</button></view>
+      <view class="page-actions"><button class="ui-button secondary" :disabled="offset === 0" @click="changePage(-1)">{{ t('invoices.list.prevPage') }}</button><button class="ui-button secondary" :disabled="offset + items.length >= total" @click="changePage(1)">{{ t('invoices.list.nextPage') }}</button></view>
     </view>
 
     <!-- 删除不可撤销，所以它问一次；⚠️ 有在填的流程时这里**不给删**，只给一条
@@ -1665,20 +1694,20 @@ defineExpose({ refresh: load, showCompleted })
          走到这个对话框的只剩真能删的情况，但服务端仍可能在这中间变卦，所以拒绝
          那一支保留着。 -->
     <view v-if="deleteAsk" class="overlay" @click.self="closeDeleteBatch">
-      <view class="ui-card sheet" role="dialog" aria-modal="true" aria-label="删除这个上传任务">
-        <text class="sheet-title">删除这个上传任务？</text>
-        <text class="muted">{{ batchLabel(deleteAsk) }} · 共 {{ deleteAsk.item_count }} 张</text>
-        <text class="sheet-text">这个任务里已经传上来的文件和纸都会删掉，删了找不回来。</text>
+      <view class="ui-card sheet" role="dialog" aria-modal="true" :aria-label="t('invoices.list.deleteBatchTitle')">
+        <text class="sheet-title">{{ t('invoices.list.deleteBatchTitle') }}</text>
+        <text class="muted">{{ t('invoices.list.deleteBatchMeta', { label: batchLabel(deleteAsk), n: deleteAsk.item_count }) }}</text>
+        <text class="sheet-text">{{ t('invoices.list.deleteBatchText') }}</text>
         <text v-if="keptAhead(deleteAsk)" class="sheet-text">
-          其中有 {{ keptAhead(deleteAsk) }} 张已经开始填表，所以整个任务删不掉。先去把这几张的填表撤回，再回来删。
+          {{ t('invoices.list.deleteBatchKept', { n: keptAhead(deleteAsk) }) }}
         </text>
         <text v-if="batchDeleteError" class="conflict-text" role="alert">{{ batchDeleteError }}</text>
         <!-- 取消排在前面：从左往右看过去，第一个落在眼里的不该是那个不可恢复的。 -->
         <view class="sheet-actions">
-          <button class="ui-button secondary" :disabled="batchDeleting" @click="closeDeleteBatch">取消</button>
-          <button v-if="keptAhead(deleteAsk)" class="ui-button" @click="goUndoBatch">去撤回填表</button>
+          <button class="ui-button secondary" :disabled="batchDeleting" @click="closeDeleteBatch">{{ t('invoices.list.deleteBatchCancel') }}</button>
+          <button v-if="keptAhead(deleteAsk)" class="ui-button" @click="goUndoBatch">{{ t('invoices.list.deleteBatchGoUndo') }}</button>
           <button v-else class="ui-button danger" :disabled="batchDeleting" @click="confirmDeleteBatch">
-            {{ batchDeleting ? '正在删除…' : '确认删除' }}
+            {{ t(batchDeleting ? 'invoices.list.deleteBatchBusy' : 'invoices.list.deleteBatchConfirm') }}
           </button>
         </view>
       </view>

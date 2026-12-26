@@ -20,6 +20,7 @@ import {
   alreadyThere, bucketKey, isHandedOff, isIsoDate, knownSourceOf, onlyConfirms, sameSource,
   zoneAction, zoneLabel, zoneTarget, type BoardTarget, type DropZone
 } from '../intakeBoard'
+import { t } from '../../../shared/i18n'
 import type { UseBoard } from './useBoard'
 
 export const PENDING_ZONE: DropZone = { kind: 'pending' }
@@ -62,7 +63,7 @@ export function useBoardMoves(board: UseBoard) {
   async function dispatchMove(zone: DropZone, items: IntakeItem[], reuseKey?: string, confirmed = false) {
     if (!batch.value || moving.value) return
     if (!canMove.value) {
-      conflict.value = '这个上传任务已经完成或作废，不能再移动内容。'
+      conflict.value = t('invoices.organizer.moveClosed')
       return
     }
     // Already in a draft: say why instead of letting the server refuse the batch.
@@ -70,13 +71,13 @@ export function useBoardMoves(board: UseBoard) {
     const movable = items.filter((item) => !isHandedOff(item))
     if (!movable.length) {
       conflict.value = locked.length === 1
-        ? '这一项正在填表，整理页不能移动它；可在填表页修改日期或供应商，或用「撤回填表」退回。'
-        : `选中的 ${locked.length} 项都在填表中，整理页不能移动它们；可在填表页修改日期或供应商，或先「撤回填表」。`
+        ? t('invoices.organizer.moveLockedOne')
+        : t('invoices.organizer.moveLockedMany', { n: locked.length })
       return
     }
     const pending = movable.filter((item) => !alreadyThere(item, zone))
     if (!pending.length) {
-      notice.value = `选中的内容已经在 ${zoneLabel(zone)}，这一步没有改动任何内容。`
+      notice.value = t('invoices.organizer.moveNoChange', { zone: zoneLabel(zone) })
       return
     }
     const action = zoneAction(zone)
@@ -106,16 +107,17 @@ export function useBoardMoves(board: UseBoard) {
       })
       const moved = new Set(result.items.map((item) => item.id))
       selection.value = selection.value.filter((item) => !moved.has(item.id))
-      const skipped = locked.length ? `，另有 ${locked.length} 项在填表中没有移动` : ''
+      const skipped = locked.length ? t('invoices.organizer.moveSkipped', { n: locked.length }) : ''
       // 卡片本来就摆在目标那一组、这一下只是把系统建议确认下来时，不要说「已移到」
       // ——屏幕上一步没动，这么写就是在说谎（2026-12-15 用户反馈，见 `onlyConfirms`）。
-      const confirmedField = action === 'date' ? '日期' : action === 'source' ? '供应商' : '日期和供应商'
+      const confirmedField = t(action === 'date' ? 'invoices.organizer.fieldDate'
+        : action === 'source' ? 'invoices.organizer.fieldSource' : 'invoices.organizer.fieldBoth')
       const movedNothing = pending.every((item) => onlyConfirms(item, zone))
       lastMove.value = {
         id: result.move_id,
         text: movedNothing
-          ? `已确认 ${result.items.length} 项的${confirmedField}，位置没有变${skipped}`
-          : `已把 ${result.items.length} 项移到 ${zoneLabel(zone)}${skipped}`
+          ? t('invoices.organizer.moveConfirmed', { n: result.items.length, field: confirmedField, skipped })
+          : t('invoices.organizer.moveDone', { n: result.items.length, zone: zoneLabel(zone), skipped })
       }
       failed.value = null
       conflict.value = ''
@@ -125,7 +127,7 @@ export function useBoardMoves(board: UseBoard) {
     } catch (reason) {
       if (reason instanceof ApiError && reason.status === 409) {
         // The server rolled the whole move back, so nothing moved by halves.
-        conflict.value = `${reason.message}（没有内容被改动）`
+        conflict.value = t('invoices.organizer.moveConflict', { message: reason.message })
         failed.value = null
         await refresh()
       } else {
@@ -165,7 +167,7 @@ export function useBoardMoves(board: UseBoard) {
       await undoIntakeMove(batch.value.id, move.id)
       lastMove.value = null
       conflict.value = ''
-      notice.value = '已撤销上一步移动。'
+      notice.value = t('invoices.organizer.undone')
       await refresh()
     } catch (reason) {
       if (reason instanceof ApiError && reason.status === 409) conflict.value = reason.message
@@ -185,7 +187,7 @@ export function useBoardMoves(board: UseBoard) {
   }
 
   function confirmSuggestedDate(item: IntakeItem, date: string) {
-    if (!isIsoDate(date)) { error.value = '日期建议无效，请在「移到…」里填写日期。'; return }
+    if (!isIsoDate(date)) { error.value = t('invoices.organizer.badSuggestedDate'); return }
     const zone: DropZone = item.decided_source_name
       ? { kind: 'group', purchaseDate: date, sourceName: item.decided_source_name }
       : { kind: 'date', purchaseDate: date }
@@ -195,13 +197,13 @@ export function useBoardMoves(board: UseBoard) {
   async function openGroupEdit(kind: 'date' | 'source', targets: BoardTarget[], value: string, count: number) {
     const current = batch.value
     if (!current || !canMove.value || loadingGroupEdit.value) return
-    if (count > 200) { error.value = '这一组超过 200 项，请勾选一部分卡片，用「移到…」分批修改。'; return }
+    if (count > 200) { error.value = t('invoices.organizer.groupTooBigPick'); return }
     loadingGroupEdit.value = true
     try {
       const pages = await Promise.all(targets.map((target) => getIntakeGroupItems(current.id, target, 200)))
-      if (pages.some((page) => page.total > 200)) { error.value = '这一组超过 200 项，请分批修改。'; return }
+      if (pages.some((page) => page.total > 200)) { error.value = t('invoices.organizer.groupTooBig'); return }
       const items = pages.flatMap((page) => page.items)
-      if (!items.length) { error.value = '组内没有可修改的内容，请刷新。'; return }
+      if (!items.length) { error.value = t('invoices.organizer.groupEmpty'); return }
       groupEdit.value = { kind, items, value }
       error.value = ''
     } catch (reason) { error.value = errorMessage(reason) }
@@ -212,8 +214,8 @@ export function useBoardMoves(board: UseBoard) {
     const edit = groupEdit.value
     if (!edit) return
     const value = edit.value.trim()
-    if (edit.kind === 'date' && !isIsoDate(value)) { error.value = '请填写合法的 YYYY-MM-DD 日期。'; return }
-    if (edit.kind === 'source' && !value) { error.value = '请填写供应商名称。'; return }
+    if (edit.kind === 'date' && !isIsoDate(value)) { error.value = t('invoices.organizer.badIsoDate'); return }
+    if (edit.kind === 'source' && !value) { error.value = t('invoices.organizer.needSourceName'); return }
     groupEdit.value = null
     const zone: DropZone = edit.kind === 'date'
       ? { kind: 'date', purchaseDate: value } : { kind: 'source', sourceName: value }

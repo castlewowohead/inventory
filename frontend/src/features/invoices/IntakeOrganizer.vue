@@ -60,6 +60,7 @@ import {
   bucketKey, cardLocation, dropKey, fullDateLabel, handoffProblem, isHandedOff, isIsoDate,
   monthDayLabel, parseDropKey, recognitionNote, sameSource, suggestionsOf, type DropZone
 } from './intakeBoard'
+import { t } from '../../shared/i18n'
 
 /**
  * `autoRecognize` 是上传页「开始/继续填表」按下的那一次：每按一次加一，整理页一打开
@@ -198,10 +199,10 @@ const archiveItem = (item: IntakeItem, archive: boolean) =>
  * 单张不看别处的勾选：它要的只是这张卡片**当前所在的组**已经有日期和供应商。
  */
 function startProblem(item: IntakeItem, purchaseDate: string | null, sourceName: string | null): string {
-  if (!canMove.value) return '这个上传任务已经结束，不能再开始填表。'
-  if (purchaseDate === null && sourceName === null) return '先确认采购日期和供应商，再开始填表。'
-  if (purchaseDate === null) return '先确认采购日期，再开始填表。'
-  if (sourceName === null) return '先确认供应商，再开始填表。'
+  if (!canMove.value) return t('invoices.organizer.startBlockedClosed')
+  if (purchaseDate === null && sourceName === null) return t('invoices.organizer.startBlockedBoth')
+  if (purchaseDate === null) return t('invoices.organizer.startBlockedDate')
+  if (sourceName === null) return t('invoices.organizer.startBlockedSource')
   return handoffProblem([item], true)
 }
 
@@ -224,8 +225,8 @@ async function startOne(item: IntakeItem, purchaseDate: string | null, sourceNam
     lastMove.value = null
     selection.value = selection.value.filter((picked) => picked.id !== item.id)
     notice.value = result.created
-      ? '已准备好这一张的填表草稿。'
-      : '这些内容已有填表草稿，没有重复建单。'
+      ? t('invoices.organizer.draftReadyOne')
+      : t('invoices.organizer.draftReadyMany')
     await refresh()
     // 一张卡片对一张单据；拿不到 id 就留在整理页，别把人送去空页。
     if (result.invoice_ids.length) emit('review', result.invoice_ids[0])
@@ -251,7 +252,7 @@ async function startOne(item: IntakeItem, purchaseDate: string | null, sourceNam
 function resumeForm(item: IntakeItem) {
   closeCardMenu()
   if (item.review_invoice_id === null) {
-    conflict.value = '这一项的填表草稿找不到了，请刷新整理页。'
+    conflict.value = t('invoices.organizer.draftMissing')
     return
   }
   emit('review', item.review_invoice_id)
@@ -263,8 +264,8 @@ function askWithdraw(items: IntakeItem[]) {
   const editing = items.filter((item) => isHandedOff(item) && item.review_status !== 'completed')
   if (!editing.length) {
     conflict.value = items.some(isHandedOff)
-      ? '选中的内容已经完成入库；要改它，请在单据里撤销确认或修改日期、供应商。'
-      : '选中的内容都还没开始填表，不需要撤回。'
+      ? t('invoices.organizer.withdrawNothingDone')
+      : t('invoices.organizer.withdrawNothing')
     return
   }
   withdrawResult.value = null
@@ -289,7 +290,9 @@ async function confirmWithdraw() {
     conflict.value = ''
     error.value = ''
     // The server withdraws whole drafts, so this count can exceed the selection.
-    const done = `已撤回 ${result.item_ids.length} 项的填表草稿，填过的 ${result.cleared_lines} 行已清空；日期和供应商保留。`
+    const done = t('invoices.organizer.withdrawDone', {
+      n: result.item_ids.length, lines: result.cleared_lines
+    })
     withdrawResult.value = { ok: true, text: done }
     notice.value = done
     await refresh()
@@ -345,10 +348,10 @@ async function confirmDeleteSelected() {
     lastMove.value = null
     conflict.value = ''
     deleteSelectedAsk.value = null
-    notice.value = `已删 ${result.item_ids.length} 项`
+    notice.value = t('invoices.organizer.deleteManyDone', { n: result.item_ids.length })
       + (result.removed_file_count
-        ? `；其中 ${result.removed_file_count} 份文件一项不剩，已从这一批撤下，重新上传会当作全新的一份。`
-        : '。')
+        ? t('invoices.organizer.deleteManyDoneFiles', { n: result.removed_file_count })
+        : t('invoices.organizer.deleteManyDoneEnd'))
     await refresh()
   } catch (reason) {
     deleteSelectedError.value = reason instanceof ApiError
@@ -371,7 +374,7 @@ async function confirmDeleteSelected() {
 function askRefill(item: IntakeItem) {
   closeCardMenu()
   if (item.review_status !== 'completed') {
-    conflict.value = '这一项还没有完成，要重来请用「撤回填表」。'
+    conflict.value = t('invoices.organizer.refillNotDone')
     return
   }
   refillError.value = ''
@@ -473,12 +476,12 @@ function panelSource(): string | null {
 const panelProblem = computed(() => {
   const open = panel.value
   if (!open) return ''
-  if (open.dateMode === 'pick' && !open.date) return '先选一个日期，或改用「其它日期」填写。'
-  if (!panelDate()) return '日期请按 2026-11-08 这样填写，并且确实存在。'
+  if (open.dateMode === 'pick' && !open.date) return t('invoices.organizer.panelNeedDate')
+  if (!panelDate()) return t('invoices.organizer.panelBadDate')
   if (open.step === 'date') return ''
-  if (open.sourceMode === null) return '请选择供应商，或选择「供应商待填」。'
-  if (open.sourceMode === 'new' && !open.typedSource.trim()) return '填写供应商名称，或选择「供应商待填」。'
-  if (open.sourceMode === 'pick' && !open.source) return '先选一个供应商。'
+  if (open.sourceMode === null) return t('invoices.organizer.panelNeedSource')
+  if (open.sourceMode === 'new' && !open.typedSource.trim()) return t('invoices.organizer.panelNeedSourceName')
+  if (open.sourceMode === 'pick' && !open.source) return t('invoices.organizer.panelPickOneSource')
   return ''
 })
 
@@ -759,67 +762,71 @@ onUnmounted(() => {
            （`?view=organize&batch=2`）、接口和日志里——同第 13 节 ① 删掉「单据 #27」
            的那条理由。`data-batch-id` 留在元素上，浏览器实跑仍认得出是哪一批。 -->
       <view class="title-row" :data-batch-id="batch ? batch.id : undefined">
-        <text class="title" role="heading" aria-level="1">按日期和供应商整理</text>
+        <text class="title" role="heading" aria-level="1">{{ t('invoices.organizer.title') }}</text>
       </view>
-      <text class="muted">核对日期和供应商后，逐张开始填表；虚线标签是尚未确认的系统建议。</text>
+      <text class="muted">{{ t('invoices.organizer.lede') }}</text>
       <view class="actions">
-        <button class="ui-button secondary" @click="emit('upload')">返回上传</button>
-        <button v-if="batch" class="ui-button secondary" :disabled="loading || moving" @click="refresh(true)">刷新</button>
+        <button class="ui-button secondary" @click="emit('upload')">{{ t('invoices.organizer.backToUpload') }}</button>
+        <button v-if="batch" class="ui-button secondary" :disabled="loading || moving" @click="refresh(true)">{{ t('invoices.organizer.refresh') }}</button>
         <!-- 没有失败项时这个按钮什么也做不了，所以干脆不出现（第 18 节 ①）。 -->
         <button v-if="failedCount > 0" class="ui-button secondary" :disabled="!batch || recognizing || processing"
-          @click="recognize(true)">重试识别失败项（{{ failedCount }}）</button>
+          @click="recognize(true)">{{ t('invoices.organizer.retryFailed', { n: failedCount }) }}</button>
         <!-- 点了「先不补了」之后，补填队列从这里回来（没有队列时不出现，同第 18 节 ①）。 -->
         <button v-if="fixQueue.length && !fixOpen" class="ui-button secondary" :disabled="!canMove"
-          @click="openFix">补填读不出的日期/供应商（{{ fixQueue.length }}）</button>
+          @click="openFix">{{ t('invoices.organizer.openFix', { n: fixQueue.length }) }}</button>
       </view>
       <text v-if="batch" class="muted counts">
-        待整理 {{ board.pendingCount }} 项 · 右侧分组 {{ groupedTotal }} 项<text
-          v-if="suggestedTotal">（其中 {{ suggestedTotal }} 项还是系统建议，没人确认过）</text><text
-          v-if="archived.length"> · 不是进货单 {{ archived.length }} 项</text>
+        {{ t('invoices.organizer.counts', { pending: board.pendingCount, grouped: groupedTotal }) }}<text
+          v-if="suggestedTotal">{{ t('invoices.organizer.countsSuggested', { n: suggestedTotal }) }}</text><text
+          v-if="archived.length">{{ t('invoices.organizer.countsArchived', { n: archived.length }) }}</text>
       </text>
-      <text v-if="batch && !canMove" class="warn-text">这个上传任务已经结束，只能查看，不能再移动内容。</text>
+      <text v-if="batch && !canMove" class="warn-text">{{ t('invoices.organizer.readOnly') }}</text>
       <text v-if="failedCountError && !error" class="warn-text" role="alert">{{ failedCountError }}</text>
       <!-- 后台还在读时，这一行是唯一的说法：人已经可以动手了，所以它要说「可以照常
            干活」，而不是「请等待」（2026-12-02 反馈）。 -->
       <text v-if="recognizing" class="muted" role="status">
-        正在后台继续识别（已读取 {{ recognizedCount }} 项）：可以照常整理和填表，读好的页会自己补到右边；刷新不会启动识别。
+        {{ t('invoices.organizer.backgroundRecognizing', { n: recognizedCount }) }}
       </text>
     </view>
 
     <view v-if="unsettledFiles.length" class="ui-card notice">
-      <text class="notice-title">有文件还没处理完</text>
+      <text class="notice-title">{{ t('invoices.organizer.pendingFilesTitle') }}</text>
       <text v-for="file in unsettledFiles" :key="file.id" class="muted">
-        {{ file.original_name }} · {{ file.status === 'pending' ? '等待切页' : '处理失败' }}{{ file.error ? ` · ${file.error.message}` : '' }}
+        {{ t('invoices.organizer.pendingFileRow', {
+          name: file.original_name,
+          state: t(file.status === 'pending' ? 'invoices.organizer.pendingFileWaiting' : 'invoices.organizer.pendingFileFailed'),
+          detail: file.error ? ` · ${file.error.message}` : ''
+        }) }}
       </text>
-      <button class="ui-button secondary" :disabled="processing" @click="process">重试文件处理</button>
+      <button class="ui-button secondary" :disabled="processing" @click="process">{{ t('invoices.organizer.retryProcess') }}</button>
     </view>
 
     <view v-if="lastMove" class="ui-card notice undo" role="status">
       <text>{{ lastMove.text }}</text>
-      <button class="ui-button secondary" :disabled="moving" @click="undoLast">撤销这一步</button>
+      <button class="ui-button secondary" :disabled="moving" @click="undoLast">{{ t('invoices.organizer.undoLast') }}</button>
     </view>
     <button v-if="narrow && batch && !stickerOpen" class="ui-card collapsed-sticker" :aria-expanded="false" @click="setStickerOpen(true)">
-      展开待整理（{{ board.pendingCount }}）
+      {{ t('invoices.organizer.expandPending', { n: board.pendingCount }) }}
     </button>
     <view v-if="conflict" class="ui-card notice conflict" role="alert">
       <text class="conflict-text">{{ conflict }}</text>
-      <text class="muted">页面已经刷新成最新的样子，请确认后再移动。</text>
+      <text class="muted">{{ t('invoices.organizer.refreshedNote') }}</text>
     </view>
     <view v-if="error && batch" class="ui-card notice conflict" role="alert">
       <text class="conflict-text">{{ error }}</text>
-      <button v-if="failed" class="ui-button secondary" :disabled="moving" @click="retryFailedMove">重试这一步</button>
+      <button v-if="failed" class="ui-button secondary" :disabled="moving" @click="retryFailedMove">{{ t('invoices.organizer.retryMove') }}</button>
     </view>
     <view v-if="archiveError && !archived.length && !error" class="ui-card notice conflict" role="alert">{{ archiveError }}</view>
     <text v-if="notice" class="muted notice-line" role="status">{{ notice }}</text>
 
-      <text v-if="loading" class="muted" role="status">正在读取上传任务…</text>
+      <text v-if="loading" class="muted" role="status">{{ t('invoices.organizer.loading') }}</text>
     <view v-else-if="!batch && error" class="ui-card empty" role="alert">
       <text>{{ error }}</text>
-      <button class="ui-button" @click="boot">重试读取</button>
+      <button class="ui-button" @click="boot">{{ t('invoices.organizer.loadRetry') }}</button>
     </view>
     <view v-else-if="!batch" class="ui-card empty">
-      <text>当前没有正在整理的上传任务。</text>
-      <button class="ui-button" @click="emit('upload')">去上传文件</button>
+      <text>{{ t('invoices.organizer.noBatch') }}</text>
+      <button class="ui-button" @click="emit('upload')">{{ t('invoices.organizer.goUpload') }}</button>
     </view>
     <template v-else>
       <view class="layout" :class="{ narrow, 'pending-empty': board.pendingCount === 0 }">
@@ -827,23 +834,23 @@ onUnmounted(() => {
           :style="narrow ? { left: `${stickerPosition.left}px`, top: `${stickerPosition.top}px` } : undefined"
           :data-drop-key="dropKey(PENDING_ZONE)">
           <view class="column-head">
-            <text class="section-title" role="heading" aria-level="2">待整理 · {{ board.pendingCount }} 项</text>
+            <text class="section-title" role="heading" aria-level="2">{{ t('invoices.organizer.pendingTitle', { n: board.pendingCount }) }}</text>
             <view class="pending-head-actions">
               <button v-if="pendingBucket?.items.length" class="ui-button ghost small" @click="selectAllPending">
-                {{ pendingBucket.items.every(item => selectedIds.has(item.id)) ? '取消本页选择' : '选中本页' }}
+                {{ t(pendingBucket.items.every(item => selectedIds.has(item.id)) ? 'invoices.organizer.pendingUnselectPage' : 'invoices.organizer.pendingSelectPage') }}
               </button>
-              <view v-if="narrow" ref="stickerGrip" class="sticker-grip" aria-label="长按移动待整理贴片">长按移动 ⠿</view>
-              <button v-if="narrow" class="ui-button ghost small" @click="setStickerOpen(false)">收起</button>
+              <view v-if="narrow" ref="stickerGrip" class="sticker-grip" :aria-label="t('invoices.organizer.stickerGrip')">{{ t('invoices.organizer.stickerGripText') }}</view>
+              <button v-if="narrow" class="ui-button ghost small" @click="setStickerOpen(false)">{{ t('invoices.organizer.stickerCollapse') }}</button>
             </view>
           </view>
           <text v-if="board.pendingCount > 0" class="muted hint">
-            {{ narrow ? '长按顶部移动贴片；用卡片手柄拖入分组。' : canDrag ? '拖到日期标题只定日期；拖到供应商组同时定日期和供应商。' : '选中内容后点目标组的按钮完成整理。' }}
+            {{ t(narrow ? 'invoices.organizer.hintNarrow' : canDrag ? 'invoices.organizer.hintDrag' : 'invoices.organizer.hintClick') }}
           </text>
           <view v-if="pendingBucket?.error" class="warn-text" role="alert">{{ pendingBucket.error }}</view>
-          <text v-if="pendingBucket?.loading && !pendingBucket.items.length" class="muted" role="status">正在读取…</text>
+          <text v-if="pendingBucket?.loading && !pendingBucket.items.length" class="muted" role="status">{{ t('invoices.organizer.pendingLoading') }}</text>
           <view v-else-if="!pendingBucket?.items.length" class="empty-inline">
-            <text v-if="contentTotal === 0">这一批还没有可整理的内容。文件切页完成后，页和表格行会出现在这里。</text>
-            <text v-else>左侧暂无内容；右侧的系统建议仍可核对。</text>
+            <text v-if="contentTotal === 0">{{ t('invoices.organizer.pendingNothingYet') }}</text>
+            <text v-else>{{ t('invoices.organizer.pendingAllSorted') }}</text>
           </view>
           <view v-else class="cards">
             <BoardCards :bucket="pendingBucket" :target="PENDING" :selected-ids="selectedIds"
@@ -851,27 +858,27 @@ onUnmounted(() => {
               :compact="narrow" />
             <button v-if="pendingBucket.items.length < pendingBucket.total" class="ui-button secondary"
               :disabled="pendingBucket.loading" @click="loadBucket(PENDING, true)">
-              加载更多（还有 {{ pendingBucket.total - pendingBucket.items.length }} 项）
+              {{ t('invoices.organizer.pendingMore', { n: pendingBucket.total - pendingBucket.items.length }) }}
             </button>
           </view>
         </view>
 
         <view class="column groups">
           <view class="new-date" :class="{ editing: showNewDate }">
-            <button v-if="!showNewDate" class="ui-button secondary" :disabled="!canMove" @click="showNewDate = true">新建日期</button>
+            <button v-if="!showNewDate" class="ui-button secondary" :disabled="!canMove" @click="showNewDate = true">{{ t('invoices.organizer.newDate') }}</button>
             <template v-else>
-              <text class="section-title" role="heading" aria-level="2">新建日期</text>
-              <DateFieldInput v-model="newDate" label="新日期" :disabled="dateBusy || !canMove" />
-              <button class="ui-button" :disabled="dateBusy || !canMove || !isIsoDate(newDate.trim())" @click="createDateAndClose">保存日期</button>
-              <button class="ui-button ghost" :disabled="dateBusy" @click="cancelNewDate">取消</button>
+              <text class="section-title" role="heading" aria-level="2">{{ t('invoices.organizer.newDate') }}</text>
+              <DateFieldInput v-model="newDate" :label="t('invoices.organizer.newDateLabel')" :disabled="dateBusy || !canMove" />
+              <button class="ui-button" :disabled="dateBusy || !canMove || !isIsoDate(newDate.trim())" @click="createDateAndClose">{{ t('invoices.organizer.saveDate') }}</button>
+              <button class="ui-button ghost" :disabled="dateBusy" @click="cancelNewDate">{{ t('invoices.organizer.cancel') }}</button>
             </template>
           </view>
           <view v-if="!board.dated.length && !board.undated.length" class="ui-card empty empty-drop"
             :class="{ droppable: dragging !== null, over: hoverKey === CREATE_DROP_KEY }"
             :data-drop-key="CREATE_DROP_KEY">
-            <text>还没有任何日期分组。</text>
-            <text class="muted">把待整理项拖到这里，松手后填写日期和供应商；也可先选中，再点「移到…」。</text>
-            <button class="ui-button" :disabled="!selection.length" @click="openPanel([...selection])">移到…</button>
+            <text>{{ t('invoices.organizer.noDateGroups') }}</text>
+            <text class="muted">{{ t('invoices.organizer.noDateGroupsHint') }}</text>
+            <button class="ui-button" :disabled="!selection.length" @click="openPanel([...selection])">{{ t('invoices.organizer.moveTo') }}</button>
           </view>
           <!-- ⚠️ 整块都是「只定这一天」的投放区（第 17 节 ②），不只是标题那一条：
                用户说的「拖到 Day1 里面」指的就是这一整块。里面的供应商组各有自己的
@@ -890,8 +897,8 @@ onUnmounted(() => {
           <view v-if="board.undated.length" class="ui-card section">
             <view class="section-head plain">
               <view class="section-title-wrap">
-                <text class="date-label">只定了供应商，还缺日期</text>
-                <text class="muted">给它们补一个采购日期，就会进入那一天的分组。</text>
+                <text class="date-label">{{ t('invoices.organizer.sourceOnlyTitle') }}</text>
+                <text class="muted">{{ t('invoices.organizer.sourceOnlyHint') }}</text>
               </view>
             </view>
             <view v-for="group in board.undated" :key="group.sourceName ?? 'unknown'" class="group">
@@ -902,21 +909,21 @@ onUnmounted(() => {
                      「改供应商」做的是完全同一件事，两个名字只差一个字，员工分不清点哪个。
                      判据与 `BoardDateSection.vue` 里那两处相同，改一处要三处一起看。 -->
                 <view class="title-line">
-                  <text class="group-name">{{ group.sourceName }} · {{ group.itemCount }} 项</text>
+                  <text class="group-name">{{ t('invoices.organizer.groupName', { name: group.sourceName ?? '', n: group.itemCount }) }}</text>
                   <button v-if="group.itemCount > 1" class="ui-button edit-chip"
                     :disabled="loadingGroupEdit || moving || !canMove"
-                    :aria-label="`修改供应商：${group.sourceName}`"
+                    :aria-label="t('invoices.organizer.editSourceLabel', { name: group.sourceName ?? '' })"
                     @click="openGroupEdit('source', [group], group.sourceName ?? '', group.itemCount)">
                     <svg class="edit-chip-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
                       stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                       <path d="M18.5 2.5a2.12 2.12 0 0 1 3 3L7 20l-4 1 1-4Z" />
                       <path d="m15 5 4 4" />
                     </svg>
-                    <text class="edit-chip-text">修改供应商</text>
+                    <text class="edit-chip-text">{{ t('invoices.organizer.editSourceText') }}</text>
                   </button>
                 </view>
                 <button class="ui-button ghost small" @click="toggleExpanded(group)">
-                  {{ isExpanded(group) ? '收起' : '查看内容' }}
+                  {{ t(isExpanded(group) ? 'invoices.organizer.collapse' : 'invoices.organizer.expand') }}
                 </button>
               </view>
               <view v-if="isExpanded(group)" class="cards">
@@ -930,19 +937,19 @@ onUnmounted(() => {
                列在这里——归档是可撤销的，撤不回来的归档就是删除。 -->
           <view v-if="archived.length" class="ui-card archived">
             <view class="archived-head">
-              <text class="archived-title">不是进货单 · {{ archived.length }} 项</text>
+              <text class="archived-title">{{ t('invoices.organizer.archivedTitle', { n: archived.length }) }}</text>
               <button class="ui-button ghost small" @click="archivedOpen = !archivedOpen">
-                {{ archivedOpen ? '收起' : '查看' }}
+                {{ t(archivedOpen ? 'invoices.organizer.archivedHide' : 'invoices.organizer.archivedShow') }}
               </button>
             </view>
-            <text class="muted small">这里的文件不会入库。</text>
+            <text class="muted small">{{ t('invoices.organizer.archivedNote') }}</text>
             <view v-if="archivedOpen" class="archived-rows">
               <view v-for="item in archived" :key="item.id" class="archived-row">
-                <text class="archived-name">{{ item.original_name }} · {{ cardLocation(item) }}</text>
+                <text class="archived-name">{{ t('invoices.organizer.archivedRow', { name: item.original_name, where: cardLocation(item) }) }}</text>
                 <view class="archived-actions">
-                  <button class="ui-button ghost small" @click="openPreview(item)">看原件</button>
+                  <button class="ui-button ghost small" @click="openPreview(item)">{{ t('invoices.organizer.viewOriginal') }}</button>
                   <button class="ui-button secondary small" :disabled="!canMove || archiveBusy"
-                    @click="archiveItem(item, false)">撤销归档</button>
+                    @click="archiveItem(item, false)">{{ t('invoices.organizer.unarchive') }}</button>
                 </view>
               </view>
             </view>
@@ -954,9 +961,9 @@ onUnmounted(() => {
           <view v-if="canMove" class="ui-card finish">
             <view class="finish-row">
               <text v-if="finishBlocked" class="muted finish-note">{{ finishBlocked }}</text>
-              <text v-else class="muted finish-note">这个上传任务的 {{ itemCount }} 项全部填完了。完成之后它不再接收新文件，页面回到单据库。</text>
+              <text v-else class="muted finish-note">{{ t('invoices.organizer.finishNote', { n: itemCount ?? 0 }) }}</text>
               <button class="ui-button finish-all" :disabled="!!finishBlocked || finishing"
-                :title="finishBlocked || undefined" @click="finishBatch">完成上传任务</button>
+                :title="finishBlocked || undefined" @click="finishBatch">{{ t('invoices.organizer.finish') }}</button>
             </view>
             <text v-if="finishError" class="conflict-text" role="alert">{{ finishError }}</text>
           </view>
@@ -965,13 +972,13 @@ onUnmounted(() => {
     </template>
 
     <view v-if="selection.length" class="select-bar">
-      <text class="select-count">已选 {{ selection.length }} 项</text>
+      <text class="select-count">{{ t('invoices.organizer.selectedCount', { n: selection.length }) }}</text>
       <view class="select-actions">
-        <button class="ui-button" :disabled="moving || !canMove" @click="openPanel([...selection])">移到…</button>
-        <button class="ui-button secondary" :disabled="moving || !canMove" @click="sendToPending([...selection])">移回待整理</button>
+        <button class="ui-button" :disabled="moving || !canMove" @click="openPanel([...selection])">{{ t('invoices.organizer.moveTo') }}</button>
+        <button class="ui-button secondary" :disabled="moving || !canMove" @click="sendToPending([...selection])">{{ t('invoices.organizer.sendToPending') }}</button>
         <button v-if="selection.some((item) => isHandedOff(item) && item.review_status !== 'completed')"
           class="ui-button secondary" :disabled="withdrawing" @click="askWithdraw([...selection])">
-          撤回填表（{{ selection.filter((item) => isHandedOff(item) && item.review_status !== 'completed').length }}）
+          {{ t('invoices.organizer.withdrawSelected', { n: selection.filter((item) => isHandedOff(item) && item.review_status !== 'completed').length }) }}
         </button>
         <!--
           U07 挑着删几页。⚠️ 选中项里有已经开始填表的就暗着，并把原因写在按钮的
@@ -979,9 +986,9 @@ onUnmounted(() => {
         -->
         <button class="ui-button danger" :disabled="!!deleteSelectedBlocked || deletingSelected"
           :title="deleteSelectedBlocked || undefined" @click="askDeleteSelected">
-          删除选中（{{ selection.length }}）
+          {{ t('invoices.organizer.deleteSelected', { n: selection.length }) }}
         </button>
-        <button class="ui-button secondary" @click="clearSelection">清空选择</button>
+        <button class="ui-button secondary" @click="clearSelection">{{ t('invoices.organizer.clearSelection') }}</button>
       </view>
       <text v-if="deleteSelectedBlocked" class="select-note">{{ deleteSelectedBlocked }}</text>
     </view>
@@ -989,69 +996,66 @@ onUnmounted(() => {
     <view v-if="groupEdit" class="overlay" @click.self="groupEdit = null">
       <!-- `role="dialog"` / `aria-modal` 是 2026-12-19 第 8 次通查补的：这一页其余
            七张浮层本来就有，只有这张和原件预览漏了，读屏软件把它念成页面的一截。 -->
-      <view class="ui-card sheet" role="dialog" aria-modal="true" aria-label="修改整组的日期或供应商">
+      <view class="ui-card sheet" role="dialog" aria-modal="true" :aria-label="t('invoices.organizer.groupEditLabel')">
         <text class="sheet-title">
-          修改这 {{ groupEdit.items.length }} 项的{{ groupEdit.kind === 'date' ? '日期' : '供应商' }}
+          {{ t(groupEdit.kind === 'date' ? 'invoices.organizer.groupEditTitleDate' : 'invoices.organizer.groupEditTitleSource', { n: groupEdit.items.length }) }}
         </text>
-        <text class="muted">系统建议尚未写成人工决定；这里的修改会应用到这一组的所有内容。</text>
-        <DateFieldInput v-if="groupEdit.kind === 'date'" v-model="groupEdit.value" label="新日期" />
-        <input v-else v-model="groupEdit.value" class="ui-input" placeholder="供应商名称" aria-label="新供应商名称" />
+        <text class="muted">{{ t('invoices.organizer.groupEditNote') }}</text>
+        <DateFieldInput v-if="groupEdit.kind === 'date'" v-model="groupEdit.value" :label="t('invoices.organizer.groupEditDateLabel')" />
+        <input v-else v-model="groupEdit.value" class="ui-input" :placeholder="t('invoices.organizer.groupEditSourcePlaceholder')" :aria-label="t('invoices.organizer.groupEditSourceLabel')" />
         <view class="sheet-actions">
-          <button class="ui-button" @click="saveGroupEdit">保存</button>
-          <button class="ui-button secondary" @click="groupEdit = null">取消</button>
+          <button class="ui-button" @click="saveGroupEdit">{{ t('invoices.organizer.groupEditSave') }}</button>
+          <button class="ui-button secondary" @click="groupEdit = null">{{ t('invoices.organizer.cancel') }}</button>
         </view>
       </view>
     </view>
 
     <view v-if="sourceClash" class="overlay" @click.self="sourceClash = null">
-      <view class="ui-card sheet" role="dialog" aria-modal="true" aria-label="这些内容已经有供应商">
-        <text class="sheet-title">这 {{ sourceClash.items.length }} 项已经有供应商</text>
+      <view class="ui-card sheet" role="dialog" aria-modal="true" :aria-label="t('invoices.organizer.clashLabel')">
+        <text class="sheet-title">{{ t('invoices.organizer.clashTitle', { n: sourceClash.items.length }) }}</text>
         <text class="muted">
-          放进「{{ sourceClash.target }}」会把它们的供应商改成「{{ sourceClash.target }}」。
-          现在读到的是：{{ sourceClash.names.join('、') }}。
+          {{ t('invoices.organizer.clashText', { target: sourceClash.target, names: sourceClash.names.join(', ') }) }}
         </text>
-        <text class="muted">只改日期的话，它们会在那一天下面自成一组，供应商保持不变。</text>
+        <text class="muted">{{ t('invoices.organizer.clashHint') }}</text>
         <view class="sheet-actions">
-          <button class="ui-button" :disabled="moving" @click="resolveSourceClash(true)">只改日期，保留原供应商</button>
+          <button class="ui-button" :disabled="moving" @click="resolveSourceClash(true)">{{ t('invoices.organizer.clashKeepSource') }}</button>
           <button class="ui-button secondary" :disabled="moving" @click="resolveSourceClash(false)">
-            改成「{{ sourceClash.target }}」
+            {{ t('invoices.organizer.clashChange', { target: sourceClash.target }) }}
           </button>
-          <button class="ui-button ghost" @click="sourceClash = null">取消</button>
+          <button class="ui-button ghost" @click="sourceClash = null">{{ t('invoices.organizer.cancel') }}</button>
         </view>
       </view>
     </view>
 
     <view v-if="withdrawAsk" class="overlay" @click.self="closeWithdraw">
-      <view v-if="withdrawResult" class="ui-card sheet" role="dialog" aria-modal="true" aria-label="撤回填表的结果">
-        <text class="sheet-title">{{ withdrawResult.ok ? '已撤回填表' : '撤回没有成功' }}</text>
+      <view v-if="withdrawResult" class="ui-card sheet" role="dialog" aria-modal="true" :aria-label="t('invoices.organizer.withdrawResultLabel')">
+        <text class="sheet-title">{{ t(withdrawResult.ok ? 'invoices.organizer.withdrawOk' : 'invoices.organizer.withdrawFailed') }}</text>
         <text :class="withdrawResult.ok ? 'muted' : 'conflict-text'" role="status">{{ withdrawResult.text }}</text>
-        <view class="sheet-actions"><button class="ui-button" @click="closeWithdraw">知道了</button></view>
+        <view class="sheet-actions"><button class="ui-button" @click="closeWithdraw">{{ t('invoices.organizer.withdrawClose') }}</button></view>
       </view>
-      <view v-else class="ui-card sheet" role="dialog" aria-modal="true" aria-label="撤回填表">
-        <text class="sheet-title">撤回这 {{ withdrawAsk.length }} 项的填表？</text>
+      <view v-else class="ui-card sheet" role="dialog" aria-modal="true" :aria-label="t('invoices.organizer.withdrawAskLabel')">
+        <text class="sheet-title">{{ t('invoices.organizer.withdrawAskTitle', { n: withdrawAsk.length }) }}</text>
         <text class="muted">
-          回到待填表状态会清空这{{ withdrawAsk.length > 1 ? '些' : '张' }}单据已经填写的数据，是否继续？
+          {{ t(withdrawAsk.length > 1 ? 'invoices.organizer.withdrawAskTextMany' : 'invoices.organizer.withdrawAskTextOne') }}
         </text>
         <text class="muted">
-          日期和供应商会保留，内容回到已整理、还没开始填表的状态；要清除整理结果，撤回后再用「移回待整理」。
-          同一张草稿里的其它页会一起撤回。
+          {{ t('invoices.organizer.withdrawAskNote') }}
         </text>
         <view class="sheet-actions">
-          <button class="ui-button" :disabled="withdrawing" @click="confirmWithdraw">继续，清空填写数据</button>
-          <button class="ui-button secondary" :disabled="withdrawing" @click="closeWithdraw">取消</button>
+          <button class="ui-button" :disabled="withdrawing" @click="confirmWithdraw">{{ t('invoices.organizer.withdrawConfirm') }}</button>
+          <button class="ui-button secondary" :disabled="withdrawing" @click="closeWithdraw">{{ t('invoices.organizer.cancel') }}</button>
         </view>
       </view>
     </view>
 
     <view v-if="refillAsk" class="overlay" @click.self="closeRefill">
-      <view class="ui-card sheet" role="dialog" aria-modal="true" aria-label="重新填写">
-        <text class="sheet-title">重新填写这张单据？</text>
+      <view class="ui-card sheet" role="dialog" aria-modal="true" :aria-label="t('invoices.organizer.refillLabel')">
+        <text class="sheet-title">{{ t('invoices.organizer.refillTitle') }}</text>
         <!-- 标题已经问了一遍「要不要重新填写」，原来这里还有一句「确认清空数据，
              重新填写吗？」，是同一句话说两遍（2026-12-16 删）。留下的这一段说的是
              点下去会丢什么，那才是人做这个决定要看的东西。 -->
         <text class="muted">
-          这张单据已经完成。清空之后它填过的行没有了，已经入库的采购记录会一并撤销，价格历史里不再计入；
-          日期和供应商保留，同一张单据里的其它页一起重来。
+          {{ t('invoices.organizer.refillText') }}
         </text>
         <text v-if="refillError" class="conflict-text" role="alert">{{ refillError }}</text>
         <view class="sheet-actions">
@@ -1062,126 +1066,126 @@ onUnmounted(() => {
                DESIGN.md「红色只给删除」和「轻重跟着邻居走」，对话框那一排的主操作
                就是它，所以红底实心。 -->
           <button class="ui-button danger" :disabled="refilling" @click="confirmRefill">
-            {{ refilling ? '正在清空…' : '继续，清空并重新填写' }}
+            {{ t(refilling ? 'invoices.organizer.refillBusy' : 'invoices.organizer.refillConfirm') }}
           </button>
-          <button class="ui-button secondary" :disabled="refilling" @click="closeRefill">取消</button>
+          <button class="ui-button secondary" :disabled="refilling" @click="closeRefill">{{ t('invoices.organizer.cancel') }}</button>
         </view>
       </view>
     </view>
 
     <view v-if="dateToDelete" class="overlay" @click.self="dateToDelete = null">
-      <view class="ui-card sheet" role="dialog" aria-modal="true" aria-label="删除日期类别">
-        <text class="sheet-title">删除 {{ monthDayLabel(dateToDelete) }} 类别？</text>
-        <text class="muted">这个日期类别为空，删除后将不再显示。</text>
+      <view class="ui-card sheet" role="dialog" aria-modal="true" :aria-label="t('invoices.organizer.deleteDateLabel')">
+        <text class="sheet-title">{{ t('invoices.organizer.deleteDateTitle', { date: monthDayLabel(dateToDelete) }) }}</text>
+        <text class="muted">{{ t('invoices.organizer.deleteDateText') }}</text>
         <view class="sheet-actions">
-          <button class="ui-button" :disabled="dateBusy" @click="removeDateGroup">删除类别</button>
-          <button class="ui-button secondary" @click="dateToDelete = null">取消</button>
+          <button class="ui-button" :disabled="dateBusy" @click="removeDateGroup">{{ t('invoices.organizer.deleteDateConfirm') }}</button>
+          <button class="ui-button secondary" @click="dateToDelete = null">{{ t('invoices.organizer.cancel') }}</button>
         </view>
       </view>
     </view>
 
     <view v-if="cardMenu" class="overlay" @click.self="cardMenu = null">
-      <view class="ui-card sheet" role="dialog" aria-modal="true" :aria-label="`${cardMenu.original_name} 能做什么`">
+      <view class="ui-card sheet" role="dialog" aria-modal="true" :aria-label="t('invoices.organizer.cardMenuLabel', { name: cardMenu.original_name })">
         <text class="sheet-title">{{ cardMenu.original_name }}</text>
         <text class="muted">{{ cardLocation(cardMenu) }}</text>
-        <button class="ui-button secondary" @click="menuPreview">看原件</button>
+        <button class="ui-button secondary" @click="menuPreview">{{ t('invoices.organizer.viewOriginal') }}</button>
         <template v-if="isHandedOff(cardMenu)">
           <!-- 有草稿的卡片只有两条路：回到那张草稿，或者撤回填表。撤回填表 2026-11-24
                起是卡片上的红按钮（第 13 节 ②），这里不再重复一遍；已完成的「重新填写」
                同理只在卡片上（第 20 节），菜单里只留看那张单据。 -->
           <button class="ui-button" @click="resumeForm(cardMenu)">
-            {{ cardMenu.review_status === 'completed' ? '查看单据' : '继续填表' }}
+            {{ t(cardMenu.review_status === 'completed' ? 'invoices.organizer.menuOpenInvoice' : 'invoices.organizer.menuKeepFilling') }}
           </button>
         </template>
         <template v-else>
-          <button class="ui-button" :disabled="!canMove" @click="menuPanel">把这一张移到…</button>
-          <button class="ui-button secondary" :disabled="!canMove" @click="menuPending">移回待整理</button>
+          <button class="ui-button" :disabled="!canMove" @click="menuPanel">{{ t('invoices.organizer.menuMove') }}</button>
+          <button class="ui-button secondary" :disabled="!canMove" @click="menuPending">{{ t('invoices.organizer.menuToPending') }}</button>
         </template>
         <button class="ui-button secondary" @click="menuToggle">
-          {{ selectedIds.has(cardMenu.id) ? '取消选中' : '选中这一张' }}
+          {{ t(selectedIds.has(cardMenu.id) ? 'invoices.organizer.menuUnselect' : 'invoices.organizer.menuSelect') }}
         </button>
         <button class="ui-button danger" :disabled="!canMove && cardMenu.review_invoice_id === null"
-          @click="menuDelete">删除</button>
-        <button class="ui-button ghost" @click="cardMenu = null">关闭</button>
+          @click="menuDelete">{{ t('invoices.organizer.menuDelete') }}</button>
+        <button class="ui-button ghost" @click="cardMenu = null">{{ t('invoices.organizer.menuClose') }}</button>
       </view>
     </view>
 
     <view v-if="deleteAsk" class="overlay" @click.self="closeDelete">
-      <view class="ui-card sheet" role="dialog" aria-modal="true" aria-label="删除本张单据">
-        <text class="sheet-title">删除{{ deleteAsk.review_invoice_id !== null ? '本张单据' : '这一张内容' }}？</text>
-        <text class="muted">{{ deleteAsk.original_name }} · {{ cardLocation(deleteAsk) }}</text>
-        <text v-if="deleteLoading" class="muted">正在核对单据和入库记录…</text>
+      <view class="ui-card sheet" role="dialog" aria-modal="true" :aria-label="t('invoices.organizer.deleteOneLabel')">
+        <text class="sheet-title">{{ t(deleteAsk.review_invoice_id !== null ? 'invoices.organizer.deleteOneTitleInvoice' : 'invoices.organizer.deleteOneTitleItem') }}</text>
+        <text class="muted">{{ t('invoices.organizer.deleteOneMeta', { name: deleteAsk.original_name, where: cardLocation(deleteAsk) }) }}</text>
+        <text v-if="deleteLoading" class="muted">{{ t('invoices.organizer.deleteOneChecking') }}</text>
         <template v-else-if="deleteAsk.review_invoice_id !== null && deleteInvoice">
-          <text class="muted">这张单据填过的内容会清空，关联的 {{ deleteInvoice.intake_sources.length }} 项内容会从整理页一起移除。</text>
+          <text class="muted">{{ t('invoices.organizer.deleteOneInvoiceText', { n: deleteInvoice.intake_sources.length }) }}</text>
           <text v-if="deleteInvoice.lines.some((line) => line.status === 'confirmed')" class="conflict-text">
-            已入库的 {{ deleteInvoice.lines.filter((line) => line.status === 'confirmed').length }} 行采购记录会作废，不再计入价格统计；修改历史保留。
+            {{ t('invoices.organizer.deleteOneBooked', { n: deleteInvoice.lines.filter((line) => line.status === 'confirmed').length }) }}
           </text>
         </template>
-        <text v-else-if="deleteAsk.review_invoice_id === null" class="muted">这张内容及其整理结果、识别建议会从整理页移除。若它是文件的最后一项，重新上传该文件会从头开始。</text>
+        <text v-else-if="deleteAsk.review_invoice_id === null" class="muted">{{ t('invoices.organizer.deleteOneItemText') }}</text>
         <text v-if="deleteError" class="conflict-text" role="alert">{{ deleteError }}</text>
         <view class="sheet-actions">
           <button class="ui-button danger" :disabled="deleting || deleteLoading || (deleteAsk.review_invoice_id !== null && !deleteInvoice)"
-            @click="confirmDelete">{{ deleting ? '正在删除…' : '确认删除' }}</button>
-          <button class="ui-button secondary" :disabled="deleting" @click="closeDelete">取消</button>
+            @click="confirmDelete">{{ t(deleting ? 'invoices.organizer.deleteBusy' : 'invoices.organizer.deleteConfirm') }}</button>
+          <button class="ui-button secondary" :disabled="deleting" @click="closeDelete">{{ t('invoices.organizer.cancel') }}</button>
         </view>
       </view>
     </view>
 
     <view v-if="deleteSelectedAsk" class="overlay" @click.self="closeDeleteSelected">
-      <view class="ui-card sheet" role="dialog" aria-modal="true" aria-label="删除选中的内容">
-        <text class="sheet-title">删除选中的 {{ deleteSelectedAsk.length }} 项？</text>
-        <text class="muted">这几页/行的整理结果与识别建议会一起删掉，不能反悔；要恢复只能重新上传那份文件，之前做过的整理不会回来。</text>
-        <text class="muted">原件还留着，别的上传任务不受影响。</text>
+      <view class="ui-card sheet" role="dialog" aria-modal="true" :aria-label="t('invoices.organizer.deleteManyLabel')">
+        <text class="sheet-title">{{ t('invoices.organizer.deleteManyTitle', { n: deleteSelectedAsk.length }) }}</text>
+        <text class="muted">{{ t('invoices.organizer.deleteManyText') }}</text>
+        <text class="muted">{{ t('invoices.organizer.deleteManyNote') }}</text>
         <text v-if="deleteSelectedError" class="conflict-text" role="alert">{{ deleteSelectedError }}</text>
         <view class="sheet-actions">
           <button class="ui-button danger" :disabled="deletingSelected" @click="confirmDeleteSelected">
-            {{ deletingSelected ? '正在删除…' : '确认删除' }}
+            {{ t(deletingSelected ? 'invoices.organizer.deleteBusy' : 'invoices.organizer.deleteConfirm') }}
           </button>
-          <button class="ui-button secondary" :disabled="deletingSelected" @click="closeDeleteSelected">取消</button>
+          <button class="ui-button secondary" :disabled="deletingSelected" @click="closeDeleteSelected">{{ t('invoices.organizer.cancel') }}</button>
         </view>
       </view>
     </view>
 
     <view v-if="panel" class="overlay" @click.self="panel = null">
-      <view class="ui-card sheet wide" role="dialog" aria-modal="true" aria-label="移动单据">
-        <text class="sheet-title">{{ panel.step === 'date' ? '移到哪一天？' : '移到哪位供应商？' }}</text>
+      <view class="ui-card sheet wide" role="dialog" aria-modal="true" :aria-label="t('invoices.organizer.panelLabel')">
+        <text class="sheet-title">{{ t(panel.step === 'date' ? 'invoices.organizer.panelTitleDate' : 'invoices.organizer.panelTitleSource') }}</text>
         <view class="move-selection">
-          <text class="field-label">已选 {{ panel.items.length }} 项</text>
+          <text class="field-label">{{ t('invoices.organizer.panelPicked', { n: panel.items.length }) }}</text>
           <text v-for="item in panel.items.slice(0, 3)" :key="item.id" class="muted move-item">
-            {{ item.original_name }} · {{ cardLocation(item) }}
+            {{ t('invoices.organizer.panelPickedRow', { name: item.original_name, where: cardLocation(item) }) }}
           </text>
-          <text v-if="panel.items.length > 3" class="muted">另有 {{ panel.items.length - 3 }} 项</text>
+          <text v-if="panel.items.length > 3" class="muted">{{ t('invoices.organizer.panelPickedMore', { n: panel.items.length - 3 }) }}</text>
         </view>
         <template v-if="panel.step === 'date'">
-          <text class="field-label">选择日期</text>
+          <text class="field-label">{{ t('invoices.organizer.panelPickDate') }}</text>
           <view class="choices">
             <button v-for="section in board.dated" :key="section.purchaseDate" class="choice"
               @click="pickPanelDate(section.purchaseDate)">{{ fullDateLabel(section.purchaseDate) }}</button>
             <button class="choice" :class="{ active: panel.dateMode === 'type' }" @click="panel.dateMode = 'type'">
-              其它日期
+              {{ t('invoices.organizer.panelOtherDate') }}
             </button>
           </view>
-          <DateFieldInput v-if="panel.dateMode === 'type'" v-model="panel.typedDate" label="采购日期" />
+          <DateFieldInput v-if="panel.dateMode === 'type'" v-model="panel.typedDate" :label="t('invoices.organizer.panelDateLabel')" />
           <view class="sheet-actions">
-            <button v-if="panel.dateMode === 'type'" class="ui-button" :disabled="!panelDate()" @click="nextPanelStep">继续选供应商</button>
-            <button class="ui-button secondary" @click="panel = null">取消</button>
+            <button v-if="panel.dateMode === 'type'" class="ui-button" :disabled="!panelDate()" @click="nextPanelStep">{{ t('invoices.organizer.panelNextStep') }}</button>
+            <button class="ui-button secondary" @click="panel = null">{{ t('invoices.organizer.cancel') }}</button>
           </view>
         </template>
         <template v-else>
           <view class="move-date">
-            <text>日期：{{ fullDateLabel(panelDate()) }}</text>
-            <button class="ui-button ghost" @click="panel.step = 'date'">改日期</button>
+            <text>{{ t('invoices.organizer.panelDateChosen', { date: fullDateLabel(panelDate()) }) }}</text>
+            <button class="ui-button ghost" @click="panel.step = 'date'">{{ t('invoices.organizer.panelEditDate') }}</button>
           </view>
-          <text class="field-label">选择供应商</text>
+          <text class="field-label">{{ t('invoices.organizer.panelPickSource') }}</text>
           <view class="choices">
             <button class="choice" :class="{ active: panel.sourceMode === 'unknown' }" @click="pickPanelSource('unknown')">
-              供应商待填（只定日期）
+              {{ t('invoices.organizer.panelSourceBlank') }}
             </button>
             <button v-for="name in panelSourcesForDate" :key="name" class="choice"
               :class="{ active: panel.sourceMode === 'pick' && sameSource(panel.source, name) }"
               @click="pickPanelSource('pick', name)">{{ name }}</button>
             <button v-if="panelOtherSources.length" class="choice" @click="panel.showOtherSources = !panel.showOtherSources">
-              {{ panel.showOtherSources ? '收起其他供应商' : '其他供应商' }}
+              {{ t(panel.showOtherSources ? 'invoices.organizer.panelOtherSourcesClose' : 'invoices.organizer.panelOtherSourcesOpen') }}
             </button>
           </view>
           <view v-if="panel.showOtherSources" class="choices">
@@ -1192,40 +1196,42 @@ onUnmounted(() => {
           <!-- ⚠️ 它自己也要包一层 `.choices`：`.choice` 在 flex 行里才是一个按钮的宽度，
                直接摆在 sheet 这根竖列里会被拉满整行，看着比上面三个选项重一级。 -->
           <view class="choices">
-            <button class="choice" :class="{ active: panel.sourceMode === 'new' }" @click="pickPanelSource('new')">新的供应商</button>
+            <button class="choice" :class="{ active: panel.sourceMode === 'new' }" @click="pickPanelSource('new')">{{ t('invoices.organizer.panelNewSource') }}</button>
           </view>
-          <input v-if="panel.sourceMode === 'new'" v-model="panel.typedSource" class="ui-input" placeholder="纸面上的供应商名称"
-            aria-label="供应商名称" />
+          <input v-if="panel.sourceMode === 'new'" v-model="panel.typedSource" class="ui-input" :placeholder="t('invoices.organizer.panelNewSourcePlaceholder')"
+            :aria-label="t('invoices.organizer.panelNewSourceLabel')" />
           <!-- 刚进这一步什么都还没选，这不是错误：用灰字说下一步做什么，待核黄留给
                真填错的那一种（选了「新的供应商」却没写名字）。 -->
-          <text v-if="panel.sourceMode === null" class="muted">选一个供应商；这张纸上读不出来就选「供应商待填」，日期照样写进去。</text>
+          <text v-if="panel.sourceMode === null" class="muted">{{ t('invoices.organizer.panelSourceHint') }}</text>
           <text v-else-if="panelProblem" class="warn-text">{{ panelProblem }}</text>
-          <text v-else class="muted">将移到 {{ fullDateLabel(panelDate()) }} · {{ panelSource() ?? '供应商待填' }}</text>
+          <text v-else class="muted">{{ t('invoices.organizer.panelWillMove', { date: fullDateLabel(panelDate()), source: panelSource() ?? t('invoices.list.vendorBlank') }) }}</text>
           <view class="sheet-actions">
-            <button class="ui-button" :disabled="!!panelProblem || moving" @click="submitPanel">确定移动</button>
-            <button class="ui-button secondary" @click="panel = null">取消</button>
+            <button class="ui-button" :disabled="!!panelProblem || moving" @click="submitPanel">{{ t('invoices.organizer.panelSubmit') }}</button>
+            <button class="ui-button secondary" @click="panel = null">{{ t('invoices.organizer.cancel') }}</button>
           </view>
         </template>
       </view>
     </view>
 
     <view v-if="preview" class="overlay" @click.self="preview = null">
-      <view class="ui-card preview-card" role="dialog" aria-modal="true" aria-label="单据原件预览">
+      <view class="ui-card preview-card" role="dialog" aria-modal="true" :aria-label="t('invoices.organizer.previewLabel')">
         <view class="preview-head">
           <view class="preview-text">
-            <text class="sheet-title">{{ preview.original_name }} · {{ cardLocation(preview) }}</text>
+            <text class="sheet-title">{{ t('invoices.organizer.deleteOneMeta', { name: preview.original_name, where: cardLocation(preview) }) }}</text>
             <text v-if="preview.decided_purchase_date || preview.decided_source_name" class="muted">
-              已确认：{{ preview.decided_purchase_date ? monthDayLabel(preview.decided_purchase_date) : '日期待定' }}
-              / {{ preview.decided_source_name ?? '供应商待填' }}
+              {{ t('invoices.organizer.previewDecided', {
+                date: preview.decided_purchase_date ? monthDayLabel(preview.decided_purchase_date) : t('invoices.organizer.previewDateBlank'),
+                source: preview.decided_source_name ?? t('invoices.list.vendorBlank')
+              }) }}
             </text>
             <text v-for="chip in suggestionsOf(preview)" :key="chip.id" class="muted">
-              建议 {{ chip.text }} · {{ chip.basis }}（未确认）
+              {{ t('invoices.organizer.previewSuggest', { text: chip.text, basis: chip.basis }) }}
             </text>
             <text v-if="recognitionNote(preview)" class="muted">{{ recognitionNote(preview) }}</text>
           </view>
-          <button class="ui-button secondary" @click="preview = null">关闭</button>
+          <button class="ui-button secondary" @click="preview = null">{{ t('invoices.organizer.previewClose') }}</button>
         </view>
-        <OriginalDocumentViewer class="preview-viewer" :files="[]" :sources="previewSource" eyebrow="单据原件"
+        <OriginalDocumentViewer class="preview-viewer" :files="[]" :sources="previewSource" :eyebrow="t('invoices.organizer.previewEyebrow')"
           :is-fake="preview.recognition.is_fake === true" :focus="null" :visible="true" />
       </view>
     </view>
@@ -1250,20 +1256,20 @@ onUnmounted(() => {
                自己从卡片上点进来的那一张不排队，这里改说它是哪一页。 -->
           <text class="muted fix-count">{{ fixPick
             ? `${fixPick.item.original_name} ${cardLocation(fixPick.item)}`
-            : `还有 ${fixQueue.length} 张要补` }}</text>
+            : t('invoices.organizer.fixLeft', { n: fixQueue.length }) }}</text>
         </view>
-        <OriginalDocumentViewer class="fix-viewer" :files="[]" :sources="fixSource" eyebrow="单据原件"
+        <OriginalDocumentViewer class="fix-viewer" :files="[]" :sources="fixSource" :eyebrow="t('invoices.organizer.fixEyebrow')"
           :is-fake="fixCurrent.recognition.is_fake === true" :focus="null" :visible="true" />
         <!-- 这行大字挨着格子，不在页顶（2026-12-02 反馈）：要填什么和在哪儿填是
              同一件事，隔着一整张原图就又要人自己把两头连起来。 -->
         <text class="fix-ask">{{ fixAsk }}</text>
         <view class="fix-fill">
           <DateFieldInput v-if="fixMissing.includes('purchase_date')" class="fix-date"
-            v-model="fixDraft.date" label="采购日期" :disabled="fixSaving" />
+            v-model="fixDraft.date" :label="t('invoices.organizer.fixDateLabel')" :disabled="fixSaving" />
           <input v-if="fixMissing.includes('source_name')" v-model="fixDraft.source"
-            class="ui-input fix-source" placeholder="供应商名称" aria-label="供应商名称" :disabled="fixSaving" />
+            class="ui-input fix-source" :placeholder="t('invoices.organizer.fixSourcePlaceholder')" :aria-label="t('invoices.organizer.fixSourceLabel')" :disabled="fixSaving" />
           <button class="ui-button fix-save" :disabled="!fixReady || fixSaving || moving" @click="saveFix">
-            {{ fixSaving ? '正在保存…' : !fixPick && fixQueue.length > 1 ? '保存并看下一张' : '保存' }}
+            {{ t(fixSaving ? 'invoices.organizer.fixSaving' : !fixPick && fixQueue.length > 1 ? 'invoices.organizer.fixSaveNext' : 'invoices.organizer.fixSave') }}
           </button>
         </view>
         <!-- 供应商靠点的比打字快，所以这几个名字留着；只在真缺供应商时出现。 -->
@@ -1283,33 +1289,33 @@ onUnmounted(() => {
              （`fixPick`），人刚刚才从那张卡片上过来，同一个出口就在卡片上，这里再放一个
              就是同一件事问两遍。 -->
         <view class="fix-later">
-          <button v-if="!fixPick" class="ui-button secondary" :disabled="fixSaving" @click="skipFix">这张先跳过</button>
+          <button v-if="!fixPick" class="ui-button secondary" :disabled="fixSaving" @click="skipFix">{{ t('invoices.organizer.fixSkip') }}</button>
           <button class="ui-button ghost" :disabled="fixSaving" @click="closeFix">
-            {{ fixPick ? '取消' : '先不补了' }}
+            {{ t(fixPick ? 'invoices.organizer.fixCancel' : 'invoices.organizer.fixStop') }}
           </button>
           <button v-if="!fixPick" class="ui-button warning fix-archive" :disabled="fixSaving || archiveBusy" @click="archiveFix">
-            {{ archiveBusy ? '正在归档…' : '这张不是进货单' }}
+            {{ t(archiveBusy ? 'invoices.organizer.fixArchiving' : 'invoices.organizer.fixArchive') }}
           </button>
         </view>
       </view>
     </view>
 
     <view v-if="dragging" class="drag-ghost" :style="{ left: `${dragging.x}px`, top: `${dragging.y}px` }">
-      <text>{{ hoverKey === CREATE_DROP_KEY ? '松手填写日期和供应商' : `${dragging.count} 项` }}</text>
+      <text>{{ hoverKey === CREATE_DROP_KEY ? t('invoices.organizer.dropHere') : t('invoices.organizer.dragCount', { n: dragging.count }) }}</text>
     </view>
 
     <!-- 识别一页十几秒，这段时间里右边的分组自己在变。整页先停住，转着的那圈和
          「已读取 N 项」说明它在做什么。**没有百分比**：后端给的是一项一项的结果，
          拿它编一条进度条就是编数字（同 F05 识别任务卡的口径）。 -->
     <view v-if="busy" class="overlay busy" role="status" aria-live="polite" aria-busy="true"
-      aria-label="正在自动整理">
+      :aria-label="t('invoices.organizer.autoLabel')">
       <view class="ui-card busy-card">
         <view class="spinner" aria-hidden="true"><view class="ring"></view></view>
-        <text class="sheet-title">{{ splitting ? '正在拆分文件' : '正在自动整理' }}</text>
+        <text class="sheet-title">{{ t(splitting ? 'invoices.organizer.autoSplitting' : 'invoices.organizer.autoOrganizing') }}</text>
         <text class="muted">
           {{ splitting
-            ? '文件还在按页切开，切完就接着读日期和供应商。'
-            : `正在同时读 ${RECOGNIZE_CHUNK} 页的日期和供应商，扫描页通常一页十几秒。` }}
+            ? t('invoices.organizer.autoSplitText')
+            : t('invoices.organizer.autoReadText', { n: RECOGNIZE_CHUNK }) }}
         </text>
       </view>
     </view>

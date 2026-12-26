@@ -8,6 +8,7 @@
  */
 import { ApiError, networkError, responseError } from '../api/errors'
 import type { PickedFile } from './filePicker'
+import { t } from '../i18n'
 
 export interface UploadProgress {
   /** 0–100, from `XMLHttpRequest.upload.onprogress`. */
@@ -37,7 +38,7 @@ function parse(status: number, body: string, context: 'invoice' | 'batch'): unkn
   } catch {
     throw new ApiError({
       code: 'invalid_response',
-      message: context === 'batch' ? '不知道这份文件传上去了没有。请回到上传任务看一眼，没有的话再传一次。' : '不知道这份文件传上去了没有。请回到这张单据看一眼，没有的话再传一次。'
+      message: t(context === 'batch' ? 'shared.upload.unknownResultBatch' : 'shared.upload.unknownResultInvoice')
     }, status)
   }
 }
@@ -48,20 +49,20 @@ function parse(status: number, body: string, context: 'invoice' | 'batch'): unkn
  * page would blame the backend for something the user did.
  */
 function uploadFailure(reason: unknown, context: 'invoice' | 'batch'): ApiError {
-  const destination = context === 'batch' ? '上传任务' : '单据'
+  const destination = t(context === 'batch' ? 'shared.upload.destinationBatch' : 'shared.upload.destinationInvoice')
   const message = reason && typeof reason === 'object' && 'errMsg' in reason
     ? String((reason as { errMsg?: unknown }).errMsg ?? '')
     : ''
   if (message.includes('abort')) {
     return new ApiError({
       code: 'upload_aborted',
-      message: `上传已经停下。已经传上去的文件还在${destination}里，可以接着传剩下的。`
+      message: t('shared.upload.aborted', { destination })
     })
   }
   if (message.includes('timeout')) {
     return new ApiError({
       code: 'upload_timeout',
-      message: `这份文件传了太久，已经停下。请打开${destination}看一眼哪些传上去了，再把缺的补上。`
+      message: t('shared.upload.timeout', { destination })
     })
   }
   // ⚠️ An oversized upload usually arrives here, not in the 413 branch: the
@@ -73,8 +74,7 @@ function uploadFailure(reason: unknown, context: 'invoice' | 'batch'): ApiError 
   const cause = networkError(reason).details?.cause
   return new ApiError({
     code: 'upload_failed',
-    message: '这份文件没有传完。请检查网络；文件太大的话，可以把照片压小，或者把多页 PDF 拆开再传。'
-      + `重传之前先打开${destination}看一眼，确认它是不是已经传上去了。`,
+    message: t('shared.upload.failed', { destination }),
     details: cause ? { cause } : undefined
   })
 }
@@ -84,7 +84,7 @@ function tooLargeError(status: number, data: unknown): ApiError {
   const fallback = responseError(status, data)
   return new ApiError({
     code: fallback.code,
-    message: '这个文件太大，传不上去。请把照片压小，或者把多页 PDF 拆开再传。',
+    message: t('shared.upload.tooLarge'),
     details: fallback.details
   }, status)
 }

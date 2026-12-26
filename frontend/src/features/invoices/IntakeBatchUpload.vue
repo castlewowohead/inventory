@@ -16,6 +16,7 @@ import SpreadsheetImport from './SpreadsheetImport.vue'
 import CameraSession from './CameraSession.vue'
 import InvoiceIconPreview from './InvoiceIconPreview.vue'
 import OriginalDocumentViewer from './OriginalDocumentViewer.vue'
+import { t } from '../../shared/i18n'
 
 const props = withDefaults(defineProps<{ batchId?: number | null; initialFiles?: PickedFile[] }>(), {
   batchId: null, initialFiles: () => []
@@ -86,10 +87,12 @@ const uploadDone = computed(() => queue.value.filter((item) => item.state === 'd
  * 传 8 份的时候没有一处回答「还剩几份」（2026-12-14 实测，限速到 60KB/s 复现）。
  */
 const primaryHint = computed(() => {
-  if (running.value) return `正在上传第 ${Math.min(uploadDone.value + 1, uploadTotal.value)} / ${uploadTotal.value} 份`
-  if (processing.value) return '正在读这些单据…'
-  if (!batch.value?.files.length) return '先传几份文件上来'
-  return `${batch.value.files.length} 份要一张张核对`
+  if (running.value) return t('invoices.batch.hintUploading', {
+    done: Math.min(uploadDone.value + 1, uploadTotal.value), total: uploadTotal.value
+  })
+  if (processing.value) return t('invoices.batch.hintProcessing')
+  if (!batch.value?.files.length) return t('invoices.batch.hintEmpty')
+  return t('invoices.batch.hintReady', { n: batch.value.files.length })
 })
 const previewSource = computed<IntakeSource[]>(() => preview.value ? [{
   batch_id: preview.value.batchId, item_id: preview.value.itemId,
@@ -105,9 +108,9 @@ function startFilling() {
 
 function checkFile(file: PickedFile): string | null {
   const ext = extensionOf(file.name)
-  if (!['jpg', 'jpeg', 'png', 'pdf', 'heic', 'csv', 'xlsx'].includes(ext)) return '这种文件传不了。可以传照片、PDF 和表格文件。'
-  if (file.size <= 0) return '这个文件是空的，传不了。'
-  if (file.size > DEFAULT_MAX_BYTES) return `这个文件 ${formatBytes(file.size)}，超过 20 MB 了，传不上去。`
+  if (!['jpg', 'jpeg', 'png', 'pdf', 'heic', 'csv', 'xlsx'].includes(ext)) return t('invoices.batch.badType')
+  if (file.size <= 0) return t('invoices.batch.emptyFile')
+  if (file.size > DEFAULT_MAX_BYTES) return t('invoices.batch.tooBig', { size: formatBytes(file.size) })
   return null
 }
 function add(files: PickedFile[]) {
@@ -155,7 +158,7 @@ async function refresh() {
   try { batch.value = await getIntakeBatch(batch.value.id); error.value = '' }
   // 一次轮询没成功不改版面——卡片还在，上面挂一行红字就够了。版面要不要整个换成
   // 「连接不上」，只由 `boot()` 决定（那时页面上本来就什么都没有）。
-  catch { error.value = '连接不上服务器，请检查网络' }
+  catch { error.value = t('invoices.batch.offline') }
 }
 /**
  * 每份文件的首页缩略图（2026-12-15 用户拍板）。
@@ -196,18 +199,22 @@ function pageOf(file: IntakeBatchFile): PagePreview | null {
 }
 /** 画不出图的那一格里写什么。格子小，话要短。 */
 function thumbNote(file: IntakeBatchFile): string {
-  if (file.status === 'pending') return '正在读'
-  if (file.status === 'failed') return '读不出'
-  if (firstPages.value[file.id]?.kind === 'row') return '表格'
-  return ['csv', 'xlsx'].includes(extensionOf(file.original_name)) ? '表格' : '没有图'
+  if (file.status === 'pending') return t('invoices.batch.thumbReading')
+  if (file.status === 'failed') return t('invoices.batch.thumbUnreadable')
+  if (firstPages.value[file.id]?.kind === 'row') return t('invoices.batch.thumbTable')
+  return t(['csv', 'xlsx'].includes(extensionOf(file.original_name))
+    ? 'invoices.batch.thumbTable' : 'invoices.batch.thumbNoImage')
 }
 /** 这份文件读出了几页，或者几行——表格不该说「页」。 */
 function fileLine(file: IntakeBatchFile): string {
-  const unit = ['csv', 'xlsx'].includes(extensionOf(file.original_name)) ? '行' : '页'
-  const state = file.status === 'pending' ? '正在读'
-    : file.status === 'ready' ? `读出 ${file.item_count ?? 0} ${unit}`
-      : file.status === 'failed' ? '没读出来' : '已删除'
-  return `${formatBytes(file.size)} · ${state} · ${formatLocalClock(file.created_at)} 传的`
+  const unit = t(['csv', 'xlsx'].includes(extensionOf(file.original_name))
+    ? 'invoices.batch.unitRow' : 'invoices.batch.unitPage')
+  const state = file.status === 'pending' ? t('invoices.batch.fileReading')
+    : file.status === 'ready' ? t('invoices.batch.fileRead', { n: file.item_count ?? 0, unit })
+      : file.status === 'failed' ? t('invoices.batch.fileFailed') : t('invoices.batch.fileDeleted')
+  return t('invoices.batch.fileMeta', {
+    size: formatBytes(file.size), state, clock: formatLocalClock(file.created_at)
+  })
 }
 async function process(retryFailed = false) {
   if (!batch.value || processing.value) return
@@ -271,7 +278,7 @@ async function run(retryFailed = false) {
       } catch (reason) {
         if (reason instanceof ApiError && reason.status === 409 && typeof reason.details?.batch_file_id === 'number') {
           item.state = 'done'
-          item.message = '这份文件已经在这个上传任务里了。'
+          item.message = t('invoices.batch.duplicateFile')
         } else {
           item.state = 'failed'
           item.message = errorMessage(reason)
@@ -289,7 +296,7 @@ function tableStored() {
   void refresh().then(() => run())
 }
 function tableClosed() {
-  if (tableItem.value) { tableItem.value.state = 'failed'; tableItem.value.message = '这个表格还没设置好，可以稍后再来。' }
+  if (tableItem.value) { tableItem.value.state = 'failed'; tableItem.value.message = t('invoices.batch.tableUnset') }
   tableKey.value = null
   void run()
 }
@@ -307,7 +314,7 @@ function remove(key: number) { if (!running.value && tableKey.value === null) qu
  */
 function blockedReason(file: IntakeBatchFile): string {
   if (!file.handed_off_item_count) return ''
-  return `这份文件有 ${file.handed_off_item_count} 页已经开始填表或者已经入库。要先在整理页撤回填表，才能删除。`
+  return t('invoices.batch.deleteBlocked', { n: file.handed_off_item_count })
 }
 function startRemove(file: IntakeBatchFile) {
   if (!canUpload.value || blockedReason(file)) return
@@ -325,8 +332,8 @@ async function confirmRemove() {
       && item.file.name === file.original_name && item.file.size === file.size))
     askRemove.value = null
     notice.value = result.removed_item_count
-      ? `已经删掉 ${file.original_name}，它读出的 ${result.removed_item_count} 页和做过的日期、供应商分组一起没了。重新传会当作全新的一份。`
-      : `已经删掉 ${file.original_name}。重新传会当作全新的一份。`
+      ? t('invoices.batch.deletedWithItems', { name: file.original_name, n: result.removed_item_count })
+      : t('invoices.batch.deletedPlain', { name: file.original_name })
     await refresh()
   } catch (reason) {
     // Stays in the dialog: the person's finger is here, and the top of the card is not.
@@ -335,8 +342,8 @@ async function confirmRemove() {
   } finally { removing.value = false }
 }
 const stopGuard = registerLeaveGuard(
-  () => running.value || tableKey.value !== null ? '文件还在上传。离开会把上传停下；已经传上去的文件还在。'
-    : queue.value.some((item) => item.state === 'ready' || item.state === 'failed') ? '还有文件没有传上去。离开后要重新选一次。' : null,
+  () => running.value || tableKey.value !== null ? t('invoices.batch.leaveRunning')
+    : queue.value.some((item) => item.state === 'ready' || item.state === 'failed') ? t('invoices.batch.leavePending') : null,
   () => { stopped = true; active?.abort(); queue.value = []; tableKey.value = null }
 )
 watch(() => batch.value?.files.map((file) => `${file.id}:${file.status}`).join('|') ?? '', () => { void loadFirstPages() })
@@ -368,7 +375,7 @@ onUnmounted(() => {
   <view class="batch-page">
     <!-- 返回键在这一页的**左上角**，不在卡片里面：它是「离开这一页」，与卡片里
          那些「对这一批做点什么」不是同一类动作，摆在一起会被当成其中一个。 -->
-    <button class="ui-button ghost back-library" @click="emit('list')">返回单据库</button>
+    <button class="ui-button ghost back-library" @click="emit('list')">{{ t('invoices.batch.backToList') }}</button>
     <view class="ui-card batch-panel">
       <!--
         标题行吸顶（2026-12-15 用户拍板）。
@@ -383,40 +390,40 @@ onUnmounted(() => {
       -->
       <view class="panel-head">
         <view class="head-text">
-          <text class="title" role="heading" aria-level="1" :data-batch-id="batch ? batch.id : undefined">上传单据</text>
-          <text class="lede">单据传上来后，系统先读一遍，然后自动填写部分信息，再由你一张一张核对；核对完才入库。</text>
+          <text class="title" role="heading" aria-level="1" :data-batch-id="batch ? batch.id : undefined">{{ t('invoices.batch.title') }}</text>
+          <text class="lede">{{ t('invoices.batch.lede') }}</text>
         </view>
         <!-- ⚠️ 读到数据之前这里什么都不给：一个「新建」按钮摆在没问到状态的页面上，
              按下去就会多出第二个上传任务。 -->
         <view v-if="!loading && !loadFailed" class="head-actions">
           <button v-if="noBatch" class="upload-primary" @click="create">
-            <text class="upload-primary-title">开始一个上传任务</text>
-            <text class="upload-primary-hint">建好之后就能往里传文件</text>
+            <text class="upload-primary-title">{{ t('invoices.batch.createTitle') }}</text>
+            <text class="upload-primary-hint">{{ t('invoices.batch.createHint') }}</text>
           </button>
           <template v-else-if="batch">
             <!-- 一份文件都还没有：这一格和单据库右上角一字不差（F05：那几处必须长得一样）。 -->
             <template v-if="!batch.files.length && !chosenRows.length">
               <view v-if="canShoot" class="upload-pair">
                 <button class="upload-primary" :disabled="!canUpload" @click="shoot">
-                  <text class="upload-primary-title">＋ 拍照</text>
-                  <text class="upload-primary-hint">保留本张，继续拍下一张</text>
+                  <text class="upload-primary-title">{{ t('invoices.batch.shootTitle') }}</text>
+                  <text class="upload-primary-hint">{{ t('invoices.batch.shootHint') }}</text>
                 </button>
-                <button v-if="canChooseFiles" class="ui-button secondary upload-files" :disabled="!canUpload" @click="choose">选择文件</button>
+                <button v-if="canChooseFiles" class="ui-button secondary upload-files" :disabled="!canUpload" @click="choose">{{ t('invoices.batch.chooseFiles') }}</button>
               </view>
               <button v-else class="upload-primary" :disabled="!canUpload" @click="choose">
-                <text class="upload-primary-title">＋ 上传单据</text>
-                <text class="upload-primary-hint">拍照或选择文件</text>
+                <text class="upload-primary-title">{{ t('invoices.batch.uploadTitle') }}</text>
+                <text class="upload-primary-hint">{{ t('invoices.batch.uploadHint') }}</text>
               </button>
             </template>
             <!-- 有文件之后，绿色让给下一步；「继续选择文件」退成白色（README 2026-11-24 第 22 节③）。 -->
             <template v-else>
-              <button v-if="running" class="ui-button secondary" @click="stopUpload">中断上传</button>
+              <button v-if="running" class="ui-button secondary" @click="stopUpload">{{ t('invoices.batch.stopUpload') }}</button>
               <template v-else>
-                <button v-if="canShoot" class="ui-button secondary" :disabled="!canUpload || tableKey !== null" @click="shoot">再拍一张</button>
-                <button v-if="canChooseFiles" class="ui-button secondary" :disabled="!canUpload || tableKey !== null" @click="choose">继续选择文件</button>
+                <button v-if="canShoot" class="ui-button secondary" :disabled="!canUpload || tableKey !== null" @click="shoot">{{ t('invoices.batch.shootMore') }}</button>
+                <button v-if="canChooseFiles" class="ui-button secondary" :disabled="!canUpload || tableKey !== null" @click="choose">{{ t('invoices.batch.chooseMore') }}</button>
               </template>
               <button class="upload-primary" :disabled="!canStartFilling" @click="startFilling">
-                <text class="upload-primary-title">{{ fillingStarted ? '继续填表' : '开始填表' }}</text>
+                <text class="upload-primary-title">{{ t(fillingStarted ? 'invoices.batch.keepFilling' : 'invoices.batch.startFilling') }}</text>
                 <text class="upload-primary-hint">{{ primaryHint }}</text>
               </button>
             </template>
@@ -427,28 +434,28 @@ onUnmounted(() => {
       <!-- 故障说在最上面。原来它掉在文件列表最底下，传二十份的时候根本在屏幕外。 -->
       <text v-if="error" role="alert" class="error">{{ error }}</text>
 
-      <text v-if="loading" role="status">正在打开这个上传任务…</text>
+      <text v-if="loading" role="status">{{ t('invoices.batch.loading') }}</text>
       <view v-else-if="loadFailed" class="state-card state-error" role="alert">
-        <text class="state-title">连接不上服务器，请检查网络</text>
-        <button class="ui-button secondary" @click="boot">重试</button>
+        <text class="state-title">{{ t('invoices.batch.errorTitle') }}</text>
+        <button class="ui-button secondary" @click="boot">{{ t('invoices.batch.errorRetry') }}</button>
       </view>
       <view v-else-if="noBatch" class="state-card" role="status">
-        <text class="state-title">这里还没有上传任务</text>
-        <text class="muted">拍几张进货单，或者把手里的文件选进来，它们会凑成一次上传任务。</text>
+        <text class="state-title">{{ t('invoices.batch.emptyTitle') }}</text>
+        <text class="muted">{{ t('invoices.batch.emptyHint') }}</text>
       </view>
       <template v-else-if="batch">
-        <text v-if="batch.status === 'discarded'" class="muted">这个上传任务已经删掉了，只能看，不能再改。</text>
-        <text v-else-if="!canUpload" class="muted">这个上传任务已经传完了，不再收新文件。里面的内容还能接着整理。</text>
-        <text class="muted">可以传照片、PDF 和表格文件，单个不超过 20 MB。</text>
-        <button v-if="batch.files.some(file => file.status === 'pending' || file.status === 'failed')" class="ui-button secondary self-start" :disabled="processing" @click="process(true)">重新读一次</button>
+        <text v-if="batch.status === 'discarded'" class="muted">{{ t('invoices.batch.discarded') }}</text>
+        <text v-else-if="!canUpload" class="muted">{{ t('invoices.batch.closed') }}</text>
+        <text class="muted">{{ t('invoices.batch.limits') }}</text>
+        <button v-if="batch.files.some(file => file.status === 'pending' || file.status === 'failed')" class="ui-button secondary self-start" :disabled="processing" @click="process(true)">{{ t('invoices.batch.reread') }}</button>
         <view v-if="batch.files.length" class="files saved">
-          <text class="section-title" role="heading" aria-level="2">已保存的文件 · {{ batch.files.length }}</text>
+          <text class="section-title" role="heading" aria-level="2">{{ t('invoices.batch.savedFiles', { n: batch.files.length }) }}</text>
           <text v-if="notice" class="muted" role="status">{{ notice }}</text>
           <view v-for="file in batch.files" :key="file.id" class="file-row">
             <!-- 缩略图（2026-12-15 用户拍板）。员工认的是纸，不是
                  `07_Receipt_Lowes_EN__p01.jpg`；手机拍的还会被改名成
                  `photo-20261129-105230.jpg`。点一下放大看第一页。 -->
-            <button v-if="pageOf(file)" class="thumb" :aria-label="`放大看 ${file.original_name}`" @click="preview = pageOf(file)">
+            <button v-if="pageOf(file)" class="thumb" :aria-label="t('invoices.batch.zoomLabel', { name: file.original_name })" @click="preview = pageOf(file)">
               <InvoiceIconPreview :item="{ batchId: pageOf(file)!.batchId, itemId: pageOf(file)!.itemId, name: pageOf(file)!.name, pageNo: pageOf(file)!.pageNo }" variant="thumb" />
             </button>
             <view v-else class="thumb thumb-blank"><text class="thumb-note">{{ thumbNote(file) }}</text></view>
@@ -461,49 +468,49 @@ onUnmounted(() => {
             <view class="row-actions">
               <!-- 传错了的文件在这里撤下来。暗着的那一个在同一行里说得出原因，手机上没有悬停也看得见。 -->
               <button v-if="canUpload" class="ui-button danger-text" :disabled="!!blockedReason(file)"
-                :aria-label="`删除 ${file.original_name}`"
-                @click="startRemove(file)">删除</button>
+                :aria-label="t('invoices.batch.deleteFileLabel', { name: file.original_name })"
+                @click="startRemove(file)">{{ t('invoices.batch.deleteFile') }}</button>
             </view>
           </view>
         </view>
         <view v-if="chosenRows.length" class="files chosen">
-          <text class="section-title" role="heading" aria-level="2">这次要传的文件</text>
+          <text class="section-title" role="heading" aria-level="2">{{ t('invoices.batch.queueTitle') }}</text>
           <text v-if="running" class="muted" role="status">{{ primaryHint }}</text>
           <view v-for="item in chosenRows" :key="item.key" class="file-row">
             <view class="file-main">
               <text class="name">{{ item.file.name }}</text>
-              <text class="muted">{{ formatBytes(item.file.size) }} · {{ item.state === 'invalid' ? '传不了' : item.state === 'uploading' ? '上传中' : item.state === 'done' ? '已保存' : item.state === 'failed' ? '没传成功' : '等着传' }}</text>
+              <text class="muted">{{ formatBytes(item.file.size) }} · {{ t(item.state === 'invalid' ? 'invoices.upload.stateInvalid' : item.state === 'uploading' ? 'invoices.upload.stateUploading' : item.state === 'done' ? 'invoices.upload.stateDone' : item.state === 'failed' ? 'invoices.upload.stateFailed' : 'invoices.upload.stateReady') }}</text>
               <text v-if="item.message" class="error">{{ item.message }}</text>
               <view v-if="item.state === 'uploading'" class="progress" role="progressbar" :aria-valuenow="item.progress" aria-valuemin="0" aria-valuemax="100"><view :style="{ width: item.progress + '%' }"></view></view>
               <text v-if="item.state === 'uploading'" class="muted">{{ item.progress }}%</text>
             </view>
-            <button v-if="item.state !== 'done' && item.state !== 'uploading'" class="ui-button ghost" :aria-label="`不传 ${item.file.name}`" @click="remove(item.key)">不传这份</button>
+            <button v-if="item.state !== 'done' && item.state !== 'uploading'" class="ui-button ghost" :aria-label="t('invoices.batch.dropOneLabel', { name: item.file.name })" @click="remove(item.key)">{{ t('invoices.batch.dropOne') }}</button>
           </view>
-          <button v-if="pendingCount && tableKey === null" class="ui-button secondary self-start" :disabled="!canUpload || running" @click="run(true)">接着传剩下的</button>
+          <button v-if="pendingCount && tableKey === null" class="ui-button secondary self-start" :disabled="!canUpload || running" @click="run(true)">{{ t('invoices.batch.uploadRest') }}</button>
         </view>
         <SpreadsheetImport v-if="tableItem && batch" :key="tableItem.key" :batch-id="batch.id" :initial-file="tableItem.file" @stored="tableStored" @close="tableClosed" />
-        <text v-if="processing" role="status">正在读这些单据…</text>
+        <text v-if="processing" role="status">{{ t('invoices.batch.processing') }}</text>
       </template>
 
       <view v-if="askRemove" class="overlay" @click.self="askRemove = null">
-        <view class="ui-card sheet" role="dialog" aria-modal="true" aria-label="删除这份文件">
-          <text class="sheet-title">删除 {{ askRemove.original_name }}？</text>
+        <view class="ui-card sheet" role="dialog" aria-modal="true" :aria-label="t('invoices.batch.deleteAskLabel')">
+          <text class="sheet-title">{{ t('invoices.batch.deleteAskTitle', { name: askRemove.original_name }) }}</text>
           <!-- 删了就没了，所以让人确认的是**一张看得见的单据**，不是一串文件名。 -->
           <view v-if="pageOf(askRemove)" class="sheet-thumb">
             <InvoiceIconPreview :item="{ batchId: pageOf(askRemove)!.batchId, itemId: pageOf(askRemove)!.itemId, name: pageOf(askRemove)!.name, pageNo: pageOf(askRemove)!.pageNo }" variant="thumb" />
           </view>
           <text class="muted">
-            它读出的 {{ askRemove.item_count ?? 0 }} 页会从整理页撤下，上面做过的日期和供应商分组一起删掉。
+            {{ t('invoices.batch.deleteAskText', { n: askRemove.item_count ?? 0 }) }}
           </text>
           <text class="muted">
-            这一步不能反悔：重新上传同一份文件会被当作全新的一份，之前做过的分组不会回来。
+            {{ t('invoices.batch.deleteAskIrreversible') }}
           </text>
           <text v-if="removeFailed" role="alert" class="error">{{ removeFailed }}</text>
           <!-- 取消排在前面：和单据库那个删除框同一个顺序（2026-12-14 第 1 次定的）。
                从左往右看过去，第一个落在眼里的不该是那个不可恢复的。 -->
           <view class="sheet-actions">
-            <button class="ui-button secondary" :disabled="removing" @click="askRemove = null">取消</button>
-            <button class="ui-button danger" :disabled="removing" @click="confirmRemove">{{ removing ? '正在删除…' : '删除这份文件' }}</button>
+            <button class="ui-button secondary" :disabled="removing" @click="askRemove = null">{{ t('invoices.batch.deleteAskCancel') }}</button>
+            <button class="ui-button danger" :disabled="removing" @click="confirmRemove">{{ t(removing ? 'invoices.batch.deleteAskBusy' : 'invoices.batch.deleteAskConfirm') }}</button>
           </view>
         </view>
       </view>
@@ -512,9 +519,9 @@ onUnmounted(() => {
       <view v-if="preview" class="overlay" @click.self="preview = null">
         <view class="ui-card preview-card">
           <view class="preview-head">
-            <button class="ui-button secondary" @click="preview = null">关闭</button>
+            <button class="ui-button secondary" @click="preview = null">{{ t('invoices.batch.previewClose') }}</button>
           </view>
-          <OriginalDocumentViewer class="viewer" :files="[]" :sources="previewSource" eyebrow="原件"
+          <OriginalDocumentViewer class="viewer" :files="[]" :sources="previewSource" :eyebrow="t('invoices.batch.previewEyebrow')"
             :is-fake="preview.isFake" :focus="null" :visible="true" />
         </view>
       </view>

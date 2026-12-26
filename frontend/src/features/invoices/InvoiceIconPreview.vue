@@ -12,6 +12,7 @@ import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { errorMessage, getIntakeItemOriginal, getInvoiceFileContent, type Invoice } from '../../shared/api'
 import { cropReadablePreview, openPdf, renderImage, type RenderedPage } from '../../shared/platform/documentPreview'
 import { invoiceIconKind, invoiceIconLabel } from './invoiceIcon'
+import { t } from '../../shared/i18n'
 
 const props = defineProps<{
   invoice?: Invoice
@@ -42,7 +43,7 @@ const isThumb = computed(() => props.variant === 'thumb')
  * （`.skeleton-face`），「在等」这件事全站长一个样。
  */
 const loadingPreview = computed(() => state.value === 'loading' || state.value === 'waiting')
-const fallbackText = computed(() => (isThumb.value ? '这一页读不出来' : failure.value || '这张原件读不出来'))
+const fallbackText = computed(() => (isThumb.value ? t('invoices.icon.thumbUnreadable') : failure.value || t('invoices.icon.unreadable')))
 
 /** Spreadsheet lines keep the source cells in raw_fields; edits to draft values do not alter them. */
 const tableRows = computed(() => (props.invoice?.lines ?? []).slice(0, 7).map((line) => {
@@ -123,17 +124,17 @@ onUnmounted(() => { alive = false; observer?.disconnect(); rendered?.release() }
 </script>
 
 <template>
-  <view ref="host" class="document" :class="{ thumb: isThumb }" :aria-label="isThumb ? `${name} 原件缩略图` : `${typeLabel} 原件缩略图`">
+  <view ref="host" class="document" :class="{ thumb: isThumb }" :aria-label="t('invoices.icon.thumbLabel', { name: isThumb ? name : typeLabel })">
     <view v-if="!isThumb" class="document-top"><text class="document-type">{{ typeLabel }}</text></view>
     <view class="document-window">
-      <image v-if="state === 'ready' && imageUrl" class="document-image" :src="imageUrl" mode="aspectFill" :alt="`${name} 原件放大预览`" />
+      <image v-if="state === 'ready' && imageUrl" class="document-image" :src="imageUrl" mode="aspectFill" :alt="t('invoices.icon.fullLabel', { name })" />
       <view v-else-if="state === 'ready' && tableRows.length" class="sheet-preview" aria-hidden="true">
         <view v-for="(row, index) in tableRows" :key="index" class="sheet-row"><text v-for="(cell, column) in row" :key="column" class="sheet-cell">{{ cell }}</text></view>
       </view>
       <!-- 骨架块本身对读屏软件没有意义，所以「正在读取原件」写成一句看不见的
            状态播报，屏幕上只留那块灰。 -->
       <view v-else-if="loadingPreview" class="skeleton-face" role="status" aria-busy="true">
-        <text class="visually-hidden">正在读取原件</text>
+        <text class="visually-hidden">{{ t('invoices.icon.loading') }}</text>
       </view>
       <text v-else class="preview-fallback">{{ fallbackText }}</text>
     </view>

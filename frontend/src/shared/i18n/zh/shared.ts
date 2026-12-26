@@ -25,6 +25,23 @@ export const sharedZh = {
   'shared.action.prevPage': '上一页',
   'shared.action.nextPage': '下一页',
 
+  // --- 上传与文件选择（`shared/platform/{upload,filePicker}.ts`）----------
+  //
+  // ⚠️ 这几句**一个字都不许砍短**（`frontend/docs/ux-rules.md` 第 1 条）：上传中断、
+  // 超时、失败时必须说清「已经保存了什么、还需做什么」。英文放不下就换行，不许删。
+  'shared.upload.destinationBatch': '上传任务',
+  'shared.upload.destinationInvoice': '单据',
+  'shared.upload.unknownResultBatch': '不知道这份文件传上去了没有。请回到上传任务看一眼，没有的话再传一次。',
+  'shared.upload.unknownResultInvoice': '不知道这份文件传上去了没有。请回到这张单据看一眼，没有的话再传一次。',
+  'shared.upload.aborted': '上传已经停下。已经传上去的文件还在{destination}里，可以接着传剩下的。',
+  'shared.upload.timeout': '这份文件传了太久，已经停下。请打开{destination}看一眼哪些传上去了，再把缺的补上。',
+  'shared.upload.failed': '这份文件没有传完。请检查网络；文件太大的话，可以把照片压小，或者把多页 PDF 拆开再传。重传之前先打开{destination}看一眼，确认它是不是已经传上去了。',
+  'shared.upload.tooLarge': '这个文件太大，传不上去。请把照片压小，或者把多页 PDF 拆开再传。',
+  'shared.picker.cancelled': '已取消选择。',
+  'shared.picker.noDocuments': '当前设备暂时无法选择 PDF 或图片文件。可以先用“拍照”上传。',
+  'shared.picker.noIntakeFiles': '当前设备暂时无法选择已有文件。可以用「拍照」上传，或在浏览器中选择文件。',
+  'shared.picker.noSpreadsheet': '当前设备暂时无法选择表格文件，请在浏览器中导入。',
+
   // --- 报错兜底（`shared/api/errors.ts`）-----------------------------------
   //
   // ⚠️ **中文这一档没有新写的话**，全是原来就在 `errors.ts` 里的那几句，一个字没改。

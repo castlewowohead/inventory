@@ -15,6 +15,7 @@ import {
   bucketKey, buildBoard, isHandedOff, isIsoDate, monthDayLabel, type BoardTarget
 } from '../intakeBoard'
 import type { Bucket } from './types'
+import { t } from '../../../shared/i18n'
 
 /** How many cards one page of a bucket holds. 加载更多 asks for the next page. */
 const PAGE_SIZE = 20
@@ -134,13 +135,13 @@ export function useBoard(options: BoardOptions) {
   /** 按不动时说得出还差什么（第 13 节 ⑥：按钮自己暗着并解释，不是点下去才被拒）。 */
   const finishBlocked = computed(() => {
     if (!batch.value) return ''
-    if (!canMove.value) return '这个上传任务已经结束了。'
-    if (itemCount.value === null || unfinishedCount.value === null) return '正在核对这个上传任务的填写状态…'
-    if (itemCount.value === 0) return '这个上传任务还没有可整理的内容。'
+    if (!canMove.value) return t('invoices.organizer.moveBlockedClosed')
+    if (itemCount.value === null || unfinishedCount.value === null) return t('invoices.organizer.moveChecking')
+    if (itemCount.value === 0) return t('invoices.organizer.moveNothing')
     if (unfinishedCount.value > 0) {
       // ⚠️「删除」而不是「移除」：上传页那个按钮 2026-12-15（`ac415f1`）已经按
       // `PRODUCT.md` 改名了，这句话指的就是它，两边得叫同一个名字。
-      return `还有 ${unfinishedCount.value} 项没有填完：每一项都要填完并「确认入库」，或者在上传页把用不上的文件删除。`
+      return t('invoices.organizer.finishBlocked', { n: unfinishedCount.value })
     }
     return ''
   })
@@ -207,7 +208,7 @@ export function useBoard(options: BoardOptions) {
       failedCount.value = (await getIntakeItems(batchId, 1, 0, { missing: 'recognition_failed' })).total
       failedCountError.value = ''
     } catch {
-      failedCountError.value = '识别失败项数量暂时读不到，请刷新重试。'
+      failedCountError.value = t('invoices.organizer.failedCountUnread')
     }
   }
 
@@ -224,12 +225,12 @@ export function useBoard(options: BoardOptions) {
         const page = await getIntakeItems(batchId, ARCHIVED_PAGE, collected.length, { notPurchase: 'true' })
         collected.push(...page.items)
         if (collected.length >= page.total) break
-        if (!page.items.length) throw new Error('不是进货单列表没有读完整，请刷新重试。')
+        if (!page.items.length) throw new Error(t('invoices.organizer.archiveListPartial'))
       }
       archived.value = collected
       archiveError.value = ''
     } catch (reason) {
-      archiveError.value = `不是进货单列表读取失败：${errorMessage(reason)}`
+      archiveError.value = t('invoices.organizer.archiveListFailed', { message: errorMessage(reason) })
     }
   }
 
@@ -258,7 +259,7 @@ export function useBoard(options: BoardOptions) {
       total = page.total
       unfinished += page.items.filter((item) => item.review_status !== 'completed').length
       offset += page.items.length
-      if (!page.items.length && offset < total) throw new Error('这个上传任务的内容没有读完整，请刷新后重试。')
+      if (!page.items.length && offset < total) throw new Error(t('invoices.organizer.itemsPartial'))
     } while (offset < total)
     if (!stopped && batch.value?.id === current.id) fallbackCounts.value = { batchId: current.id, total, unfinished }
   }
@@ -308,7 +309,7 @@ export function useBoard(options: BoardOptions) {
       // ⚠️ 外面这一层**只补里面那句说不出来的事**：是哪一步失败了，以及屏幕上还留着
       // 旧内容。`errorMessage()` 回来的话自带句号，也自带「请检查网络后重试」这类处置
       // 建议，再套一遍就会变成两个句号加两句「怎么办」（2026-12-15 实跑截到）。
-      error.value = `刷新整理页没成功：${errorMessage(reason)}页面上还是上次读到的内容。`
+      error.value = t('invoices.organizer.refreshFailed', { message: errorMessage(reason) })
     } finally {
       loading.value = false
     }
@@ -337,7 +338,7 @@ export function useBoard(options: BoardOptions) {
       error.value = ''
     } catch (reason) {
       // 同上：里面那句已经说了怎么办，这里只说清是哪一步没成。
-      error.value = `打不开这个上传任务：${errorMessage(reason)}`
+      error.value = t('invoices.organizer.openFailed', { message: errorMessage(reason) })
     } finally {
       loading.value = false
     }
@@ -405,13 +406,13 @@ export function useBoard(options: BoardOptions) {
   async function addDateGroup() {
     if (!batch.value || dateBusy.value) return
     const value = newDate.value.trim()
-    if (!isIsoDate(value)) { error.value = '请填写合法的 YYYY-MM-DD 日期。'; return }
+    if (!isIsoDate(value)) { error.value = t('invoices.organizer.badIsoDate'); return }
     dateBusy.value = true
     try {
       await createIntakeDateGroup(batch.value.id, value)
       newDate.value = ''
       error.value = ''
-      notice.value = `已新建 ${monthDayLabel(value)} 日期类别。`
+      notice.value = t('invoices.organizer.dateCreated', { date: monthDayLabel(value) })
       await refresh()
     } catch (reason) { error.value = errorMessage(reason) }
     finally { dateBusy.value = false }
@@ -425,7 +426,7 @@ export function useBoard(options: BoardOptions) {
       await deleteIntakeDateGroup(batch.value.id, value)
       dateToDelete.value = null
       error.value = ''
-      notice.value = `已删除 ${monthDayLabel(value)} 空日期类别。`
+      notice.value = t('invoices.organizer.dateDeleted', { date: monthDayLabel(value) })
       await refresh()
     } catch (reason) { error.value = errorMessage(reason) }
     finally { dateBusy.value = false }
@@ -454,8 +455,8 @@ export function useBoard(options: BoardOptions) {
   /** 多选条上「删除选中」按不动的原因，或 `''`（第 13 节 ⑥）。 */
   const deleteSelectedBlocked = computed(() => {
     const started = selection.value.filter(isHandedOff)
-    if (!canMove.value) return '这个上传任务已经完成或作废，不能删除内容。'
-    if (started.length) return `其中 ${started.length} 项已经开始填表，先撤回填表再删`
+    if (!canMove.value) return t('invoices.organizer.deleteBlockedClosed')
+    if (started.length) return t('invoices.organizer.deleteBlockedStarted', { n: started.length })
     return ''
   })
 

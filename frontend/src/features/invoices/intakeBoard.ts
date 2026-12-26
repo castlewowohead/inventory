@@ -16,6 +16,7 @@
  */
 
 import type { IntakeCandidate, IntakeGroup, IntakeItem } from '../../shared/api'
+import { t, type DictKey } from '../../shared/i18n'
 
 /** Where a move is headed. `date: null, source: null` is 待归类. */
 export interface BoardTarget {
@@ -77,8 +78,10 @@ export function buildBoard(groups: IntakeGroup[]): Board {
 /** `2026-11-08` → `11 月 8 日`. Anything unexpected is shown as it arrived. */
 export function monthDayLabel(iso: string | null): string {
   const match = iso ? /^(\d{4})-(\d{2})-(\d{2})$/.exec(iso) : null
-  if (!match) return iso ?? '日期待定'
-  return `${Number(match[2])} 月 ${Number(match[3])} 日`
+  if (!match) return iso ?? t('invoices.board.dateTbd')
+  return t('invoices.board.monthDay', {
+    month: Number(match[2]), day: Number(match[3]), mm: match[2], dd: match[3]
+  })
 }
 
 /** The year, shown next to the label so a batch spanning years is not ambiguous. */
@@ -98,8 +101,10 @@ export function yearLabel(iso: string | null): string {
  */
 export function fullDateLabel(iso: string | null): string {
   const match = iso ? /^(\d{4})-(\d{2})-(\d{2})$/.exec(iso) : null
-  if (!match) return iso ?? '日期待定'
-  return `${match[1]} 年 ${Number(match[2])} 月 ${Number(match[3])} 日`
+  if (!match) return iso ?? t('invoices.board.dateTbd')
+  return t('invoices.board.fullDate', {
+    year: match[1], month: Number(match[2]), day: Number(match[3]), mm: match[2], dd: match[3]
+  })
 }
 
 /**
@@ -117,9 +122,10 @@ export function isIsoDate(value: string): boolean {
 
 /** `第 3 页` / `第 12 行 · Sheet1` — the coordinate for looking at the original. */
 export function cardLocation(item: IntakeItem): string {
-  if (item.kind === 'page') return `第 ${item.page_no ?? '?'} 页`
-  const sheet = item.sheet_name ? ` · ${item.sheet_name}` : ''
-  return `第 ${item.row_no ?? '?'} 行${sheet}`
+  const unknown = t('invoices.board.unknownNo')
+  if (item.kind === 'page') return t('invoices.board.pageNo', { n: item.page_no ?? unknown })
+  const sheet = item.sheet_name ? t('invoices.board.rowSheet', { name: item.sheet_name }) : ''
+  return t('invoices.board.rowNo', { n: item.row_no ?? unknown, sheet })
 }
 
 /** What a person has actually decided about this content. */
@@ -159,20 +165,20 @@ export function formState(item: IntakeItem): {
   action: 'resume' | 'refill' | 'withdraw' | null
 } | null {
   if (!isHandedOff(item)) return null
-  const draft = item.review_invoice_id ? ` · 单据 #${item.review_invoice_id}` : ''
+  const draft = item.review_invoice_id ? t('invoices.board.draftRef', { id: item.review_invoice_id }) : ''
   if (item.review_status === 'completed') {
     // 2026-11-24 反馈（第 20 节）：完成了也得能重来。原来这里只有「查看单据」，
     // 想重填得自己去单据里逐行撤销确认——那是系统内部的做法，不是老板的做法。
-    return { label: '已完成',
-      note: `这张单据${draft}已经完成；要重填，点「重新填写」清空它重来，已入库的采购会一并撤销。`,
+    return { label: t('invoices.board.handedCompleted'),
+      note: t('invoices.board.handedCompletedNote', { draft }),
       action: 'refill' }
   }
   if (item.review_status === 'voided') {
-    return { label: '草稿已作废', note: `这一项的填表草稿${draft}已经作废；撤回后可以重新开始填表。`,
+    return { label: t('invoices.board.handedVoided'), note: t('invoices.board.handedVoidedNote', { draft }),
       action: 'withdraw' }
   }
-  return { label: '填表中',
-    note: `正在填表${draft}；要改日期或供应商，可在填表页修改，或点「撤回填表」退回。`,
+  return { label: t('invoices.board.handedFilling'),
+    note: t('invoices.board.handedFillingNote', { draft }),
     action: 'resume' }
 }
 
@@ -187,18 +193,18 @@ export function formState(item: IntakeItem): {
  * never sends "the whole group" by itself.
  */
 export function handoffProblem(items: IntakeItem[], allowSuggested = false): string {
-  if (!items.length) return '先选中要填表的内容。'
-  if (items.length > 20) return '一次最多填写 20 项，请分几次填写。'
-  if (items.some(isHandedOff)) return '选中的内容里有正在填表的，请取消选中它们，或先撤回填表。'
+  if (!items.length) return t('invoices.board.startNeedPick')
+  if (items.length > 20) return t('invoices.board.startTooMany')
+  if (items.some(isHandedOff)) return t('invoices.board.startHasHandedOff')
   if (!allowSuggested && items.some((item) => !item.decided_purchase_date || !item.decided_source_name)) {
-    return '先确认采购日期和供应商，再开始填表。'
+    return t('invoices.board.startNeedDecided')
   }
   if (!allowSuggested) {
     const groups = new Set(items.map((item) => `${item.decided_purchase_date}|${item.decided_source_name}`))
-    if (groups.size !== 1) return '一次只能填写同一天、同一供应商的内容。'
+    if (groups.size !== 1) return t('invoices.board.startOneGroup')
   }
   if (new Set(items.map((item) => item.kind)).size !== 1) {
-    return '表格行和图片/PDF 页要分别填表。'
+    return t('invoices.board.startOneKind')
   }
   return ''
 }
@@ -230,17 +236,17 @@ export function sameSource(left: string | null, right: string | null): boolean {
 export function missingLabel(item: IntakeItem): string {
   const noDate = item.decided_purchase_date === null
   const noSource = item.decided_source_name === null
-  if (noDate && noSource) return '缺日期和供应商'
-  if (noSource) return '缺供应商'
-  if (noDate) return '缺日期'
+  if (noDate && noSource) return t('invoices.board.missingBoth')
+  if (noSource) return t('invoices.board.missingSource')
+  if (noDate) return t('invoices.board.missingDate')
   return ''
 }
 
-const BASIS_TEXT: Record<IntakeCandidate['basis'], string> = {
-  paper: '纸面读出',
-  same_file: '参考同文件',
-  history: '与历史写法相近',
-  similar_layout: '与历史单据外观相似'
+const BASIS_KEY: Record<IntakeCandidate['basis'], DictKey> = {
+  paper: 'invoices.board.basisPaper',
+  same_file: 'invoices.board.basisSameFile',
+  history: 'invoices.board.basisHistory',
+  similar_layout: 'invoices.board.basisSimilarLayout'
 }
 
 export interface SuggestionChip {
@@ -270,9 +276,13 @@ export function suggestionsOf(item: IntakeItem): SuggestionChip[] {
       id: candidate.id,
       field: candidate.field,
       text: candidate.field === 'purchase_date'
-        ? `${monthDayLabel(candidate.value)}${yearLabel(candidate.value) ? `（${yearLabel(candidate.value)}）` : ''}`
+        ? (yearLabel(candidate.value)
+          ? t('invoices.board.chipDated', {
+            date: monthDayLabel(candidate.value), year: yearLabel(candidate.value)
+          })
+          : monthDayLabel(candidate.value))
         : candidate.value,
-      basis: BASIS_TEXT[candidate.basis] ?? candidate.basis,
+      basis: BASIS_KEY[candidate.basis] ? t(BASIS_KEY[candidate.basis]) : candidate.basis,
       value: candidate.value
     })
   }
@@ -288,28 +298,29 @@ export function suggestionsOf(item: IntakeItem): SuggestionChip[] {
  */
 export function recognitionNote(item: IntakeItem): string {
   const reading = item.recognition
-  if (reading.error) return `读取失败：${reading.error.message}`
-  if (reading.status === null) return '还没读这张纸'
-  if (reading.status === 'pending') return '等待识别；中断后可从上传页点「开始/继续填表」续读'
-  if (reading.status === 'failed') return '这张纸读取失败'
+  if (reading.error) return t('invoices.board.readingFailed', { message: reading.error.message })
+  if (reading.status === null) return t('invoices.board.readingNotYet')
+  if (reading.status === 'pending') return t('invoices.board.readingPending')
+  if (reading.status === 'failed') return t('invoices.board.readingPageFailed')
   const notes: string[] = []
   if (!item.candidates.some((candidate) => candidate.field === 'source_name')) {
-    notes.push('读过了，纸面上没找到供应商')
+    notes.push(t('invoices.board.readingNoSource'))
   }
   if (reading.date_assumed_order) {
     // 第 15 节：日/月顺序定不死时按美式月/日/年读。说出依据，不说「要人工确认」
     // ——这张纸上 6/3 就是 6 月 3 日，再问一次只是把系统的犹豫转嫁给用户。
-    const habit = reading.date_assumed_order === 'dmy' ? '日/月/年' : '月/日/年'
+    const habit = t(reading.date_assumed_order === 'dmy'
+      ? 'invoices.card.dateOrderDmy' : 'invoices.card.dateOrderMdy')
     const value = reading.date_readings[0]?.value ?? ''
-    notes.push(`纸面日期「${reading.date_raw_text ?? ''}」按${habit}读作 ${value}`)
+    notes.push(t('invoices.board.readingDateHabit', { raw: reading.date_raw_text ?? '', habit, value }))
   } else if (reading.date_ambiguous) {
-    notes.push(`纸面日期「${reading.date_raw_text ?? ''}」有两种读法，要人工确认`)
+    notes.push(t('invoices.board.readingDateAmbiguous', { raw: reading.date_raw_text ?? '' }))
   } else if (reading.date_problem) {
-    notes.push(`纸面日期读不出来：${reading.date_problem}`)
+    notes.push(t('invoices.board.readingDateProblem', { problem: reading.date_problem }))
   } else if (!item.candidates.some((candidate) => candidate.field === 'purchase_date')) {
-    notes.push('读过了，纸面上没找到日期')
+    notes.push(t('invoices.board.readingNoDate'))
   }
-  return notes.join('；')
+  return notes.join(t('invoices.board.readingJoin'))
 }
 
 /**
@@ -444,11 +455,11 @@ export function onlyConfirms(item: IntakeItem, zone: DropZone): boolean {
 
 /** 「11 月 8 日 / Costco」 — used in the undo banner, so it names the real target. */
 export function zoneLabel(zone: DropZone): string {
-  if (zone.kind === 'pending') return '待整理'
-  if (zone.kind === 'source') return `供应商 ${zone.sourceName}`
+  if (zone.kind === 'pending') return t('invoices.board.zonePending')
+  if (zone.kind === 'source') return t('invoices.board.zoneSource', { name: zone.sourceName ?? '' })
   const date = monthDayLabel(zone.purchaseDate)
   const year = yearLabel(zone.purchaseDate)
-  const dated = `${date}${year ? `（${year}）` : ''}`
-  if (zone.kind === 'date' || zone.sourceName === null) return `${dated} / 供应商待填`
-  return `${dated} / ${zone.sourceName}`
+  const dated = year ? t('invoices.board.zoneDated', { date, year }) : date
+  if (zone.kind === 'date' || zone.sourceName === null) return t('invoices.board.zoneDateOnly', { dated })
+  return t('invoices.board.zoneDateSource', { dated, name: zone.sourceName })
 }

@@ -21,6 +21,7 @@ import {
   cardLocation, decidedOf, formState, fullDateLabel, isDemoReading, isHandedOff, monthDayLabel,
   recognitionNote, suggestionsOf, yearLabel
 } from './intakeBoard'
+import { t } from '../../shared/i18n'
 
 const props = defineProps<{
   item: IntakeItem
@@ -78,25 +79,27 @@ const emit = defineEmits<{
 const decided = computed(() => decidedOf(props.item))
 const confirmationText = computed(() => {
   const parts: string[] = []
-  if (props.proposedDate && props.proposedDateValue) parts.push(`日期 ${fullDateLabel(props.proposedDateValue)}`)
-  if (props.proposedSource && props.proposedSourceValue) parts.push(`供应商 ${props.proposedSourceValue}`)
-  return parts.join('、')
+  if (props.proposedDate && props.proposedDateValue) parts.push(t('invoices.card.proposedDate', { date: fullDateLabel(props.proposedDateValue) }))
+  if (props.proposedSource && props.proposedSourceValue) parts.push(t('invoices.card.proposedSource', { name: props.proposedSourceValue }))
+  return parts.join(t('invoices.card.proposedJoin'))
 })
 const confirmedText = computed(() => {
   const parts: string[] = []
   if (decided.value.date) {
     const year = yearLabel(decided.value.date)
-    parts.push(`${monthDayLabel(decided.value.date)}${year ? `（${year}）` : ''}`)
+    parts.push(year
+      ? t('invoices.card.decidedDated', { date: monthDayLabel(decided.value.date), year })
+      : monthDayLabel(decided.value.date))
   }
   if (decided.value.source) parts.push(decided.value.source)
-  return parts.join(' · ')
+  return parts.join(t('invoices.card.decidedJoin'))
 })
 const missing = computed(() => {
   const noDate = !props.item.decided_purchase_date && !props.proposedDate
   const noSource = !props.item.decided_source_name && !props.proposedSource
-  if (noDate && noSource) return '缺日期和供应商'
-  if (noDate) return '缺日期'
-  if (noSource) return '缺供应商'
+  if (noDate && noSource) return t('invoices.card.missingBoth')
+  if (noDate) return t('invoices.card.missingDate')
+  if (noSource) return t('invoices.card.missingSource')
   return ''
 })
 const suggestions = computed(() => suggestionsOf(props.item).filter((chip) =>
@@ -110,12 +113,13 @@ const note = computed(() => {
   const reading = props.item.recognition
   if (!props.proposedDate || !reading.date_ambiguous) return recognitionNote(props.item)
   if (reading.date_assumed_order) {
-    const habit = reading.date_assumed_order === 'dmy' ? '日/月/年' : '月/日/年'
-    return `日期按${habit}这一写法读出，可点「改日期」修改。`
+    const habit = t(reading.date_assumed_order === 'dmy'
+      ? 'invoices.card.dateOrderDmy' : 'invoices.card.dateOrderMdy')
+    return t('invoices.card.dateBasisHabit', { habit })
   }
-  return '日期依据同文件的明确日期格式推断，可点「改日期」修改。'
+  return t('invoices.card.dateBasisSameFile')
 })
-const kindLabel = computed(() => (props.item.kind === 'page' ? '图片/PDF 页' : '表格行'))
+const kindLabel = computed(() => t(props.item.kind === 'page' ? 'invoices.card.kindPage' : 'invoices.card.kindRow'))
 /**
  * 填表中: a draft exists for this card, so the organizer cannot move it.
  *
@@ -147,26 +151,26 @@ onUnmounted(() => detachGrip())
 <template>
   <view class="card" :class="{ selected, 'handed-off': handedOff, compact }">
     <button class="pick" :aria-pressed="selected ? 'true' : 'false'"
-      :aria-label="`${selected ? '取消选中' : '选中'} ${item.original_name} ${cardLocation(item)}`"
+      :aria-label="t('invoices.card.toggleLabel', { action: t(selected ? 'invoices.card.toggleOff' : 'invoices.card.toggleOn'), name: item.original_name, where: cardLocation(item) })"
       @click="emit('toggle')"><text class="box">{{ selected ? '✓' : '' }}</text></button>
-    <view class="card-main" role="button" tabindex="0" :aria-label="`看原件：${item.original_name} ${cardLocation(item)}`"
+    <view class="card-main" role="button" tabindex="0" :aria-label="t('invoices.card.openLabel', { name: item.original_name, where: cardLocation(item) })"
       @click="emit('preview')" @keydown.enter.stop.prevent="emit('preview')" @keydown.space.stop.prevent="emit('preview')">
       <text class="card-title">{{ item.original_name }}</text>
-      <text class="card-meta muted">{{ cardLocation(item) }} · {{ kindLabel }}</text>
+      <text class="card-meta muted">{{ t('invoices.card.meta', { where: cardLocation(item), kind: kindLabel }) }}</text>
       <view class="chips">
-        <text v-if="confirmedText" class="chip confirmed">已确认 · {{ confirmedText }}</text>
-        <text v-if="proposedDate || proposedSource" class="chip suggest">系统建议 · 尚未确认</text>
+        <text v-if="confirmedText" class="chip confirmed">{{ t('invoices.card.confirmed', { text: confirmedText }) }}</text>
+        <text v-if="proposedDate || proposedSource" class="chip suggest">{{ t('invoices.card.suggested') }}</text>
         <text v-if="missing" class="chip missing">{{ missing }}</text>
         <template v-for="chip in suggestions" :key="chip.id">
           <button v-if="chip.field === 'purchase_date'" class="chip suggest suggest-action"
-            :disabled="!confirmable || handedOff" :aria-label="`确认这张内容的日期为 ${chip.text}，依据：${chip.basis}`"
+            :disabled="!confirmable || handedOff" :aria-label="t('invoices.card.suggestChipLabel', { text: chip.text, basis: chip.basis })"
             @click.stop="emit('confirmDate', chip.value)">
-            确认 {{ chip.text }} · {{ chip.basis }}
+            {{ t('invoices.card.suggestChipConfirm', { text: chip.text, basis: chip.basis }) }}
           </button>
-          <text v-else class="chip suggest">建议 {{ chip.text }} · {{ chip.basis }}</text>
+          <text v-else class="chip suggest">{{ t('invoices.card.suggestChip', { text: chip.text, basis: chip.basis }) }}</text>
         </template>
         <text v-if="form" class="chip handed">{{ form.label }}</text>
-        <text v-if="isDemoReading(item)" class="chip demo">演示识别结果</text>
+        <text v-if="isDemoReading(item)" class="chip demo">{{ t('invoices.card.demoReading') }}</text>
       </view>
       <text v-if="form" class="card-note muted">{{ form.note }}</text>
       <text v-if="note" class="card-note muted">{{ note }}</text>
@@ -182,38 +186,38 @@ onUnmounted(() => detachGrip())
     <view class="card-side">
       <view class="side-row">
         <button v-if="form && form.action === 'resume'" class="ui-button resume"
-          :aria-label="`继续填写 ${item.original_name} ${cardLocation(item)} 的单据`"
-          @click.stop="emit('resume')">继续填表</button>
+          :aria-label="t('invoices.card.keepFillingLabel', { name: item.original_name, where: cardLocation(item) })"
+          @click.stop="emit('resume')">{{ t('invoices.card.keepFilling') }}</button>
         <!-- 已完成的卡片：主按钮是「重新填写」（蓝），不再是只能看的「查看单据」。
              它会清空这张单据并撤销它的入库，所以确认仍在对话框里问一次（第 20 节）。 -->
         <button v-else-if="form && form.action === 'refill'" class="ui-button refill"
-          :aria-label="`清空并重新填写 ${item.original_name} ${cardLocation(item)} 的单据`"
-          @click.stop="emit('refill')">重新填写</button>
+          :aria-label="t('invoices.card.refillLabel', { name: item.original_name, where: cardLocation(item) })"
+          @click.stop="emit('refill')">{{ t('invoices.card.refill') }}</button>
         <!-- 还没开始填的卡片：自己就能开始填表，按钮在「拖动」左边（第 13 节 ⑤）。 -->
         <button v-if="!handedOff" class="ui-button start" :disabled="startProblem !== ''" :title="startProblem"
-          :aria-label="`开始填写 ${item.original_name} ${cardLocation(item)} 的单据`"
-          @click.stop="emit('start')">开始填表</button>
-        <view v-if="!handedOff && draggable" ref="grip" class="grip" role="img" :aria-label="`拖动 ${cardLocation(item)}`">⠿<text class="grip-label">拖动</text></view>
+          :aria-label="t('invoices.card.startLabel', { name: item.original_name, where: cardLocation(item) })"
+          @click.stop="emit('start')">{{ t('invoices.card.start') }}</button>
+        <view v-if="!handedOff && draggable" ref="grip" class="grip" role="img" :aria-label="t('invoices.card.gripLabel', { where: cardLocation(item) })">⠿<text class="grip-label">{{ t('invoices.card.gripText') }}</text></view>
         <!-- 完成之后看一眼那张单据：整理页到它的唯一一条路，所以留着，只是让「重新
              填写」排在前面（用户的话是「绿色按钮变成蓝色的重新填写」）。 -->
         <button v-if="form && form.action === 'refill'" class="ui-button ghost source"
-          :aria-label="`查看 ${item.original_name} ${cardLocation(item)} 的单据`"
-          @click.stop="emit('resume')">查看单据</button>
+          :aria-label="t('invoices.card.openInvoiceLabel', { name: item.original_name, where: cardLocation(item) })"
+          @click.stop="emit('resume')">{{ t('invoices.card.openInvoice') }}</button>
         <!-- 改日期在改供应商左边：缺日期的那一组组头上只有「修改供应商」，这张卡片
              自己得有一条写日期的路（2026-12-02 反馈）。 -->
         <button v-if="!handedOff" class="ui-button ghost source"
-          :aria-label="`修改 ${item.original_name} ${cardLocation(item)} 的日期`"
-          @click.stop="emit('editDate')">改日期</button>
+          :aria-label="t('invoices.card.editDateLabel', { name: item.original_name, where: cardLocation(item) })"
+          @click.stop="emit('editDate')">{{ t('invoices.card.editDate') }}</button>
         <!-- 只改这一张的供应商。放在卡片上而不是「更多」里：组上的「修改供应商」一眼
              看得见，单张的那条路不该比它深一层（同第 13 节 ② 的理由）。 -->
         <button v-if="!handedOff" class="ui-button ghost source"
-          :aria-label="`修改 ${item.original_name} ${cardLocation(item)} 的供应商`"
-          @click.stop="emit('editSource')">改供应商</button>
+          :aria-label="t('invoices.card.editSourceLabel', { name: item.original_name, where: cardLocation(item) })"
+          @click.stop="emit('editSource')">{{ t('invoices.card.editSource') }}</button>
         <button v-if="!handedOff" class="ui-button ghost source not-purchase" :disabled="!confirmable"
-          :aria-label="`将 ${item.original_name} ${cardLocation(item)} 标为不是进货单`"
-          @click.stop="emit('archive')">不是进货单</button>
-        <button class="ui-button ghost more" :aria-label="`${item.original_name} ${cardLocation(item)} 的更多操作`"
-          @click="emit('menu')">更多</button>
+          :aria-label="t('invoices.card.archiveLabel', { name: item.original_name, where: cardLocation(item) })"
+          @click.stop="emit('archive')">{{ t('invoices.card.archive') }}</button>
+        <button class="ui-button ghost more" :aria-label="t('invoices.card.moreLabel', { name: item.original_name, where: cardLocation(item) })"
+          @click="emit('menu')">{{ t('invoices.card.more') }}</button>
         <!-- 撤回填表排在这一排的**最后**，并用 `margin-left: auto` 推到行尾，和左端的
              「继续填表」分列两头（2026-12-15 用户拍板）。原来它紧挨着「继续填表」，
              两个实心按钮相距 6px——一个是「接着做」，一个是「把已经填的扔掉」，
@@ -224,12 +228,12 @@ onUnmounted(() => detachGrip())
              已完成的卡片（action === 'refill'）不给这一个——它那条路是左边的「重新填写」。 -->
         <button v-if="form && (form.action === 'resume' || form.action === 'withdraw')"
           class="ui-button danger withdraw"
-          :aria-label="`撤回 ${item.original_name} ${cardLocation(item)} 的填表`"
-          @click.stop="emit('withdraw')">撤回填表</button>
+          :aria-label="t('invoices.card.withdrawLabel', { name: item.original_name, where: cardLocation(item) })"
+          @click.stop="emit('withdraw')">{{ t('invoices.card.withdraw') }}</button>
       </view>
       <!-- 这两句在按钮**下面**：它们解释的是上面那一排为什么现在这样，不是又一个操作。 -->
       <text v-if="!handedOff && confirmationText && !startProblem" class="card-note confirm-note">
-        开始填表会确认系统建议：{{ confirmationText }}
+        {{ t('invoices.card.willConfirm', { text: confirmationText }) }}
       </text>
       <text v-if="!handedOff && startProblem" class="card-note unavailable-note">{{ startProblem }}</text>
     </view>

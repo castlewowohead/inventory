@@ -10,6 +10,8 @@
  * must be called straight from a user gesture — never after an `await`.
  */
 
+import { t } from '../i18n'
+
 /** A file the user selected. `source` is what the upload adapter needs. */
 export interface PickedFile {
   name: string
@@ -28,7 +30,7 @@ export class PickerUnavailableError extends Error {
 
 export class PickerCancelledError extends Error {
   constructor() {
-    super('已取消选择。')
+    super(t('shared.picker.cancelled'))
     this.name = 'PickerCancelledError'
   }
 }
@@ -209,7 +211,7 @@ export function pickDocuments(count: number): Promise<PickedFile[]> {
   // #ifndef H5
   return Promise.reject(
     new PickerUnavailableError(
-      '当前设备暂时无法选择 PDF 或图片文件。可以先用“拍照”上传。'
+      t('shared.picker.noDocuments')
     )
   )
   // #endif
@@ -228,7 +230,7 @@ export function pickDocuments(count: number): Promise<PickedFile[]> {
 export function pickIntakeFiles(count = 50): Promise<PickedFile[]> {
   // #ifndef H5
   return Promise.reject(new PickerUnavailableError(
-    '当前设备暂时无法选择已有文件。可以用「拍照」上传，或在浏览器中选择文件。'
+    t('shared.picker.noIntakeFiles')
   ))
   // #endif
   return new Promise<PickedFile[]>((resolve, reject) => {
@@ -243,7 +245,7 @@ export function pickIntakeFiles(count = 50): Promise<PickedFile[]> {
 /** CSV/XLSX selection. H5 only until an App file picker is implemented. */
 export function pickSpreadsheet(): Promise<PickedFile[]> {
   // #ifndef H5
-  return Promise.reject(new PickerUnavailableError('当前设备暂时无法选择表格文件，请在浏览器中导入。'))
+  return Promise.reject(new PickerUnavailableError(t('shared.picker.noSpreadsheet')))
   // #endif
   return new Promise((resolve, reject) => {
     uni.chooseFile({

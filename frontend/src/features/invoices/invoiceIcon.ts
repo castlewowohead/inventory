@@ -1,4 +1,5 @@
 import type { Invoice } from '../../shared/api'
+import { t } from '../../shared/i18n'
 
 export type InvoiceIconKind = 'table' | 'pdf' | 'photo' | 'other'
 
@@ -24,8 +25,8 @@ export function invoiceIconKind(invoice: Invoice): InvoiceIconKind {
  */
 export function invoiceIconLabel(invoice: Invoice): string {
   const kind = invoiceIconKind(invoice)
-  if (kind === 'table') return '表格'
-  if (kind === 'pdf') return 'PDF'
-  if (kind === 'photo') return '照片'
-  return '文件'
+  if (kind === 'table') return t('invoices.icon.kindTable')
+  if (kind === 'pdf') return t('invoices.icon.kindPdf')
+  if (kind === 'photo') return t('invoices.icon.kindPhoto')
+  return t('invoices.icon.kindOther')
 }

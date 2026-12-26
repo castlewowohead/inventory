@@ -26,6 +26,23 @@ export const sharedEn: Record<keyof typeof sharedZh, string> = {
   'shared.action.prevPage': 'Previous',
   'shared.action.nextPage': 'Next',
 
+  // --- Uploading and picking files ---------------------------------------
+  //
+  // ⚠️ 这几句**一个字都不许砍短**（`ux-rules.md` 第 1 条）：上传中断、超时、失败时
+  // 必须说清「已经保存了什么、还需做什么」。
+  'shared.upload.destinationBatch': 'the upload',
+  'shared.upload.destinationInvoice': 'the invoice',
+  'shared.upload.unknownResultBatch': 'Cannot tell whether this file went up. Go back to the upload and look; if it is not there, send it again.',
+  'shared.upload.unknownResultInvoice': 'Cannot tell whether this file went up. Go back to this invoice and look; if it is not there, send it again.',
+  'shared.upload.aborted': 'Sending has stopped. The files already sent are still in {destination}, so you can go on with the rest.',
+  'shared.upload.timeout': 'This file took too long and has stopped. Open {destination} to see which ones went up, then send the missing ones.',
+  'shared.upload.failed': 'This file did not finish going up. Check your network; if the file is large, shrink the photo or split a multi-page PDF. Before sending it again, open {destination} and make sure it is not already there.',
+  'shared.upload.tooLarge': 'This file is too large to go up. Shrink the photo, or split a multi-page PDF.',
+  'shared.picker.cancelled': 'Nothing was picked.',
+  'shared.picker.noDocuments': 'This device cannot pick PDFs or photos yet. Use "Take a photo" instead.',
+  'shared.picker.noIntakeFiles': 'This device cannot pick files you already have yet. Use "Take a photo", or pick files in a browser.',
+  'shared.picker.noSpreadsheet': 'This device cannot pick spreadsheets yet. Import them in a browser.',
+
   // --- Error fallbacks ---------------------------------------------------
   //
   // ⚠️ **已知代价，用户 2026-12-26 知情后接受**：英文模式下的报错不如中文模式具体。

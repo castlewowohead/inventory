@@ -12,6 +12,7 @@ import {
 } from '../intakeBoard'
 import BoardCards from './BoardCards.vue'
 import type { Bucket, CardActions } from './types'
+import { t } from '../../../shared/i18n'
 
 const props = defineProps<{
   section: DateSection
@@ -73,28 +74,28 @@ const isOpen = (sourceName: string | null): boolean =>
           <text class="date-label" role="heading" aria-level="2">{{ monthDayLabel(props.section.purchaseDate) }}</text>
           <button v-if="props.section.itemCount > 1" class="ui-button edit-chip"
             :disabled="props.loadingGroupEdit || props.moving || !props.canMove"
-            :aria-label="`修改日期：${monthDayLabel(props.section.purchaseDate)}`"
+            :aria-label="t('invoices.dateSection.editDateLabel', { date: monthDayLabel(props.section.purchaseDate) })"
             @click="emit('editDate', props.section.groups, props.section.purchaseDate, props.section.itemCount)">
             <svg class="edit-chip-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
               stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <path d="M18.5 2.5a2.12 2.12 0 0 1 3 3L7 20l-4 1 1-4Z" />
               <path d="m15 5 4 4" />
             </svg>
-            <text class="edit-chip-text">修改日期</text>
+            <text class="edit-chip-text">{{ t('invoices.dateSection.editDateText') }}</text>
           </button>
         </view>
-        <text class="muted">{{ yearLabel(props.section.purchaseDate) }} · {{ props.section.itemCount }} 项</text>
+        <text class="muted">{{ t('invoices.dateSection.meta', { year: yearLabel(props.section.purchaseDate), n: props.section.itemCount }) }}</text>
       </view>
       <view v-if="props.section.itemCount === 0 || props.selectionCount" class="section-actions">
         <button v-if="props.section.itemCount === 0" class="ui-button ghost small" :disabled="props.dateBusy || !props.canMove"
-          @click="emit('deleteDate', props.section.purchaseDate)">删除类别</button>
+          @click="emit('deleteDate', props.section.purchaseDate)">{{ t('invoices.dateSection.deleteDate') }}</button>
         <button v-if="props.selectionCount" class="ui-button secondary small" :disabled="props.moving || !props.canMove"
           @click="emit('moveSelected', dateZone())">
-          只定这一天（{{ props.selectionCount }}）
+          {{ t('invoices.dateSection.onlyThisDay', { n: props.selectionCount }) }}
         </button>
       </view>
     </view>
-    <text v-if="props.section.itemCount === 0" class="muted empty-inline">这个日期暂无内容，可把原件拖到这里，或选中后点「只定这一天」。</text>
+    <text v-if="props.section.itemCount === 0" class="muted empty-inline">{{ t('invoices.dateSection.emptyInline') }}</text>
     <view v-for="group in props.section.groups" :key="group.sourceName ?? 'unknown'" class="group"
       :class="zoneClass(groupZone(group.sourceName))"
       :data-drop-key="dropKey(groupZone(group.sourceName))">
@@ -104,37 +105,37 @@ const isOpen = (sourceName: string | null): boolean =>
              理由同上面那段。1 张时它和卡片上的「改供应商」是同一件事。 -->
         <view class="title-line">
           <text class="group-name" role="heading" aria-level="3" :class="{ unknown: group.sourceName === null }">
-            {{ group.sourceName ?? '供应商待填' }} · {{ group.itemCount }} 项
+            {{ t('invoices.dateSection.groupName', { name: group.sourceName ?? t('invoices.list.vendorBlank'), n: group.itemCount }) }}
           </text>
           <button v-if="group.itemCount > 1" class="ui-button edit-chip"
             :disabled="props.loadingGroupEdit || props.moving || !props.canMove"
-            :aria-label="`修改供应商：${group.sourceName ?? '供应商待填'}`"
+            :aria-label="t('invoices.dateSection.editSourceLabel', { name: group.sourceName ?? t('invoices.list.vendorBlank') })"
             @click="emit('editSource', groupTarget(group.sourceName), group.sourceName ?? '', group.itemCount)">
             <svg class="edit-chip-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
               stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <path d="M18.5 2.5a2.12 2.12 0 0 1 3 3L7 20l-4 1 1-4Z" />
               <path d="m15 5 4 4" />
             </svg>
-            <text class="edit-chip-text">修改供应商</text>
+            <text class="edit-chip-text">{{ t('invoices.dateSection.editSourceText') }}</text>
           </button>
         </view>
-        <text v-if="group.suggestedCount" class="muted">系统建议 {{ group.suggestedCount }} 项</text>
+        <text v-if="group.suggestedCount" class="muted">{{ t('invoices.dateSection.suggested', { n: group.suggestedCount }) }}</text>
         <view class="group-actions">
           <button v-if="props.selectionCount" class="ui-button secondary small" :disabled="props.moving || !props.canMove"
             @click="emit('moveSelected', groupZone(group.sourceName))">
-            移入所选（{{ props.selectionCount }}）
+            {{ t('invoices.dateSection.moveHere', { n: props.selectionCount }) }}
           </button>
           <!-- 2026-12-13：组上那个「勾选多个文件填表」没有了。填表一次一张，
                入口是卡片上的「开始填表」。勾选本身留着，它还给
                「移入所选」「修改供应商」这些分组操作用。 -->
           <button class="ui-button ghost small" @click="emit('toggleExpanded', groupTarget(group.sourceName))">
-            {{ isOpen(group.sourceName) ? '收起' : '查看内容' }}
+            {{ t(isOpen(group.sourceName) ? 'invoices.dateSection.collapse' : 'invoices.dateSection.expand') }}
           </button>
         </view>
       </view>
       <view v-if="isOpen(group.sourceName)" class="cards">
         <text v-if="bucketFor(group.sourceName)?.loading && !bucketFor(group.sourceName)?.items.length"
-          class="muted" role="status">正在读取…</text>
+          class="muted" role="status">{{ t('invoices.dateSection.loading') }}</text>
         <text v-else-if="bucketFor(group.sourceName)?.error" class="conflict-text" role="alert">
           {{ bucketFor(group.sourceName)!.error }}
         </text>
@@ -144,7 +145,7 @@ const isOpen = (sourceName: string | null): boolean =>
         <button
           v-if="(bucketFor(group.sourceName)?.items.length ?? 0) < (bucketFor(group.sourceName)?.total ?? 0)"
           class="ui-button secondary" @click="emit('loadMore', groupTarget(group.sourceName))">
-          加载更多
+          {{ t('invoices.dateSection.more') }}
         </button>
       </view>
     </view>

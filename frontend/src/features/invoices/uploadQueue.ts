@@ -18,6 +18,7 @@ import { ref, computed } from 'vue'
 import { ApiError, errorMessage, startExtraction, type Invoice } from '../../shared/api'
 import { uploadOne } from '../../shared/platform/upload'
 import type { PickedFile } from '../../shared/platform/filePicker'
+import { t } from '../../shared/i18n'
 import { formatBytes } from '../../shared/format'
 
 /** Mirrors backend ALLOWED_UPLOAD_EXTENSIONS; the server still has the last word. */
@@ -47,14 +48,14 @@ export function extensionOf(name: string): string {
 export function checkFile(file: PickedFile): string | null {
   const extension = extensionOf(file.name)
   if (!extension) {
-    return '看不出这是什么文件。请选择 JPG、PNG、PDF 或 HEIC 文件。'
+    return t('invoices.queue.unknownType')
   }
   if (!(ALLOWED_EXTENSIONS as readonly string[]).includes(extension)) {
-    return `不支持 .${extension}；可以上传 ${ALLOWED_EXTENSIONS.join(' / ')}。`
+    return t('invoices.queue.badExtension', { ext: extension, allowed: ALLOWED_EXTENSIONS.join(' / ') })
   }
-  if (file.size === 0) return '这个文件是空的。'
+  if (file.size === 0) return t('invoices.queue.emptyFile')
   if (file.size > DEFAULT_MAX_BYTES) {
-    return `${formatBytes(file.size)} 超过单个文件 20 MB 的默认上限，请压缩或分页后再传。`
+    return t('invoices.queue.tooBig', { size: formatBytes(file.size) })
   }
   return null
 }
@@ -114,7 +115,7 @@ export function useUploadQueue() {
       })
     }
     if (overflow > 0) {
-      return `一张单据最多 ${MAX_FILES_PER_INVOICE} 个文件，有 ${overflow} 个没有加入。`
+      return t('invoices.queue.tooManyFiles', { max: MAX_FILES_PER_INVOICE, n: overflow })
     }
     return null
   }
@@ -150,9 +151,9 @@ export function useUploadQueue() {
       invoiceId: invoiceId.value, uploaded: 0, failed: true,
       extraction: 'skipped', message: ''
     }
-    if (running.value) return { ...idle, message: '上传正在进行中。' }
-    if (hasInvalid.value) return { ...idle, message: '请先移除不支持的文件，再开始上传。' }
-    if (!items.value.length) return { ...idle, message: '还没有选择文件。' }
+    if (running.value) return { ...idle, message: t('invoices.queue.running') }
+    if (hasInvalid.value) return { ...idle, message: t('invoices.queue.hasInvalid') }
+    if (!items.value.length) return { ...idle, message: t('invoices.queue.nothingPicked') }
 
     running.value = true
     if (invoiceId.value === null) invoiceId.value = target.invoiceId
@@ -229,7 +230,7 @@ export function useUploadQueue() {
         uploaded,
         failed: false,
         extraction: 'failed',
-        message: `原件已全部保存，但启动识别失败：${errorMessage(error)}`
+        message: t('invoices.queue.savedButNoExtraction', { message: errorMessage(error) })
       }
     }
   }

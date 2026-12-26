@@ -17,6 +17,7 @@ import { registerLeaveGuard } from '../../shared/platform/leaveGuard'
 import {
   MAX_FILES_PER_INVOICE, useUploadQueue, type ItemState, type RunOutcome
 } from './uploadQueue'
+import { t, type DictKey } from '../../shared/i18n'
 
 const props = withDefaults(defineProps<{
   mode: 'create' | 'append'
@@ -58,27 +59,29 @@ const slotsLeft = computed(() =>
   Math.max(0, MAX_FILES_PER_INVOICE - props.existingFiles - items.value.length))
 const canStart = computed(() => !running.value && remainingCount.value > 0 && !hasInvalid.value)
 const startLabel = computed(() => {
-  if (running.value) return '正在上传…'
+  if (running.value) return t('invoices.upload.running')
   const count = remainingCount.value
   // 一个文件都没选的时候，原来写的是「上传 0 个文件并识别」——一句谁也读不懂的话，
   // 挂在一个灰着的绿按钮上。这时候该说的是下一步做什么。
-  if (count === 0) return '先选要传的文件'
-  if (doneCount.value > 0) return `接着传剩下 ${count} 个`
+  if (count === 0) return t('invoices.upload.pickFirst')
+  if (doneCount.value > 0) return t('invoices.upload.startRest', { n: count })
   return props.mode === 'create'
-    ? `传 ${count} 个文件，然后开始读`
-    : `传 ${count} 个文件`
+    ? t('invoices.upload.startAndRead', { n: count })
+    : t('invoices.upload.startOnly', { n: count })
 })
-const stateLabel: Record<ItemState, string> = {
-  ready: '等着传', invalid: '传不了', uploading: '上传中', done: '已保存', failed: '没传成功'
+const STATE_KEY: Record<ItemState, DictKey> = {
+  ready: 'invoices.upload.stateReady', invalid: 'invoices.upload.stateInvalid',
+  uploading: 'invoices.upload.stateUploading', done: 'invoices.upload.stateDone',
+  failed: 'invoices.upload.stateFailed'
 }
 
 const stopGuard = registerLeaveGuard(
   () => {
-    if (running.value) return '文件还在上传。离开会把上传停下；已经传上去的页还在这张单据上。'
+    if (running.value) return t('invoices.upload.leaveRunning')
     if (doneCount.value > 0 && remainingCount.value > 0) {
-      return `还有 ${remainingCount.value} 个文件没传完。离开之后可以在这张单据里补传。`
+      return t('invoices.upload.leavePartial', { n: remainingCount.value })
     }
-    if (remainingCount.value > 0) return '选好的文件还没有传上去。离开会丢掉这次选择。'
+    if (remainingCount.value > 0) return t('invoices.upload.leaveUnsent')
     return null
   },
   () => {
@@ -105,7 +108,7 @@ function reportPickFailure(reason: unknown) {
   if (isCancelledPick(reason)) return
   notice.value = reason instanceof PickerUnavailableError
     ? reason.message
-    : '打不开文件选择，请再试一次。'
+    : t('invoices.upload.pickerFailed')
 }
 
 /** Pickers run straight from the click handler: H5 needs the user gesture. */
@@ -180,32 +183,32 @@ onMounted(() => {
 <template>
   <view class="ui-card upload-panel" :class="props.mode">
     <view class="panel-head">
-      <text class="section-title">{{ props.mode === 'create' ? '上传单据' : '补传文件' }}</text>
-      <button v-if="props.mode === 'create'" class="ui-button ghost" :disabled="running" @click="close">关闭</button>
+      <text class="section-title">{{ t(props.mode === 'create' ? 'invoices.upload.titleCreate' : 'invoices.upload.titleAppend') }}</text>
+      <button v-if="props.mode === 'create'" class="ui-button ghost" :disabled="running" @click="close">{{ t('invoices.upload.close') }}</button>
     </view>
 
     <!-- 两个按钮还是一个，由设备判据说了算，和单据库顶部、上传任务页同一个判断。 -->
     <view class="entries">
-      <button v-if="canShoot" class="ui-button secondary" :disabled="running || slotsLeft === 0" @click="choosePhotos('camera')">拍照</button>
-      <button class="ui-button secondary" :disabled="running || slotsLeft === 0" @click="chooseDocuments">选择文件</button>
+      <button v-if="canShoot" class="ui-button secondary" :disabled="running || slotsLeft === 0" @click="choosePhotos('camera')">{{ t('invoices.upload.shoot') }}</button>
+      <button class="ui-button secondary" :disabled="running || slotsLeft === 0" @click="chooseDocuments">{{ t('invoices.upload.choose') }}</button>
     </view>
     <text class="muted hint">
-      可以传照片和 PDF，单个不超过 20 MB。这张单据还能再加 {{ slotsLeft }} 个文件。
+      {{ t('invoices.upload.slots', { n: slotsLeft }) }}
     </text>
-    <text class="muted hint">选进来的文件会当成同一张单据的几页。</text>
-    <button v-if="props.mode === 'create'" class="ui-button ghost" :disabled="running" @click="emit('openBatch')">这些是好几张单据？换成一次传多张</button>
+    <text class="muted hint">{{ t('invoices.upload.samePaper') }}</text>
+    <button v-if="props.mode === 'create'" class="ui-button ghost" :disabled="running" @click="emit('openBatch')">{{ t('invoices.upload.toBatch') }}</button>
 
     <text v-if="notice" class="field-error" role="alert">{{ notice }}</text>
     <text v-if="hasHeic" class="history-note">
-      HEIC 照片可以传。如果页面上看不了，下载原件就能打开。
+      {{ t('invoices.upload.heicNote') }}
     </text>
 
     <view v-if="items.length" class="queue">
       <view v-for="(item, index) in items" :key="item.key" class="queue-row" :class="item.state">
-        <text class="order">第 {{ props.existingFiles + index + 1 }} 页</text>
+        <text class="order">{{ t('invoices.upload.pageOrder', { n: props.existingFiles + index + 1 }) }}</text>
         <view class="file-main">
           <text class="file-name">{{ item.file.name }}</text>
-          <text class="muted">{{ formatBytes(item.file.size) }} · {{ stateLabel[item.state] }}</text>
+          <text class="muted">{{ formatBytes(item.file.size) }} · {{ t(STATE_KEY[item.state]) }}</text>
           <view v-if="item.state === 'uploading'" class="progress" role="progressbar" :aria-valuenow="item.progress" aria-valuemin="0" aria-valuemax="100">
             <view class="progress-fill" :style="{ width: item.progress + '%' }"></view>
           </view>
@@ -213,12 +216,12 @@ onMounted(() => {
           <text v-if="item.message" class="field-error">{{ item.message }}</text>
         </view>
         <view class="row-actions">
-          <button class="ui-button ghost" :disabled="running || index === 0 || item.state === 'done'" @click="move(item.key, -1)">上移</button>
-          <button class="ui-button ghost" :disabled="running || index === items.length - 1 || item.state === 'done'" @click="move(item.key, 1)">下移</button>
-          <button class="ui-button ghost" :disabled="running || item.state === 'done'" :aria-label="`不传 ${item.file.name}`" @click="remove(item.key)">不传这份</button>
+          <button class="ui-button ghost" :disabled="running || index === 0 || item.state === 'done'" @click="move(item.key, -1)">{{ t('invoices.upload.moveUp') }}</button>
+          <button class="ui-button ghost" :disabled="running || index === items.length - 1 || item.state === 'done'" @click="move(item.key, 1)">{{ t('invoices.upload.moveDown') }}</button>
+          <button class="ui-button ghost" :disabled="running || item.state === 'done'" :aria-label="t('invoices.upload.dropOneLabel', { name: item.file.name })" @click="remove(item.key)">{{ t('invoices.upload.dropOne') }}</button>
         </view>
       </view>
-      <text class="muted hint">传上去的顺序就是单据的页序，传之前可以调。</text>
+      <text class="muted hint">{{ t('invoices.upload.orderNote') }}</text>
     </view>
 
     <view v-if="outcome" class="outcome" role="status" aria-live="polite">
@@ -226,24 +229,24 @@ onMounted(() => {
         <text class="field-error">{{ outcome.message }}</text>
         <!-- 单据号是库里的主键，界面上回答不了任何问题（README 第 3 行）。 -->
         <text v-if="outcome.uploaded > 0 && outcome.invoiceId" class="history-note">
-          这张单据已经建好了，前 {{ outcome.uploaded }} 页存上了，还没开始读。可以在这里重试剩下的页，也可以先打开这张单据，补齐之后再让它开始读。
+          {{ t('invoices.upload.partialNote', { n: outcome.uploaded }) }}
         </text>
         <view class="outcome-actions">
-          <button v-if="canStart" class="ui-button" @click="start">重传剩下的页</button>
-          <button v-if="outcome.existingInvoiceId" class="ui-button secondary" @click="openExisting">打开那张已有的单据</button>
-          <button v-if="outcome.invoiceId && props.mode === 'create'" class="ui-button secondary" @click="openPartial">打开这张单据</button>
+          <button v-if="canStart" class="ui-button" @click="start">{{ t('invoices.upload.retryRest') }}</button>
+          <button v-if="outcome.existingInvoiceId" class="ui-button secondary" @click="openExisting">{{ t('invoices.upload.openExisting') }}</button>
+          <button v-if="outcome.invoiceId && props.mode === 'create'" class="ui-button secondary" @click="openPartial">{{ t('invoices.upload.openPartial') }}</button>
         </view>
       </template>
       <template v-else>
         <text v-if="outcome.extraction === 'failed'" class="field-error">{{ outcome.message }}</text>
-        <text v-else class="muted">{{ outcome.uploaded }} 个文件存好了{{ outcome.extraction === 'started' ? '，正在读' : '' }}。</text>
+        <text v-else class="muted">{{ t(outcome.extraction === 'started' ? 'invoices.upload.savedReading' : 'invoices.upload.saved', { n: outcome.uploaded }) }}</text>
       </template>
     </view>
 
     <view class="panel-actions">
       <button class="ui-button" :disabled="!canStart" @click="start">{{ startLabel }}</button>
-      <button v-if="running" class="ui-button secondary" @click="cancel">中断上传</button>
-      <button v-else-if="props.mode === 'append' && items.length" class="ui-button secondary" @click="reset">清空选择</button>
+      <button v-if="running" class="ui-button secondary" @click="cancel">{{ t('invoices.upload.stop') }}</button>
+      <button v-else-if="props.mode === 'append' && items.length" class="ui-button secondary" @click="reset">{{ t('invoices.upload.clear') }}</button>
     </view>
   </view>
 </template>

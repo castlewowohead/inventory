@@ -20,6 +20,7 @@ import {
 import {
   isHandedOff, isIsoDate, knownSourceOf, paperSourceOf, unreadableFields, type DropZone
 } from '../intakeBoard'
+import { t } from '../../../shared/i18n'
 import type { UseBoard } from './useBoard'
 import type { UseBoardMoves } from './useBoardMoves'
 
@@ -93,11 +94,12 @@ export function useRecognition(
     if (picked && picked.fields.length === 1) {
       const date = picked.fields[0] === 'purchase_date'
       const has = date ? picked.item.decided_purchase_date : picked.item.decided_source_name
-      return `请${has ? '修改' : '填写'}这张单据的${date ? '日期' : '供应商'}`
+      const field = t(date ? 'invoices.organizer.fieldDate' : 'invoices.organizer.fieldSource')
+      return t(has ? 'invoices.organizer.fixPromptEdit' : 'invoices.organizer.fixPromptFill', { field })
     }
-    if (fixMissing.value.length === 2) return '请填写这张单据的日期和供应商'
-    if (fixMissing.value[0] === 'source_name') return '请填写这张单据的供应商'
-    return '请填写这张单据的日期'
+    if (fixMissing.value.length === 2) return t('invoices.organizer.fixPromptBoth')
+    if (fixMissing.value[0] === 'source_name') return t('invoices.organizer.fixPromptSource')
+    return t('invoices.organizer.fixPromptDate')
   })
   /** 这一张缺的那几格都填上了才算补完；只缺供应商时不要求填日期，反之亦然。 */
   const fixReady = computed(() => {
@@ -137,7 +139,7 @@ export function useRecognition(
     const batchId = batch.value.id
     recognizing.value = true
     recognizedCount.value = 0
-    notice.value = '正在读取日期和供应商；扫描页可能需要几分钟。'
+    notice.value = t('invoices.organizer.recognizeStarted')
     try {
       let count = 0
       let failures = 0
@@ -154,14 +156,17 @@ export function useRecognition(
         // （2026-12-02 本机日志实测），一页一次时它们整整齐齐夹在两次模型调用之间，
         // 而遮罩盖着的那一轮还没人看得见。
         await refresh()
-        notice.value = `已读取 ${count} 项；可在右侧核对和修改建议分组。`
+        notice.value = t('invoices.organizer.recognizeDone', { n: count })
         // A failed item stays eligible for retry. Never retry it in a tight loop.
         if (retryFailed) break
       }
       await refresh()
       notice.value = count
-        ? `本次读取 ${count} 项${failures ? `，其中 ${failures} 项失败，可重试` : ''}。可在右侧核对和修改建议分组。`
-        : '没有待识别的内容；已有建议会显示在右侧。'
+        ? t('invoices.organizer.recognizeRound', {
+          n: count,
+          failures: failures ? t('invoices.organizer.recognizeFailures', { n: failures }) : ''
+        })
+        : t('invoices.organizer.recognizeNothing')
     } catch (reason) {
       if (!isStopped()) error.value = errorMessage(reason)
     } finally {
@@ -362,9 +367,9 @@ export function useRecognition(
    * 进格子。
    */
   function openSourceEdit(item: IntakeItem) {
-    if (!canMove.value) { conflict.value = '这个上传任务已经结束，不能再修改供应商。'; return }
+    if (!canMove.value) { conflict.value = t('invoices.organizer.sourceLockedClosed'); return }
     if (isHandedOff(item)) {
-      conflict.value = '这一项正在填表，整理页不能改它的供应商；可在填表页修改，或先「撤回填表」。'
+      conflict.value = t('invoices.organizer.sourceLockedFilling')
       return
     }
     fixPick.value = { item, fields: ['source_name'] }
@@ -385,9 +390,9 @@ export function useRecognition(
    * 日期」那一组的供应商是人定的，别被一次补日期顺手改掉。
    */
   function openDateEdit(item: IntakeItem) {
-    if (!canMove.value) { conflict.value = '这个上传任务已经结束，不能再修改日期。'; return }
+    if (!canMove.value) { conflict.value = t('invoices.organizer.dateLockedClosed'); return }
     if (isHandedOff(item)) {
-      conflict.value = '这一项正在填表，整理页不能改它的日期；可在填表页修改，或先「撤回填表」。'
+      conflict.value = t('invoices.organizer.dateLockedFilling')
       return
     }
     const paper = item.candidates.find(
