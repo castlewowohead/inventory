@@ -52,7 +52,7 @@ export const FIELD_LABEL: Record<DraftField | 'line_kind' | 'food_item_id', stri
   unit_price: '单价',
   line_amount: '金额',
   purchase_date: '日期',
-  source_name: '来源',
+  source_name: '供应商',
   currency: '币种',
   line_kind: '行类型',
   food_item_id: '食材'

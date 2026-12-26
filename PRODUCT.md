@@ -134,7 +134,7 @@ AI 只填它有把握的内容：多个模型读出的结果一致才自动填�
 | **均价** | **Average price** | `Avg.`、`Mean` | 按采购总金额除以总数量算出来的那个价。两档分别是 **Weekly average**（周均价）和 **Monthly average**（月均价），周期选择器写 `By week` / `By month`。 |
 | **采购历史** | **Purchase history** | `Transactions`、`Records` | 逐笔列出买了多少、花了多少的那个页签。 |
 | **采购** | **purchase**（当名词，一笔） | `transaction`、`order` | 一条采购记录。计数一律写成不依赖单复数的形状：`Purchases: 4`，不写 `4 purchase(s)`。 |
-| **来源比价** | **Compare vendors** | 来源、采购来源；`Sources`、`Source comparison` | 把同一条食材在各家的均价摆在一起比的那个页签，版块标题同词。⚠️ 中文这一页至今写的是「来源 / 采购来源」，而术语表 2026-12-14 已把这两个词划进「不再使用」——**英文一律用 vendor，中文那边本轮不动**（本轮只做翻译）。「来源未填」写 **Vendor not filled in**（与卡片上的「供应商待填」同一个写法），「平均价格最低」写 `Lowest average price`，角标「最低均价」写 `Lowest average`。 |
+| **供应商比价** | **Compare vendors** | 来源比价、采购来源比价；`Sources`、`Source comparison` | 把同一条食材在各家的均价摆在一起比的那个页签，版块标题同词。⚠️ **中文这一页原来写的是「来源比价 / 采购来源比价」，2026-12-26 一并拉直成「供应商比价」**：术语表 2026-12-14 就把「来源 / 采购来源」划进了「不再使用」，而同一页上另外两句本来就写着「供应商」，一页两个说法。空供应商那一档写「**供应商待填**」（**Vendor not filled in**），沿用卡片上既有的写法，不另造一个「来源未填」。「平均价格最低」写 `Lowest average price`，角标「最低均价」写 `Lowest average`。 |
 | **涨价提醒** | **Price increases**（页签、面板标题）；设置那几行说 **alert** | `Price alerts`（当页签时）、`Warnings` | 哪些食材涨价了。⚠️ **页签和设置用的不是同一个词，这是知情后选的**：`Price increase alerts` 那 20 个字符会在 1280 的四格页签里换两到三行，比别的页签高一截。设置那几行照旧说 alert：`Turn on alerts`、`Alert me when a price goes up by (%)`、`Alert settings saved.`。 |
 | **连上了没有**（右上角那一行） | **Connecting…** / **Connected** / **Connection lost** | `Online`、`Offline`、`Disconnected` | 三档原样对应「正在连接… / 已连接 / 连接中断」。这一行上没有重试按钮（见 `frontend/README.md`「跨页的几条规矩」）。 |
 | **单据库**（页名、侧栏第一项） | **Invoices** | `Invoice library`、`Documents` | 单据那一页。词根就是已拍板的「单据 Invoice」，不另造一个「库」字。 |

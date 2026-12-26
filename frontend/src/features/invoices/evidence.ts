@@ -237,7 +237,7 @@ export const FIELD_STATUS_LABEL: Record<string, string> = {
 
 /** The five invoice-header cells (backend `src/contracts.py` DOCUMENT_FIELDS). */
 const DOCUMENT_FIELDS = [
-  { key: 'supplier', label: '来源' },
+  { key: 'supplier', label: '供应商' },
   { key: 'supplier_english', label: '纸面英文商家名' },
   { key: 'supplier_chinese', label: '纸面中文商家名' },
   { key: 'supplier_evidence', label: '纸面上的商家线索' },

@@ -259,7 +259,7 @@ function retryUnits() { resetUnitCatalog(); catalog.value = null; void load() }
             <text class="spec-value">{{ chainText(chain) }}</text>
             <button class="ui-button secondary" @click="startEdit(chain)">改规格</button>
           </view>
-          <text v-if="chain.sourceName" class="spec-muted">这是「{{ chain.sourceName }}」家的包装。别家按不限来源那条算。</text>
+          <text v-if="chain.sourceName" class="spec-muted">这是「{{ chain.sourceName }}」家的包装。别家按不限供应商那条算。</text>
           <text v-else class="spec-muted">不限供应商。</text>
           <!-- 链子没走到能比价的单位 = 这条食材算不出价格，这句话要说死。 -->
           <text v-if="!chainReaches(chain)" class="spec-warn" role="alert">

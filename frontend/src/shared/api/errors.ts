@@ -24,8 +24,10 @@ function record(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
+// ⚠️ `source_name` 的中文 2026-12-26 从「来源」改成「供应商」：术语表 2026-12-14 就把
+// 「来源 / 采购来源」划进了「不再使用」，这张表是漏网的（用户 2026-12-26 拍板拉直）。
 const fieldNames = {
-  purchase_date: '采购日期', invoice_date: '单据日期', source_name: '来源',
+  purchase_date: '采购日期', invoice_date: '单据日期', source_name: '供应商',
   invoice_number: '单号', invoice_total: '单据总额', quantity: '数量',
   purchase_unit: '采购单位', unit_price: '单价', line_amount: '金额',
   food_item_id: '食材', category_id: '分类', base_unit: '价格按什么单位算',

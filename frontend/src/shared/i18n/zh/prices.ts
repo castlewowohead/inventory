@@ -1,8 +1,19 @@
 /**
  * 价格那一页（`features/prices/`）的中文词条。
  *
- * ⚠️ 这里的中文**全是从组件里原样抽出来的**，一个字没改：本轮只做英译，
- * 中文文案的每一条都是历次网页端 UX 对话定下的，不在这一轮重写。
+ * ⚠️ 这里的中文**基本是从组件里原样抽出来的**：中文文案的每一条都是历次网页端 UX
+ * 对话定下的，不在这一轮重写。
+ *
+ * ⚠️ **唯一的例外是「来源 / 采购来源」→「供应商」**（2026-12-26 用户拍板）。
+ * 这不是改文案，是**拉直一处旧不一致**：`PRODUCT.md`「界面术语」2026-12-14 就把
+ * 「来源、采购来源」划进了「不再使用」，而这一页一直没跟上——同一页上
+ * `legacyBaseUnit` 和 `correctionNote` 两条本来就写着「供应商」，页签却写「来源比价」，
+ * 同一个概念在一页上有两个说法。空值那一档跟着用卡片上既有的写法「**供应商待填**」，
+ * 不另造一个「来源未填」。
+ *
+ * ⚠️ **key 里的 `sources` 不动**：`tabSources` / `sourcesTitle` / `noSources` /
+ * `loadingSources` 对应的是接口字段（`sources`、`source_name`），key 不是界面文字。
+ * `PRODUCT.md` 禁的是英文**界面**上出现 `Source`，不是代码标识符。
  */
 export const pricesZh = {
   // --- `PriceWorkspace.vue` ----------------------------------------------
@@ -14,7 +25,7 @@ export const pricesZh = {
   'prices.workspace.tablist': '价格视图',
   'prices.workspace.tabAverage': '均价',
   'prices.workspace.tabHistory': '采购历史',
-  'prices.workspace.tabSources': '来源比价',
+  'prices.workspace.tabSources': '供应商比价',
   'prices.workspace.tabAlerts': '涨价提醒',
   'prices.workspace.sectionTitle': '采购价格',
   'prices.workspace.comparedPer': '按每{unit}比较',
@@ -26,7 +37,7 @@ export const pricesZh = {
   'prices.workspace.unitsUnavailable': '单位名称没读到（{message}），下面先按系统写法显示。',
   'prices.workspace.currencyLabel': '币种',
   'prices.workspace.currencyAll': '全部币种（逐条查看）',
-  'prices.workspace.currencyHint': '查看均价或来源比价时，请选择一种币种。',
+  'prices.workspace.currencyHint': '查看均价或供应商比价时，请选择一种币种。',
   'prices.workspace.currencyRequired': '请选择一种币种查看价格。',
   'prices.workspace.loadingHistory': '正在加载价格历史…',
   'prices.workspace.totalPurchases': '共 {n} 笔采购',
@@ -80,20 +91,20 @@ export const pricesZh = {
   /** 折线下面那排小格子的时段标签（月份那一档直接印 `2026-12`，不走字典）。 */
   'prices.analytics.weekCell': '{from} 至 {to}',
   'prices.analytics.purchaseCount': '{n} 笔采购',
-  'prices.analytics.sourcesTitle': '采购来源比价',
+  'prices.analytics.sourcesTitle': '供应商比价',
   'prices.analytics.rangeLabel': '查看范围',
   'prices.analytics.last12Weeks': '近 12 周',
   'prices.analytics.last3Months': '近 3 个月',
-  'prices.analytics.loadingSources': '正在加载来源价格…',
+  'prices.analytics.loadingSources': '正在加载供应商价格…',
   'prices.analytics.sourcesBasis': '{period} · 按每{unit}比较',
   'prices.analytics.sourcesStoredPer': '（库里按{base}存）',
   // ⚠️ 中文这一条**以句号开头**是刻意的：它紧跟在上面两条后面拼成一句话，
   // 中文原来的输出就是「…比较（库里按磅存）。价格也可能受…」。英文那一档
   // 改成以空格开头的独立句子——英文句尾不能挂一个孤零零的句号。
   'prices.analytics.sourcesQuality': '。价格也可能受规格和品质影响。',
-  'prices.analytics.noSources': '该期间没有可比较的采购来源。',
+  'prices.analytics.noSources': '该期间没有可比较的供应商。',
   'prices.analytics.lowestAverage': '平均价格最低：{name}',
-  'prices.analytics.vendorMissing': '来源未填',
+  'prices.analytics.vendorMissing': '供应商待填',
   'prices.analytics.spread': '最高与最低均价相差 {amount}。',
   'prices.analytics.spreadWithPercent': '最高与最低均价相差 {amount}（{percent}%）。',
   'prices.analytics.badgeLowest': '最低均价',

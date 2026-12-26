@@ -1606,7 +1606,7 @@ defineExpose({ refresh: load, showCompleted })
           <text v-if="looksDuplicated(invoice)" class="icon-review-note">可能重复</text>
           <text v-if="invoice.reconciliation.pending_count" class="icon-review-note">待核对 {{ invoice.reconciliation.pending_count }}</text>
           <view v-if="renamingId === invoice.id" class="icon-rename">
-            <input v-model="renameText" class="ui-input" aria-label="单据来源名称" placeholder="输入单据名称" maxlength="120" @confirm="saveRename(invoice.id)" />
+            <input v-model="renameText" class="ui-input" aria-label="单据的供应商名称" placeholder="输入单据名称" maxlength="120" @confirm="saveRename(invoice.id)" />
             <button class="ui-button" :disabled="renamingBusy" @click="saveRename(invoice.id)">保存</button>
             <button class="ui-button secondary" :disabled="renamingBusy" @click="renamingId = null">取消</button>
             <text v-if="invoice.status === 'completed'" class="muted rename-note">已入库的采购记录不会跟着改名。</text>

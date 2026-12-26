@@ -320,13 +320,41 @@ npm.cmd run dev:h5
 
 ⚠️ **2026-12-26 全页英译**（英文版开发计划第 1 次，这一页是样板页）：`PriceWorkspace.vue`、
 `PriceAnalytics.vue`、`PriceAlertsPanel.vue`、`priceCopy.ts` 的界面文字全部走 `t()`，
-词条在 `src/shared/i18n/{zh,en}/prices.ts`。**中文文案一个字没改**（改动前后对比过，
-界面上的中文串集合完全一致，只多了侧栏那个开关）。英文用词照 `PRODUCT.md` 的术语表：
+词条在 `src/shared/i18n/{zh,en}/prices.ts`。英文用词照 `PRODUCT.md` 的术语表：
 **Price history** / **Average price**（`Weekly average`、`Monthly average`）/
 **Purchase history** / **Compare vendors** / **Price increases** / **purchase**（名词）。
-⚠️ 页面上的「来源 / 采购来源」是一处**中文旧不一致**：术语表 2026-12-14 已经把这两个词
-划进「不再使用」，该叫「供应商」。英文这边一律 `Vendor`（`Vendor not filled in`），
-**中文那边本轮没动**——本轮只做翻译。要拉直中文，先问用户。
+
+⚠️ **中文文案只动了一处，是拉直旧不一致，不是重写**（2026-12-26 用户拍板）：
+这一页一直把供应商写成「**来源 / 采购来源**」，而术语表 2026-12-14 就把这两个词划进了
+「不再使用」。同一页上「这条食材的价格按什么单位算…**供应商**装少一点」和
+「**供应商**换包装请在下一笔采购确认新规格」本来就写着「供应商」，页签却写「来源比价」，
+同一个概念一页两个说法。现在全部改成「供应商」：
+
+| 原来 | 现在 | English |
+|---|---|---|
+| 来源比价（页签） | **供应商比价** | Compare vendors |
+| 采购来源比价（版块标题） | **供应商比价** | Compare vendors |
+| 该期间没有可比较的采购来源。 | **该期间没有可比较的供应商。** | No vendors in this period can be compared. |
+| 正在加载来源价格… | **正在加载供应商价格…** | Loading vendor prices… |
+| 来源未填 | **供应商待填**（沿用卡片上既有的写法，不另造词） | Vendor not filled in |
+| 查看均价或来源比价时… | **查看均价或供应商比价时…** | Pick one currency to see averages or compare vendors. |
+
+同时改了 `shared/api/errors.ts` 字段名表里的 `source_name: '来源'` → `'供应商'`。
+⚠️ 字典的 **key 里的 `sources` 不动**（`tabSources` / `sourcesTitle` / `noSources` /
+`loadingSources`）：它们对应的是接口字段 `sources` / `source_name`，key 不是界面文字。
+⚠️ **同一天把全仓库另外 4 处一并拉直了**（用户 2026-12-26 批准，这 4 个文件属于第 2、3 次的
+卡片，所以是先问过才动的）：`invoices/lineDraft.ts` 的 `source_name`、`invoices/evidence.ts`
+的 `{ key: 'supplier' }`、`InvoiceList.vue` 重命名框的 `aria-label`（「单据来源名称」→
+「单据的供应商名称」）、`ingredients/PackSpecEditor.vue` 的「别家按不限**来源**那条算」→
+「不限**供应商**」（那一行的下一行本来就写着「不限供应商。」，又是同一页两个说法）。
+**现在 `frontend/src/` 里再没有用「来源」指供应商的地方。**
+⚠️ 这 4 处**本轮只做了冒烟验证**（单据库、填表页、食材库三页渲染正常、无 JS 报错），
+没有逐状态实跑——那几页的英译和实跑在第 2、3 次。
+
+⚠️ **顺带查到一个同类问题，没动**：术语表同时把「**商家**」划进了「不再使用」，而
+`invoices/evidence.ts:241-243` 还有「纸面英文商家名 / 纸面中文商家名 / 纸面上的商家线索」
+三条。那三条说的是「原件上印的那个名字」，和字段名「供应商」是不是同一回事要先定，
+**留到第 3 次问用户**。`IntakeLedger.vue` 里还有十来处「商家」，但它已下架，按计划一个字不动。
 ⚠️ 排版只修了一处真断：`.period-control` 加 `white-space:nowrap`，英文「Compare by」
 原来被断成 `Compa / re by`（`.ui-input` 的 `width:100%` 把宽度抢光 + `overflow-wrap:anywhere`
 允许词中间断行）。中文这一侧跟着从两行变一行，是同一条宽度规则的连带变化。
