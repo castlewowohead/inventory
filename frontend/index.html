@@ -4,6 +4,34 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>单据工作台</title>
+    <!--
+      界面语言的引导（英文版开发计划第 4 次，2026-12-26 用户拍板）。
+
+      ⚠️ 这一段**必须跑在 /src/main.ts 之前**：uni-h5 自己那套内建组件（H5 的
+      `<picker>` 底栏「取消 / 完成」等）的语言，是它的运行时**启动时从
+      `localStorage['UNI_LOCALE']` 读一次**定下的；`uni.setLocale()` 之后只改
+      `app.$vm.$locale` 这个 ref，不会回头改那个 i18n 实例。`shared/i18n/index.ts`
+      的模块体比 uni 运行时晚，赶不上当次加载——所以把那一格放在这里先写好。
+
+      偏好这一格仍然只有 `shared/i18n/index.ts` 在管（key、默认值、切换都在那里），
+      这里只是把它**映射**过去：读不到就什么都不做，照旧默认中文。
+
+      ⚠️ 浏览器标题和 `<html lang>` 跟着一起走。标题不走 `t()`：它在 Vue 挂载之前
+      就要出现在标签页上。
+    -->
+    <script>
+      (function () {
+        try {
+          var saved = window.localStorage.getItem('inventory:locale')
+          var english = saved === 'en'
+          window.localStorage.setItem('UNI_LOCALE', english ? 'en' : 'zh-Hans')
+          document.documentElement.lang = english ? 'en' : 'zh-CN'
+          document.title = english ? 'Invoice workspace' : '单据工作台'
+        } catch (e) {
+          /* 无痕模式之类读不到 storage：什么都不做，照旧中文。 */
+        }
+      })()
+    </script>
   </head>
   <body>
     <div id="app"></div>

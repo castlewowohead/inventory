@@ -7,6 +7,14 @@
  */
 export const sharedZh = {
   // --- 外框（`pages/workspace/index.vue`）---------------------------------
+  /**
+   * 浏览器标签页的标题。
+   *
+   * ⚠️ 同一句话在 `frontend/index.html` 的引导脚本里**也写了一份字面量**：那一段
+   * 要在 Vue 挂载之前就把标题放上去（否则标签页会先闪一下另一种语言），而那时
+   * 字典还没加载。改这一条要**两处一起改**。
+   */
+  'shared.shell.documentTitle': '单据工作台',
   'shared.shell.brandCaption': '采购单据工作台',
   'shared.shell.nav': '工作台导航',
   'shared.shell.invoices': '单据库',
@@ -41,6 +49,30 @@ export const sharedZh = {
   'shared.picker.noDocuments': '当前设备暂时无法选择 PDF 或图片文件。可以先用“拍照”上传。',
   'shared.picker.noIntakeFiles': '当前设备暂时无法选择已有文件。可以用「拍照」上传，或在浏览器中选择文件。',
   'shared.picker.noSpreadsheet': '当前设备暂时无法选择表格文件，请在浏览器中导入。',
+
+  // --- 离开确认（`shared/platform/leaveGuard.ts`）-------------------------
+  //
+  // ⚠️ 标题和两个按钮都要说清「走了会怎样」，不许砍短（`ux-rules.md` 第 1、3 条）。
+  'shared.leave.title': '还有未保存的内容',
+  'shared.leave.confirm': '仍要离开',
+  'shared.leave.cancel': '留在本页',
+
+  // --- 文件大小与下载（`shared/format.ts`、`shared/platform/download.ts`）--
+  'shared.format.sizeUnknown': '大小未知',
+  'shared.download.appUnsupported': 'App 端尚未实现表格下载，请在 Web 上导出。',
+
+  // --- 原件预览（`shared/platform/documentPreview.ts`）---------------------
+  //
+  // ⚠️ 「原件已保存」这半句**一个都不许删**（`ux-rules.md` 第 1 条）：预览失败
+  // 时人最怕的是「我的单据没了」，而事实是原件好好地存着，只是这台设备画不出来。
+  'shared.preview.canvasFailed': '浏览器没能把这一页转成图片。',
+  'shared.preview.imageHeic': '无法预览 {name}。原件已保存；请换用支持 HEIC 的设备查看，或上传 JPG、PNG 格式。',
+  'shared.preview.imageFailed': '无法预览 {name}。原件已保存，可下载后查看。',
+  'shared.preview.imageUnsupported': '当前设备暂时无法预览图片，请下载原件查看。',
+  'shared.preview.noImageContent': '原件没有可预览的图像内容。',
+  'shared.preview.noCanvas': '浏览器没有可用的 canvas 2d 上下文。',
+  'shared.preview.thumbnailUnsupported': '当前设备暂时无法生成原件缩略图。',
+  'shared.preview.pdfAppUnsupported': 'App 端还没有 PDF 预览适配器：pdf.js 在那里没有 canvas，要改用平台的 PDF 组件或原生插件。',
 
   // --- 报错兜底（`shared/api/errors.ts`）-----------------------------------
   //

@@ -9,6 +9,8 @@ import type { sharedZh } from '../zh/shared'
  */
 export const sharedEn: Record<keyof typeof sharedZh, string> = {
   // --- Shell -------------------------------------------------------------
+  // ⚠️ `frontend/index.html` 的引导脚本里也写了一份同样的字面量，改要改两处。
+  'shared.shell.documentTitle': 'Invoice workspace',
   'shared.shell.brandCaption': 'Purchase invoice workspace',
   'shared.shell.nav': 'Workspace navigation',
   'shared.shell.invoices': 'Invoices',
@@ -42,6 +44,28 @@ export const sharedEn: Record<keyof typeof sharedZh, string> = {
   'shared.picker.noDocuments': 'This device cannot pick PDFs or photos yet. Use "Take a photo" instead.',
   'shared.picker.noIntakeFiles': 'This device cannot pick files you already have yet. Use "Take a photo", or pick files in a browser.',
   'shared.picker.noSpreadsheet': 'This device cannot pick spreadsheets yet. Import them in a browser.',
+
+  // --- Leaving with unsaved work -----------------------------------------
+  'shared.leave.title': 'You have unsaved work',
+  'shared.leave.confirm': 'Leave anyway',
+  'shared.leave.cancel': 'Stay here',
+
+  // --- File size and downloads -------------------------------------------
+  'shared.format.sizeUnknown': 'Size unknown',
+  'shared.download.appUnsupported': 'Downloading spreadsheets is not built for the app yet. Export on the web instead.',
+
+  // --- Showing the original ----------------------------------------------
+  //
+  // ⚠️ 「原件已保存」那半句在英文里是 `The original is saved`，**不许删**
+  // （`ux-rules.md` 第 1 条）：预览失败时要说清「什么还在、下一步做什么」。
+  'shared.preview.canvasFailed': 'The browser could not turn this page into an image.',
+  'shared.preview.imageHeic': 'Cannot show {name}. The original is saved; open it on a device that handles HEIC, or send it up as a JPG or PNG.',
+  'shared.preview.imageFailed': 'Cannot show {name}. The original is saved, so you can download it and look at it there.',
+  'shared.preview.imageUnsupported': 'This device cannot show photos yet. Download the original to look at it.',
+  'shared.preview.noImageContent': 'There is no picture in this original to show.',
+  'shared.preview.noCanvas': 'The browser has no canvas 2d context to draw on.',
+  'shared.preview.thumbnailUnsupported': 'This device cannot make a thumbnail of the original yet.',
+  'shared.preview.pdfAppUnsupported': 'There is no PDF viewer for the app yet: pdf.js has no canvas there, so it needs the platform PDF component or a native plugin.',
 
   // --- Error fallbacks ---------------------------------------------------
   //

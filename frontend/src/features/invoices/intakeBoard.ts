@@ -290,6 +290,30 @@ export function suggestionsOf(item: IntakeItem): SuggestionChip[] {
 }
 
 /**
+ * 后端回的那句「日期为什么读不出来」，按闭集翻过来（英文版开发计划第 4 次）。
+ *
+ * ⚠️ 这是计划里「后端来的中文」的**第三处**（第 2 次查到的）：
+ * `services/intake/recognition.py` 回两种、`normalization.py` 回三种，一共五种形状，
+ * 原样被插进 `invoices.board.readingDateProblem` 的句子里。
+ * **后端一个字没改**——和第 3 次处理 `display_unit.text` 那六处同一条做法。
+ *
+ * ⚠️ 五种形状之外的**原样回显**。编一句「读不出来」顶替，等于把后端真正说的理由
+ * 吞掉，而这一行存在的意义就是说清为什么要人补日期（`ux-rules.md` 第 2 条）。
+ * 中文模式下这几条查表查回来的就是后端那句原文，所以中文一个字没变。
+ */
+function dateProblemText(problem: string): string {
+  if (problem === '纸面上认不出日期') return t('invoices.board.dateProblemUnreadable')
+  if (problem === '识别结果里没有日期字段') return t('invoices.board.dateProblemMissing')
+  const shape = /^认不出日期写法 (.+)$/.exec(problem)
+  if (shape) return t('invoices.board.dateProblemShape', { raw: shape[1]! })
+  const month = /^认不出英文月份 (.+)$/.exec(problem)
+  if (month) return t('invoices.board.dateProblemMonth', { raw: month[1]! })
+  const impossible = /^(.+) 不是一个存在的日期(?:：.*)?$/.exec(problem)
+  if (impossible) return t('invoices.board.dateProblemImpossible', { raw: impossible[1]! })
+  return problem
+}
+
+/**
  * One honest sentence about the reading of this content.
  *
  * ⚠️ `status === null` is 「还没读这张」, not 「读不出来」: the recognition queue
@@ -316,7 +340,7 @@ export function recognitionNote(item: IntakeItem): string {
   } else if (reading.date_ambiguous) {
     notes.push(t('invoices.board.readingDateAmbiguous', { raw: reading.date_raw_text ?? '' }))
   } else if (reading.date_problem) {
-    notes.push(t('invoices.board.readingDateProblem', { problem: reading.date_problem }))
+    notes.push(t('invoices.board.readingDateProblem', { problem: dateProblemText(reading.date_problem) }))
   } else if (!item.candidates.some((candidate) => candidate.field === 'purchase_date')) {
     notes.push(t('invoices.board.readingNoDate'))
   }

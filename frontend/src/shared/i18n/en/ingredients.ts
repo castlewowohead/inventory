@@ -316,4 +316,15 @@ export const ingredientsEn: Record<keyof typeof ingredientsZh, string> = {
   'ingredients.specEditor.save': 'Save this',
   'ingredients.specEditor.cancel': 'Cancel',
   'ingredients.specEditor.saved': 'Changed to: {text}. Purchases bought by the {unit} go by this from now on; nothing already recorded moved.',
+
+  // --- Server-side footnotes in the ingredient picker (round 4) ----------
+  //
+  // ⚠️ 「后端来的中文」的一处。形状是闭集（三种），前端查表换成英文；
+  // 对不上形状时原样回显后端那句，不编一句假的。
+  'ingredients.picker.noteMerged': '{raw}',
+  'ingredients.picker.noteTooMany': '{raw}',
+  'ingredients.picker.noteFrequentWindow': '{raw}',
+  'ingredients.picker.noteMergedText': '"{old}" was merged into "{name}", so what you see is the merged one.',
+  'ingredients.picker.noteTooManyText': 'There are a lot of ingredients, so this list may not hold everything. If what you want is not here, type a more exact name.',
+  'ingredients.picker.noteFrequentWindowText': '"Often used" counts purchases from {since} on (the last {days} days). Purchases with no date cannot make this list; they still show under "Recent".',
 }

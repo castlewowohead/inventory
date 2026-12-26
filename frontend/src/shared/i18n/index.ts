@@ -55,9 +55,73 @@ function readSavedLocale(): Locale {
 
 export const locale = ref<Locale>(readSavedLocale())
 
+/**
+ * uni-app **自己那套**内建组件的语言（英文版开发计划第 4 次，2026-12-26 用户拍板）。
+ *
+ * ⚠️ 为什么要这一段：H5 的 `<picker>` 底栏那两个键（「取消 / 完成」）不在我们的模板里，
+ * 是 uni 自己渲染的（`.uni-picker-container .uni-picker-action`），`t()` 碰不到。
+ * 第 3 次英文扫描剩下的 6 条就是它。
+ *
+ * ⚠️ **只能靠 `localStorage` 那一格，不能只调 `uni.setLocale()`**（2026-12-26 实测）：
+ * `uni-h5` 的 `useI18n()` 在**启动时读一次** `localStorage['UNI_LOCALE']`，之后
+ * `uni.setLocale()` 做的只是改 `app.$vm.$locale` 这个 ref 并写回同一格 storage，
+ * **不会**回头去改那个 i18n 实例的 locale（`initAppVm` / `setLocale` 的实现）。
+ * 所以写 storage 的时机必须早于 `createApp()`——这段代码在模块体里跑，而这个模块在
+ * `main.ts` 的 import 图里，赶得上。
+ *
+ * ⚠️ **已知代价**：uni 内建组件的语言**到下一次打开页面才跟上**。英文模式下进来，
+ * picker 底栏就是 `Cancel / Done`；但在同一次会话里现场切语言，那两个键会停在原来的
+ * 语言，直到刷新。根治要改 `uni-h5` 自己的 i18n 实例，不在本计划范围内。
+ *
+ * ⚠️ **这是全局开关，不是只针对 picker**：它也会换掉其他 uni 内建组件的默认文字
+ * （`showModal` 不传 `confirmText` / `cancelText` 时的那两个按钮等）。我们自己的
+ * `showModal` 调用**全都显式传了**两个按钮的字，所以实测影响面只有 picker——
+ * 用户知道这一点之后选了开。
+ *
+ * uni 的语言码是 `zh-Hans` / `en`，不是我们这里的 `zh` / `en`。
+ */
+const UNI_LOCALE_KEY = 'UNI_LOCALE'
+
+function syncUniLocale(next: Locale): void {
+  const uniCode = next === 'en' ? 'en' : 'zh-Hans'
+  // #ifdef H5
+  // ⚠️ 写的是**裸的** `localStorage`，不是 `uni.setStorageSync`：uni 自己读这一格时
+  // 当纯字符串读（`localStorage[UNI_STORAGE_LOCALE]`），而 `setStorageSync` 会给值
+  // 包一层自己的编码，包完 uni 就认不出来了。
+  try { window.localStorage.setItem(UNI_LOCALE_KEY, uniCode) } catch { /* Storage is optional. */ }
+  // #endif
+  // 应用已经起来之后再调这一下，`app.$vm.$locale` 和 storage 才不会各说各的；
+  // 模块体里跑的那一次 `getApp()` 还是空的，`setLocale` 会直接返回 false，无妨。
+  try { uni.setLocale(uniCode) } catch { /* 老版本没有这个 API。 */ }
+}
+syncUniLocale(locale.value)
+
+/**
+ * 标签页标题和 `<html lang>`，跟着界面语言走。
+ *
+ * ⚠️ 三处都要有，缺一处就对不上（2026-12-26 实测）：
+ *
+ * 1. `frontend/index.html` 的引导脚本——Vue 挂载**之前**先按存下来的偏好设一遍，
+ *    否则标签页会先闪一下另一种语言；
+ * 2. `pages/workspace/index.vue` 的 `onMounted`——uni 挂载时会照 `src/pages.json`
+ *    的 `navigationBarTitleText`（中文）把 `document.title` **再覆写一遍**，
+ *    所以挂载完要再设一次；
+ * 3. 这里，`setLocale()` 里——管的是现场切语言那一下。
+ */
+export function syncDocumentLocale(next: Locale = locale.value): void {
+  // #ifdef H5
+  try {
+    document.documentElement.lang = next === 'en' ? 'en' : 'zh-CN'
+    document.title = next === 'en' ? en['shared.shell.documentTitle'] : zh['shared.shell.documentTitle']
+  } catch { /* 没有 document 的环境（SSR 预渲染）什么都不做。 */ }
+  // #endif
+}
+
 export function setLocale(next: Locale): void {
   if (locale.value === next) return
   locale.value = next
+  syncUniLocale(next)
+  syncDocumentLocale(next)
   try { uni.setStorageSync(STORAGE_KEY, next) } catch { /* Storage is optional. */ }
 }
 

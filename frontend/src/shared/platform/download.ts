@@ -1,4 +1,5 @@
 import type { BinaryResponse } from '../api/request'
+import { t } from '../i18n'
 
 /** Save the exact attachment returned by the API; no client-side re-encoding. */
 export function downloadAttachment(response: BinaryResponse, filename: string): void {
@@ -14,6 +15,6 @@ export function downloadAttachment(response: BinaryResponse, filename: string): 
   window.setTimeout(() => URL.revokeObjectURL(url), 60_000)
   // #endif
   // #ifndef H5
-  throw new Error('App 端尚未实现表格下载，请在 Web 上导出。')
+  throw new Error(t('shared.download.appUnsupported'))
   // #endif
 }

@@ -3,6 +3,7 @@ import { onMounted, onUnmounted, ref } from 'vue'
 import { errorMessage } from '../../shared/api'
 import { isCancelledPick, pickPhotos, type PickedFile } from '../../shared/platform/filePicker'
 import { registerLeaveGuard } from '../../shared/platform/leaveGuard'
+import { t } from '../../shared/i18n'
 
 const emit = defineEmits<{ finish: [files: PickedFile[]] }>()
 const files = ref<PickedFile[]>([])
@@ -33,8 +34,8 @@ async function openCamera() {
   if (!navigator.mediaDevices?.getUserMedia) {
     state.value = 'unavailable'
     message.value = !window.isSecureContext
-      ? '当前网址不是安全连接，无法打开应用内相机。请用 HTTPS 打开，或改用系统相机逐张拍摄。'
-      : '此浏览器无法打开应用内相机。可改用系统相机，每拍一张后手动点“再拍一张”。'
+      ? t('invoices.camera.insecure')
+      : t('invoices.camera.unsupported')
     return
   }
   try {
@@ -46,14 +47,14 @@ async function openCamera() {
         if (closed || stream !== acquired) return
         stopStream()
         state.value = 'unavailable'
-        message.value = '相机已断开。可以重试应用内相机，或改用系统相机。'
+        message.value = t('invoices.camera.ended')
       }, { once: true })
     })
     video = document.createElement('video')
     video.autoplay = true
     video.muted = true
     video.playsInline = true
-    video.setAttribute('aria-label', '相机实时预览')
+    video.setAttribute('aria-label', t('invoices.camera.liveLabel'))
     video.srcObject = acquired
     document.getElementById('inventory-camera-live')?.appendChild(video)
     await video.play()
@@ -64,8 +65,8 @@ async function openCamera() {
     state.value = 'unavailable'
     const name = reason instanceof DOMException ? reason.name : ''
     message.value = name === 'NotAllowedError' || name === 'PermissionDeniedError'
-      ? '相机权限未开启。请在浏览器中允许相机，或改用系统相机。'
-      : '应用内相机无法启动。请检查相机是否被其他应用占用，或改用系统相机。'
+      ? t('invoices.camera.denied')
+      : t('invoices.camera.failed')
   }
 }
 function takePhoto() {
@@ -75,12 +76,12 @@ function takePhoto() {
   canvas.width = Math.round(video.videoWidth * scale)
   canvas.height = Math.round(video.videoHeight * scale)
   const context = canvas.getContext('2d')
-  if (!context) { message.value = '拍照失败，请重试。'; return }
+  if (!context) { message.value = t('invoices.camera.shotFailed'); return }
   context.drawImage(video, 0, 0, canvas.width, canvas.height)
   state.value = 'capturing'
   canvas.toBlob((blob) => {
     if (closed || state.value !== 'capturing') return
-    if (!blob) { state.value = 'live'; message.value = '拍照失败，请重试。'; return }
+    if (!blob) { state.value = 'live'; message.value = t('invoices.camera.shotFailed'); return }
     const stamp = new Date().toISOString().replace(/[-:TZ.]/g, '').slice(0, 14)
     pending = new File([blob], `photo-${stamp}-${++shotNumber}.jpg`, { type: 'image/jpeg' })
     previewUrl.value = URL.createObjectURL(pending)
@@ -108,7 +109,7 @@ function useSystemCamera() {
     .catch((reason) => { if (!isCancelledPick(reason)) message.value = errorMessage(reason) })
 }
 const stopGuard = registerLeaveGuard(
-  () => files.value.length || pending ? '已拍的照片还在本机，结束拍照后才会上传。离开会丢失这些照片。' : null,
+  () => files.value.length || pending ? t('invoices.camera.leaveGuard') : null,
   () => { files.value = []; clearPending() }
 )
 onMounted(() => { void openCamera() })
@@ -116,33 +117,33 @@ onUnmounted(() => { closed = true; ++opening; stopGuard(); clearPending(); stopS
 </script>
 
 <template>
-  <view class="camera-session" role="dialog" aria-modal="true" aria-label="连续拍照">
+  <view class="camera-session" role="dialog" aria-modal="true" :aria-label="t('invoices.camera.dialog')">
     <view class="camera-head">
-      <text>拍照 · 已留 {{ files.length }} 张</text>
-      <button v-if="state !== 'review'" class="camera-exit" aria-label="结束拍照" @click="finish">× 结束</button>
+      <text>{{ t('invoices.camera.head', { n: files.length }) }}</text>
+      <button v-if="state !== 'review'" class="camera-exit" :aria-label="t('invoices.camera.exitLabel')" @click="finish">{{ t('invoices.camera.exit') }}</button>
     </view>
     <view class="camera-frame">
       <view id="inventory-camera-live" class="camera-live" :class="{ hidden: state !== 'live' }"></view>
-      <img v-if="state === 'review'" class="camera-preview" :src="previewUrl" alt="刚拍的照片，尚未保存" />
-      <view v-if="state === 'opening' || state === 'capturing'" class="camera-placeholder" role="status">{{ state === 'opening' ? '正在打开相机…' : '正在生成照片…' }}</view>
+      <img v-if="state === 'review'" class="camera-preview" :src="previewUrl" :alt="t('invoices.camera.previewAlt')" />
+      <view v-if="state === 'opening' || state === 'capturing'" class="camera-placeholder" role="status">{{ t(state === 'opening' ? 'invoices.camera.opening' : 'invoices.camera.capturing') }}</view>
       <view v-if="state === 'unavailable'" class="camera-placeholder" role="alert">{{ message }}</view>
     </view>
     <view class="camera-controls">
-      <text v-if="state === 'live'" class="camera-hint">拍摄后核对照片</text>
-      <button v-if="state === 'live'" class="camera-shutter" aria-label="拍摄照片" @click="takePhoto"><span></span></button>
+      <text v-if="state === 'live'" class="camera-hint">{{ t('invoices.camera.hintLive') }}</text>
+      <button v-if="state === 'live'" class="camera-shutter" :aria-label="t('invoices.camera.shutterLabel')" @click="takePhoto"><span></span></button>
       <template v-else-if="state === 'review'">
-        <text class="camera-hint">本张尚未保存</text>
+        <text class="camera-hint">{{ t('invoices.camera.hintReview') }}</text>
         <view class="camera-confirm">
-          <button aria-label="丢弃本张并结束拍照" @click="finish">×<text>结束</text></button>
-          <button aria-label="保留本张并继续拍照" @click="keepAndContinue">✓<text>保留并继续拍</text></button>
+          <button :aria-label="t('invoices.camera.discardLabel')" @click="finish">×<text>{{ t('invoices.camera.discard') }}</text></button>
+          <button :aria-label="t('invoices.camera.keepLabel')" @click="keepAndContinue">✓<text>{{ t('invoices.camera.keep') }}</text></button>
         </view>
       </template>
       <template v-else-if="state === 'unavailable'">
-        <button class="ui-button secondary" @click="openCamera">重试应用内相机</button>
-        <button class="ui-button" @click="useSystemCamera">{{ files.length ? '再拍一张（系统相机）' : '使用系统相机' }}</button>
+        <button class="ui-button secondary" @click="openCamera">{{ t('invoices.camera.retryInApp') }}</button>
+        <button class="ui-button" @click="useSystemCamera">{{ t(files.length ? 'invoices.camera.deviceAgain' : 'invoices.camera.deviceFirst') }}</button>
       </template>
       <text v-if="message && state !== 'unavailable'" class="camera-error" role="alert">{{ message }}</text>
-      <text v-if="files.length" class="camera-saved" role="status">已留 {{ files.length }} 张；结束后一起上传</text>
+      <text v-if="files.length" class="camera-saved" role="status">{{ t('invoices.camera.saved', { n: files.length }) }}</text>
     </view>
   </view>
 </template>

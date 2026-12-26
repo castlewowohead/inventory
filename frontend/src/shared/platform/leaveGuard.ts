@@ -19,6 +19,7 @@ interface Guard {
 }
 
 const guards = new Set<Guard>()
+import { t } from '../i18n'
 
 /** Register while a component may hold unsaved input. Call the result to unregister. */
 export function registerLeaveGuard(reason: () => string | null, onDiscard?: () => void): () => void {
@@ -52,10 +53,10 @@ export function confirmLeave(): Promise<boolean> {
   if (!reason) return Promise.resolve(true)
   return new Promise((resolve) => {
     uni.showModal({
-      title: '还有未保存的内容',
+      title: t('shared.leave.title'),
       content: reason,
-      confirmText: '仍要离开',
-      cancelText: '留在本页',
+      confirmText: t('shared.leave.confirm'),
+      cancelText: t('shared.leave.cancel'),
       confirmColor: '#9a3b2f',
       success: (result) => {
         const leave = Boolean(result.confirm)

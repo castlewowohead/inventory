@@ -290,4 +290,16 @@ export const ingredientsZh = {
   'ingredients.specEditor.save': '保存规格',
   'ingredients.specEditor.cancel': '取消',
   'ingredients.specEditor.saved': '已改成：{text}。以后按{unit}买的采购都按这个算，已入库的那些一笔都没动。',
+
+  // --- 选择食材浮层上服务端回的那几条脚注（第 4 次通查补）-----------------
+  //
+  // ⚠️ 「后端来的中文」里的一处（`services/catalog/suggestions.py`）。后端不改，
+  // 前端按闭集翻；中文这一侧就是后端原话，一个字没改（`{raw}` 原样印出来）。
+  // ⚠️ 只有价格页的「换食材」浮层（`mode="suggest"`）会走到这里。
+  'ingredients.picker.noteMerged': '{raw}',
+  'ingredients.picker.noteTooMany': '{raw}',
+  'ingredients.picker.noteFrequentWindow': '{raw}',
+  'ingredients.picker.noteMergedText': '「{old}」已经被合并到「{name}」，所以给出的是合并后的那一条。',
+  'ingredients.picker.noteTooManyText': '食材较多，搜索建议可能不完整。找不到时请试试更准确的名称。',
+  'ingredients.picker.noteFrequentWindowText': '「常用」只统计 {since} 起（最近 {days} 天）的采购。未填采购日期的记录进不了这个榜，它们仍然出现在「最近」里。',
 } as const

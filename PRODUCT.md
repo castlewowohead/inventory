@@ -45,8 +45,8 @@ AI 只填它有把握的内容：多个模型读出的结果一致才自动填�
 再改代码**——不许在代码里先造一个词、回头再补进表。「不再使用」那一列现在同时列中文和英文的
 禁用词（`` `反引号` `` 包着的是英文）。计划见 `frontend/docs/ux-en.md`。
 
-本节往下一共十张表都有了 `English` 列：四张词表、单据状态、上传任务状态、价格页与全站外框那张、
-单据库与整理页那张、填表页与食材库那张，以及最后那张**「尚未确认」表——它的中英两边都只是暂定**，那一条单独写在该表下面。
+本节往下一共十一张表都有了 `English` 列：四张词表、单据状态、上传任务状态、价格页与全站外框那张、
+单据库与整理页那张、填表页与食材库那张、导出与拍照那张，以及最后那张**「尚未确认」表——它的中英两边都只是暂定**，那一条单独写在该表下面。
 
 2026-12-14 由用户拍板的：
 
@@ -164,6 +164,25 @@ AI 只填它有把握的内容：多个模型读出的结果一致才自动填�
 | **待核对** / **已入库** / **已跳过**（行级） | **To check** / **Recorded** / **Skipped** | `Pending`、`Booked`、`Removed`、`Needs a look` | 填表页上每一行右边那个状态标签（`invoice_lines.status` 的 `pending` / `confirmed` / `skipped`）。⚠️ 和**整张单据**那六档是两套，不要混：单据那边是 `Not filled in … Recorded`。三个词根都是已拍板的——核对 `Check`、入库 `Record`、跳过这一行 `Skip this line`，所以行状态和单据状态同词根，员工不用学第二套。躲开 `Pending`（指待处理时已禁用）、`Booked`（被否掉的会计腔）、`Removed`（`Remove` 留给可恢复的动作）。 |
 | **纸面上印的名字（英文）** / **（中文）** / **纸面上的名字线索** | **Name printed in English** / **Name printed in Chinese** / **Name clue on the paper** | 纸面英文商家名、纸面中文商家名、纸面上的商家线索；`Vendor`（指这三格时）、`Merchant` | 原件证据面板上的三个字段名（`evidence.ts` 的 `supplier_english` / `supplier_chinese` / `supplier_evidence`）。⚠️ **这三格和字段名「供应商 Vendor」不是同一回事**（用户 2026-12-26 拍板）：它们说的是「纸上印着什么」，供应商说的是「这一单算谁家的」——同一张纸上印着 `KUN KEE` 而这单记在「坤记」名下是常事。所以英文里**不出现 `Vendor`**。⚠️ **这一行连中文一起改了**：原来的三条都带「商家」，而「商家」2026-12-14 就被划进了「不再使用」。 |
 
+2026-12-26 英文版开发计划第 4 次对话拍板的（导出对话框、表格导入、拍照页）。这一批中文全是现成的，
+**定的只是英文**：
+
+| 用这个词 | English | 不再使用 | 指什么 |
+|---|---|---|---|
+| **读**（读表格那条路） | **Read** | `Scan`、`Parse`、`Import preview` | 导入面板整套文案的词根：`Read it once` / `Read it again`（按钮）、`Here's what it read`（预览区标题）、`Could not read it`（失败）、`Reading settings`（那排收起来的设置）。⚠️ 躲开 `Scan`——这个产品里 scan 会被读成「扫描识别」，而导入表格这条路**完全不过 AI**，说 scan 等于许一个不存在的承诺。词根和已有的 `The date on the paper could not be read` 一致。 |
+| **哪一列是什么** / **表格对应** | **Which column is which** / **Match up the columns** | 列映射、字段映射；`mapping`、`Column mapping`、`Field mapping` | 前者是列对应那个区块的标题，后者是上传任务页里这个面板自己的标题（`SpreadsheetImport.vue` 的 `batchId !== null` 那一档）。⚠️ **`mapping` 在禁用词表里**（中文「映射」同），英文不许绕回去。⚠️ 两句都是**描述不是名词**，和「价格按什么单位算 What unit is the price counted by?」同一条取向：不缩写成 `Column setup`。 |
+| **应用内相机** / **系统相机** | **the in-app camera** / **the device camera** | `built-in camera`、`system camera`、`phone camera` | 拍照页上两条路：前者是网页里直接开摄像头（`getUserMedia`），后者是走系统选择器那条路（`pickPhotos('camera')`）。按钮写 `Retry the in-app camera` / `Use the device camera`。⚠️ 不用 `phone camera`：U08 的判据是**设备能力**不是屏宽，带摄像头的笔记本上照样出现这个按钮。也不用 `built-in`——它会被读成「手机自带的那台」，正好和要说的反过来。 |
+| **保留并继续拍** | **Keep it, take another** | `Save and take another`、`Keep and continue` | 拍完一张之后那个保留键。⚠️ 躲开 `Save`：照片这时**只在本机**，要点「结束」才一起上传，说 save 会让人以为已经传上去了。计数一律写成不依赖单复数的形状：`Photos kept: 3`。 |
+
+> 三种导出版式的英文名、导出对话框的标题（`Which spreadsheet do you want?`）和预览按钮
+> （`See what this spreadsheet looks like`）在上面「表 Spreadsheet」那一行已经定过，第 4 次照抄。
+> 样表里的列头同样照抄导出文件自己印的那半边英文（`backend/src/services/spreadsheets/service.py`：
+> `日期 Date`、`供应商 Vendor`、`单号 Invoice #`、`数量 Qty`、`金额 Amount`、`类别 Category`、
+> `小类 Sub-category`、`合计 TOTAL`、`周 Week`、`起 From` / `止 To`、`食材小计 Food Total`、
+> `杂货小计 Supplies Total`、`进货合计 Total`、`调整 Adjustment`、`Bill` / `Vendor Credit`）——
+> **样表的职责是说清「导出来长什么样」，所以它必须跟文件走，不跟界面走**。起止月 / 起止日那四个
+> 输入框同理写 `From month` / `To month`、`From day` / `To day`。
+
 下面这些按现有界面的多数用法提出，**尚未经用户确认**。改各页时如果需要调整，先问用户，再更新本表：
 
 | 用这个词 | English | 不再使用 | 指什么 |
@@ -183,7 +202,8 @@ AI 只填它有把握的内容：多个模型读出的结果一致才自动填�
 `Food item`（指食材时）、`Source`（指供应商时）、`Pending`（指待处理 / 待整理、或指待核对行时）、
 `Unsorted`、`Guess`（指系统建议时）、`Confirm`（指「此数据正确」那一下时）、
 `Pack size` / `Case size`（指一箱里有多少时）、`Booked`（指已入库时）、
-`Merchant`（指纸面上印的名字时）。
+`Merchant`（指纸面上印的名字时）、`Scan`（指读表格时）、`Column mapping` / `Field mapping`、
+`built-in camera` / `system camera` / `phone camera`（指系统相机时）。
 
 ## Evidence on Hand
 

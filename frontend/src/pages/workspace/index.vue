@@ -15,7 +15,7 @@ import {
   pickPhotos, type PickedFile
 } from '../../shared/platform/filePicker'
 import { countLocalPages } from '../../shared/platform/documentPreview'
-import { locale, setLocale, t } from '../../shared/i18n'
+import { locale, setLocale, syncDocumentLocale, t } from '../../shared/i18n'
 import { useWorkspaceRouting, type InvoiceListHandle } from './useWorkspaceRouting'
 
 /**
@@ -306,6 +306,9 @@ function connectionLost() { serviceState.value = 'error' }
 function recheckConnection() { void checkConnection(true) }
 
 onMounted(() => {
+  // ⚠️ uni 挂载时按 `src/pages.json` 的 `navigationBarTitleText`（中文）覆写了一遍
+  // `document.title`，所以挂载完再按当前语言设一次（英文版开发计划第 4 次实测）。
+  syncDocumentLocale()
   start()
   void checkConnection()
   void readCurrentBatch()

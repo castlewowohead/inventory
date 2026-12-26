@@ -1,8 +1,9 @@
 /** Display helpers shared by the feature components. */
+import { t } from './i18n'
 
 /** Human-readable file size. Keeps the exact byte count available separately. */
 export function formatBytes(size: number): string {
-  if (!Number.isFinite(size) || size < 0) return '大小未知'
+  if (!Number.isFinite(size) || size < 0) return t('shared.format.sizeUnknown')
   if (size < 1024) return `${size} B`
   if (size < 1024 * 1024) return `${(size / 1024).toFixed(size < 10 * 1024 ? 1 : 0)} KB`
   return `${(size / (1024 * 1024)).toFixed(size < 10 * 1024 * 1024 ? 1 : 0)} MB`

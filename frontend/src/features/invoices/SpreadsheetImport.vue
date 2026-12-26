@@ -12,6 +12,7 @@ import {
 } from '../../shared/platform/filePicker'
 import { confirmLeave, registerLeaveGuard } from '../../shared/platform/leaveGuard'
 import { uploadOne, type UploadHandle } from '../../shared/platform/upload'
+import { t, type DictKey } from '../../shared/i18n'
 
 /**
  * ⚠️ 这个组件有三种用法：
@@ -69,13 +70,19 @@ const exportDialog = ref(props.exportOnly)
 const exportKind = ref<'ledger' | 'expenses' | 'weekly'>('ledger')
 let active: UploadHandle<unknown> | null = null
 
+/**
+ * 列名。⚠️ 值是**字典 key**，不是现成的字，所以切语言这一排跟着变；英文那侧抄的是
+ * 导出文件自己印的那半边表头（`spreadsheets/service.py`），界面和文件不会各说各的。
+ */
 const fields = [
-  ['description', '品名'], ['quantity', '数量'], ['purchase_unit', '单位'],
-  ['unit_price', '单价'], ['line_amount', '金额'], ['purchase_date', '采购日期'],
-  ['source_name', '供应商'], ['currency', '币种']
-] as const
+  ['description', 'invoices.import.fieldDescription'], ['quantity', 'invoices.import.fieldQuantity'],
+  ['purchase_unit', 'invoices.import.fieldPurchaseUnit'], ['unit_price', 'invoices.import.fieldUnitPrice'],
+  ['line_amount', 'invoices.import.fieldLineAmount'], ['purchase_date', 'invoices.import.fieldPurchaseDate'],
+  ['source_name', 'invoices.import.fieldSourceName'], ['currency', 'invoices.import.fieldCurrency']
+] as const satisfies ReadonlyArray<readonly [string, DictKey]>
 function fieldLabel(key: string): string {
-  return fields.find(([field]) => field === key)?.[1] ?? '这一项'
+  const found = fields.find(([field]) => field === key)?.[1]
+  return t(found ?? 'invoices.import.fieldFallback')
 }
 const isCsv = computed(() => /\.csv$/i.test(file.value?.name ?? ''))
 /**
@@ -105,7 +112,7 @@ function choose() {
     if (!files.length) return
     const selected = files[0]
     if (!/\.(csv|xlsx)$/i.test(selected.name)) {
-      failure.value = '请选 .csv 或 .xlsx 文件。老的 .xls 用不了。'
+      failure.value = t('invoices.import.wrongType')
       return
     }
     file.value = selected
@@ -123,7 +130,22 @@ function choose() {
  * 后端那句话里这一列还叫「商品描述」，界面上现在叫「品名」。两个名字指同一列，
  * 不对齐的话人会在设置里找一个不存在的东西。整句改写要动后端，先把名字对上。
  */
-function failureText(raw: string): string { return raw.replace(/商品描述/g, '品名') }
+function failureText(raw: string): string {
+  // 英文模式下 `errorMessage()` 给的已经是按 code 兜底的英文，里面没有「商品描述」，
+  // 这一替换空转（见 `shared/api/errors.ts`）。
+  return raw.replace(/商品描述/g, t('invoices.import.fieldDescription'))
+}
+
+/**
+ * `import_metadata.notice`：后端回的那一句定值（`spreadsheets/service.py`）。
+ *
+ * ⚠️ 「后端来的中文」里的一处——**后端一个字没改**，前端照 `dateProblemText()`
+ * 那条做法按形状换；对不上就原样回显，不编一句假的。
+ */
+function noticeText(raw: string): string {
+  // 中文模式下字典里存的就是后端原话，查回来和 `raw` 一模一样——中文一个字没变。
+  return raw.startsWith('需要修改时') ? t('invoices.import.noticeLibraryText') : raw
+}
 
 function pickSheet(name: string) {
   if (sheet.value === name || state.value !== 'idle') return
@@ -138,14 +160,14 @@ function options(): ImportOptions {
     if (value === '0') columns[field] = null
     else if (value.trim()) {
       const parsed = Number(value)
-      if (!Number.isSafeInteger(parsed) || parsed < 1) throw new Error(`${fieldLabel(field)}的列号要从 1 开始，填 0 表示这一列不要。`)
+      if (!Number.isSafeInteger(parsed) || parsed < 1) throw new Error(t('invoices.import.columnBadNumber', { field: fieldLabel(field) }))
       columns[field] = parsed
     }
   }
   // 当前界面只录采购行；显式忽略表格中的类型列，避免自动映射出调整行。
   columns.line_kind = null
   const row = Number(headerRow.value)
-  if (!Number.isSafeInteger(row) || row < 1 || row > 5000) throw new Error('表头的行号要在 1 到 5000 之间。')
+  if (!Number.isSafeInteger(row) || row < 1 || row > 5000) throw new Error(t('invoices.import.headerRowOutOfRange'))
   return {
     ...(!isCsv.value && sheet.value ? { sheet: sheet.value } : {}), header_row: row, mapping: columns,
     encoding: encoding.value, delimiter: delimiter.value,
@@ -326,9 +348,11 @@ function badSides(from: string, to: string, ok: (value: string) => boolean): '' 
   return ''
 }
 /** 「月份要写成 2026-11 这样」——点名出问题的那个框。 */
-function badRangeText(bad: '' | 'from' | 'to' | 'both', unit: '月份' | '日期', sample: string, names: [string, string]): string {
-  const which = bad === 'both' ? `${names[0]}和${names[1]}` : (bad === 'from' ? names[0] : names[1])
-  return `${which}读不出来。${unit}要写成 ${sample} 这样。`
+function badRangeText(bad: '' | 'from' | 'to' | 'both', unit: DictKey, sample: string, names: [DictKey, DictKey]): string {
+  const which = bad === 'both'
+    ? t('invoices.export.badRangeBoth', { a: t(names[0]), b: t(names[1]) })
+    : t(bad === 'from' ? names[0] : names[1])
+  return t('invoices.export.badRange', { which, unit: t(unit), sample })
 }
 
 // --- 按类别费用导出（E04 版式）---
@@ -422,13 +446,13 @@ async function downloadExpenses() {
     downloadAttachment(response, name)
     // 文件一落地对话框就收掉，屏幕上必须留下一句话说这件事发生过，
     // 否则和「点了取消」长得一模一样（2026-12-17 用户正是在这条路上没看到任何回执）。
-    emit('exported', `已导出按类别费用报表 · ${name}`)
+    emit('exported', t('invoices.export.doneExpenses', { name }))
     dismissExportDialog()
   } catch (error) {
     // 多币种时后端会 400 并在 details.available 里列出可选币种——照着说，不替他挑一个。
     const available = error instanceof ApiError ? error.details?.available : undefined
     expenseError.value = Array.isArray(available)
-      ? `${errorMessage(error)}（可选：${available.join(' / ')}）`
+      ? t('invoices.export.currencyChoices', { message: errorMessage(error), list: available.join(' / ') })
       : errorMessage(error)
   } finally { expenseBusy.value = false }
 }
@@ -494,12 +518,12 @@ async function downloadWeekly() {
     )
     const name = `weekly-food-vs-supplies-${weeklyFrom.value}_${weeklyTo.value}.xlsx`
     downloadAttachment(response, name)
-    emit('exported', `已导出每周食材 vs 杂货成本 · ${name}`)
+    emit('exported', t('invoices.export.doneWeekly', { name }))
     dismissExportDialog()
   } catch (error) {
     const available = error instanceof ApiError ? error.details?.available : undefined
     weeklyError.value = Array.isArray(available)
-      ? `${errorMessage(error)}（可选：${available.join(' / ')}）`
+      ? t('invoices.export.currencyChoices', { message: errorMessage(error), list: available.join(' / ') })
       : errorMessage(error)
   } finally { weeklyBusy.value = false }
 }
@@ -535,59 +559,67 @@ type PreviewTable = { caption?: string; headers: string[]; rows: string[][]; res
  * ⚠️ **改这里的时候要重新量一遍 `.preview-scroll` 的 scrollWidth/clientWidth**，
  * 别只看着「好像装得下」。加一列中文就是 ~90px，在 573 这个宽度上一列定生死。
  */
-const PREVIEWS: Record<'ledger' | 'expenses' | 'weekly', PreviewTable[]> = {
+/**
+ * ⚠️ **`computed`，不是常量**（英文版开发计划第 4 次）：三份样表整个跟着界面语言
+ * 走，所以它必须在 `locale` 变的时候重算。写成模块级常量的话，切到英文只会把
+ * 一张中文表留在屏幕上。
+ */
+const PREVIEWS = computed<Record<'ledger' | 'expenses' | 'weekly', PreviewTable[]>>(() => ({
   ledger: [{
-    caption: '采购清单（示例数据）',
-    headers: ['日期', '供应商', '品名(中)', '数量', '金额', '小类'],
+    caption: t('invoices.sample.ledgerCaption'),
+    headers: [t('invoices.sample.colDate'), t('invoices.sample.colVendor'), t('invoices.sample.colItem'),
+      t('invoices.sample.colQty'), t('invoices.sample.colAmount'), t('invoices.sample.colSub')],
     rows: [
-      ['2026-11-20', 'Market 1', '牛腩', '2', '97.00', '肉类与禽类'],
-      ['2026-11-20', 'Market 1', '胡萝卜', '1', '22.00', '蔬菜'],
-      ['2026-11-24', 'Market 2', '背心袋', '3', '93.00', '餐盒包装'],
-      ['合计 TOTAL', '', '', '', '212.00', ''],
+      ['2026-11-20', 'Market 1', t('invoices.sample.itemBeef'), '2', '97.00', t('invoices.sample.catMeat')],
+      ['2026-11-20', 'Market 1', t('invoices.sample.itemCarrot'), '1', '22.00', t('invoices.sample.catVeg')],
+      ['2026-11-24', 'Market 2', t('invoices.sample.itemBag'), '3', '93.00', t('invoices.sample.catPack')],
+      [t('invoices.sample.totalCaps'), '', '', '', '212.00', ''],
     ],
-    rest: '真实文件一共 13 列，这里只摆了 6 列。另外 7 列是：单号、品名(英)、规格、单位、单价、币种、类别。',
+    rest: t('invoices.sample.ledgerRest'),
   }],
   expenses: [{
-    caption: '第一页 · 按类别汇总',
-    headers: ['类别 / 小类', '2026-10', '2026-11', '合计', '环比'],
+    caption: t('invoices.sample.expensesCaption1'),
+    headers: [t('invoices.sample.colCatSub'), '2026-10', '2026-11', t('invoices.sample.colTotal'), t('invoices.sample.colChange')],
     rows: [
-      ['食材 · 肉类与禽类', '80.00', '97.00', '177.00', '21.25%'],
-      ['食材 · 蔬菜', '20.00', '22.00', '42.00', '10.00%'],
-      ['杂货 · 餐盒包装', '0.00', '93.00', '93.00', ''],
-      ['调整 · 运费/折让/税', '0.00', '-15.00', '-15.00', ''],
-      ['合计 Total', '100.00', '197.00', '297.00', '97.00%'],
+      [t('invoices.sample.rowFoodMeat'), '80.00', '97.00', '177.00', '21.25%'],
+      [t('invoices.sample.rowFoodVeg'), '20.00', '22.00', '42.00', '10.00%'],
+      [t('invoices.sample.rowSuppliesPack'), '0.00', '93.00', '93.00', ''],
+      [t('invoices.sample.rowAdjustment'), '0.00', '-15.00', '-15.00', ''],
+      [t('invoices.sample.total'), '100.00', '197.00', '297.00', '97.00%'],
     ],
-    rest: '真实文件把 类别 和 小类 分成两列，名字还各带一段英文（食材 Food / 肉类与禽类 Meat & Poultry）。样表并成一列、去掉英文，是为了让「合计」和「环比」这两列留在屏幕里。',
+    rest: t('invoices.sample.expensesRest1'),
   }, {
-    caption: '第二页 · 交易明细',
-    headers: ['日期', '类型', '供应商', '小类', '金额'],
+    caption: t('invoices.sample.expensesCaption2'),
+    headers: [t('invoices.sample.colDate'), t('invoices.sample.colType'), t('invoices.sample.colVendor'),
+      t('invoices.sample.colSub'), t('invoices.sample.colAmount')],
     rows: [
-      ['2026-11-20', 'Bill 进货', 'Market 1', '肉类与禽类', '97.00'],
-      ['2026-11-20', 'Bill 进货', 'Market 1', '蔬菜', '22.00'],
-      ['2026-11-24', 'Bill 进货', 'Market 2', '餐盒包装', '93.00'],
-      ['2026-11-26', 'Credit 退货', 'Market 2', '运费/折让/税', '-15.00'],
+      ['2026-11-20', t('invoices.sample.typeBill'), 'Market 1', t('invoices.sample.catMeat'), '97.00'],
+      ['2026-11-20', t('invoices.sample.typeBill'), 'Market 1', t('invoices.sample.catVeg'), '22.00'],
+      ['2026-11-24', t('invoices.sample.typeBill'), 'Market 2', t('invoices.sample.catPack'), '93.00'],
+      ['2026-11-26', t('invoices.sample.typeCredit'), 'Market 2', t('invoices.sample.catFreight'), '-15.00'],
     ],
-    rest: '真实文件这一页还有 单号、摘要、类别 三列，退货那行的类型写全是「Vendor Credit 退货/折让」。一行就是一张单据在一个小类上的小计，能对回原始单据。',
+    rest: t('invoices.sample.expensesRest2'),
   }],
   weekly: [{
-    caption: '每周成本（示例数据）',
-    headers: ['周 Week', '这一周', '食材小计', '杂货小计', '调整', '进货合计'],
+    caption: t('invoices.sample.weeklyCaption'),
+    headers: [t('invoices.sample.colWeek'), t('invoices.sample.colThisWeek'), t('invoices.sample.colFoodTotal'),
+      t('invoices.sample.colSuppliesTotal'), t('invoices.sample.colAdjustment'), t('invoices.sample.colGrandTotal')],
     rows: [
-      ['2026-W47', '11-16～11-22', '119.00', '0.00', '0.00', '119.00'],
-      ['2026-W48', '11-23～11-29', '0.00', '93.00', '-15.00', '78.00'],
-      ['合计 Total', '', '119.00', '93.00', '-15.00', '197.00'],
+      ['2026-W47', t('invoices.sample.weekRange', { from: '11-16', to: '11-22' }), '119.00', '0.00', '0.00', '119.00'],
+      ['2026-W48', t('invoices.sample.weekRange', { from: '11-23', to: '11-29' }), '0.00', '93.00', '-15.00', '78.00'],
+      [t('invoices.sample.total'), '', '119.00', '93.00', '-15.00', '197.00'],
     ],
-    rest: '真实文件把「这一周」分成 起 From / 止 To 两列，写的是完整日期。两个小计前面还各有一组分类列（示例里是 肉类与禽类 97.00、蔬菜 22.00、餐盒包装 93.00），这些列按这段时间里实际出现的分类生成，所以可能比样表多，也可能一列都没有。',
+    rest: t('invoices.sample.weeklyRest'),
   }],
-}
+}))
 
 // 卡片上只留表名。区别全部交给「预览」里的样表：看一眼真实列头比读一句说明准，
 // 一句说明再准也只是样表的转述。
 const FORMAT_OPTIONS = [
-  { kind: 'ledger', title: '采购清单' },
-  { kind: 'expenses', title: '按类别费用报表' },
-  { kind: 'weekly', title: '每周食材 vs 杂货成本' },
-] as const
+  { kind: 'ledger', title: 'invoices.export.kindLedger' },
+  { kind: 'expenses', title: 'invoices.export.kindExpenses' },
+  { kind: 'weekly', title: 'invoices.export.kindWeekly' },
+] as const satisfies ReadonlyArray<{ kind: 'ledger' | 'expenses' | 'weekly'; title: DictKey }>
 
 const previewKind = ref<'ledger' | 'expenses' | 'weekly' | null>(null)
 
@@ -699,8 +731,8 @@ function headerFor(field: string): string {
 }
 
 const stopGuard = registerLeaveGuard(
-  () => state.value !== 'idle' ? '表格还在传。离开会把这次中断。'
-    : file.value ? (props.batchId === null ? '这张表还没加进来，离开会丢掉刚才读出来的内容。' : '这张表还没加进这个上传任务，离开会丢掉刚才读出来的内容。') : null,
+  () => state.value !== 'idle' ? t('invoices.import.leaveUploading')
+    : file.value ? t(props.batchId === null ? 'invoices.import.leaveLibrary' : 'invoices.import.leaveBatch') : null,
   () => { active?.abort(); file.value = null; preview.value = null }
 )
 // 从上传任务页递进来的那一张，也是先读一遍再说。
@@ -724,13 +756,13 @@ onUnmounted(() => {
 <template>
   <view :class="props.exportOnly ? 'export-host' : 'sheet-panel ui-card'">
     <template v-if="!props.exportOnly">
-    <view class="heading"><view><text class="title">{{ props.batchId === null ? '导入表格' : '表格对应' }}</text><text class="muted">{{ props.batchId === null ? '先看一眼读出来对不对，再加进来。这一步不会保存数据。' : '先看一眼哪一列是什么，再把表格里的行加进这个上传任务。这一步不会保存数据。' }}</text></view><button class="ui-button secondary" :disabled="state !== 'idle'" @click="close">收起</button></view>
-    <view class="actions"><button class="ui-button secondary" :disabled="state !== 'idle'" @click="choose">选择表格文件</button><text v-if="file">{{ file.name }} · {{ formatBytes(file.size) }}</text></view>
+    <view class="heading"><view><text class="title">{{ t(props.batchId === null ? 'invoices.import.titleLibrary' : 'invoices.import.titleBatch') }}</text><text class="muted">{{ t(props.batchId === null ? 'invoices.import.captionLibrary' : 'invoices.import.captionBatch') }}</text></view><button class="ui-button secondary" :disabled="state !== 'idle'" @click="close">{{ t('invoices.import.collapse') }}</button></view>
+    <view class="actions"><button class="ui-button secondary" :disabled="state !== 'idle'" @click="choose">{{ t('invoices.import.pickFile') }}</button><text v-if="file">{{ t('invoices.import.fileMeta', { name: file.name, size: formatBytes(file.size) }) }}</text></view>
     <template v-if="file">
       <!-- 已经知道有哪几张表了，就给选的，不要人照着灰字手打。报错也写在这儿，
            不是写在 450px 以外的地方。 -->
-      <view v-if="sheetChoices.length > 1" class="sheet-pick" role="group" aria-label="选择要用哪一张表">
-        <text class="section-title">这个表格文件里有好几张表，先选要用哪一张</text>
+      <view v-if="sheetChoices.length > 1" class="sheet-pick" role="group" :aria-label="t('invoices.import.sheetGroup')">
+        <text class="section-title">{{ t('invoices.import.sheetPrompt') }}</text>
         <view class="sheet-buttons">
           <button v-for="name in sheetChoices" :key="name" class="choice sheet-choice" :class="{ picked: sheet === name }"
             :aria-pressed="sheet === name" :disabled="state !== 'idle'" @click="pickSheet(name)">{{ sheet === name ? '◉' : '○' }} {{ name }}</button>
@@ -738,50 +770,50 @@ onUnmounted(() => {
       </view>
 
       <view class="actions">
-        <button class="ui-button secondary" :disabled="state !== 'idle'" @click="runPreview">{{ preview ? '重新读一遍' : '读一遍看看' }}</button>
-        <text v-if="state !== 'idle'" role="status">{{ state === 'previewing' ? '正在读' : '正在加进来' }} · {{ progress }}%</text>
+        <button class="ui-button secondary" :disabled="state !== 'idle'" @click="runPreview">{{ t(preview ? 'invoices.import.readAgain' : 'invoices.import.readOnce') }}</button>
+        <text v-if="state !== 'idle'" role="status">{{ t('invoices.import.progress', { what: t(state === 'previewing' ? 'invoices.import.progressReading' : 'invoices.import.progressAdding'), percent: progress }) }}</text>
       </view>
 
       <!-- 读取设置收在这一句后面：十六个框全都有能用的默认值，先让人看见数据。 -->
       <view class="settings">
-        <button class="disclosure" :aria-expanded="showSettings" @click="showSettings = !showSettings">{{ showSettings ? '▾' : '▸' }} 读出来不对？改读取设置</button>
+        <button class="disclosure" :aria-expanded="showSettings" @click="showSettings = !showSettings">{{ showSettings ? '▾' : '▸' }} {{ t('invoices.import.settingsToggle') }}</button>
         <view v-if="showSettings" class="options">
-          <label v-if="!isCsv && !sheetChoices.length">用哪一张表<input v-model="sheet" placeholder="留空就用第一张" @input="invalidate" /></label>
-          <label>表头在第几行<input v-model="headerRow" type="number" min="1" max="5000" @input="invalidate" /></label>
-          <label>文字编码<select v-model="encoding" @change="invalidate"><option value="utf-8-sig">通用（推荐）</option><option value="utf-8">UTF-8</option><option value="gb18030">简体中文旧格式</option><option value="utf-16">UTF-16</option></select></label>
-          <label>每一列拿什么隔开<select v-model="delimiter" @change="invalidate"><option value=",">逗号</option><option value=";">分号</option><option value="&#9;">制表符</option></select></label>
-          <label>数字写法<select v-model="numberFormat" @change="invalidate"><option value="strict">看不准就留着不填</option><option value="decimal_dot">小数点 .</option><option value="decimal_comma">小数逗号 ,</option></select></label>
-          <label>日期顺序<select v-model="dateOrder" @change="invalidate"><option value="strict">看不准就留着不填</option><option value="mdy">月 / 日 / 年</option><option value="dmy">日 / 月 / 年</option></select></label>
-          <label>整张表都是这家供应商<input v-model="sourceName" placeholder="可以不填" @input="invalidate" /></label>
-          <label>币种<select v-model="currency" @change="invalidate"><option value="USD">USD</option><option value="CNY">CNY</option></select></label>
+          <label v-if="!isCsv && !sheetChoices.length">{{ t('invoices.import.optSheet') }}<input v-model="sheet" :placeholder="t('invoices.import.optSheetHint')" @input="invalidate" /></label>
+          <label>{{ t('invoices.import.optHeaderRow') }}<input v-model="headerRow" type="number" min="1" max="5000" @input="invalidate" /></label>
+          <label>{{ t('invoices.import.optEncoding') }}<select v-model="encoding" @change="invalidate"><option value="utf-8-sig">{{ t('invoices.import.optEncodingAuto') }}</option><option value="utf-8">UTF-8</option><option value="gb18030">{{ t('invoices.import.optEncodingLegacyCn') }}</option><option value="utf-16">UTF-16</option></select></label>
+          <label>{{ t('invoices.import.optDelimiter') }}<select v-model="delimiter" @change="invalidate"><option value=",">{{ t('invoices.import.optDelimiterComma') }}</option><option value=";">{{ t('invoices.import.optDelimiterSemicolon') }}</option><option value="&#9;">{{ t('invoices.import.optDelimiterTab') }}</option></select></label>
+          <label>{{ t('invoices.import.optNumber') }}<select v-model="numberFormat" @change="invalidate"><option value="strict">{{ t('invoices.import.optUnsure') }}</option><option value="decimal_dot">{{ t('invoices.import.optNumberDot') }}</option><option value="decimal_comma">{{ t('invoices.import.optNumberComma') }}</option></select></label>
+          <label>{{ t('invoices.import.optDateOrder') }}<select v-model="dateOrder" @change="invalidate"><option value="strict">{{ t('invoices.import.optUnsure') }}</option><option value="mdy">{{ t('invoices.import.optDateMdy') }}</option><option value="dmy">{{ t('invoices.import.optDateDmy') }}</option></select></label>
+          <label>{{ t('invoices.import.optVendor') }}<input v-model="sourceName" :placeholder="t('invoices.import.optVendorHint')" @input="invalidate" /></label>
+          <label>{{ t('invoices.import.optCurrency') }}<select v-model="currency" @change="invalidate"><option value="USD">USD</option><option value="CNY">CNY</option></select></label>
         </view>
       </view>
 
       <view v-if="preview" class="preview">
-        <text class="section-title">读出来是这样 · {{ preview.import_metadata.sheet }} · {{ preview.import_metadata.row_count }} 行</text>
-        <text v-if="!previewValid" class="issue">设置改过了，下面还是上一次读的。请再读一遍。</text>
-        <text class="muted">跳过了 {{ preview.import_metadata.blank_rows_ignored }} 行空白。加进来之后还要一行一行核对。</text>
+        <text class="section-title">{{ t('invoices.import.previewTitle', { sheet: preview.import_metadata.sheet, n: preview.import_metadata.row_count }) }}</text>
+        <text v-if="!previewValid" class="issue">{{ t('invoices.import.previewStale') }}</text>
+        <text class="muted">{{ t('invoices.import.previewSkipped', { n: preview.import_metadata.blank_rows_ignored }) }}</text>
         <view v-for="row in preview.rows" :key="row.source_row" class="row">
-          <text class="row-title">表格第 {{ row.source_row }} 行 · {{ row.values.description || '品名待填' }}</text>
-          <text>数量 {{ row.values.quantity ?? '待填' }} · 单位 {{ row.values.purchase_unit ?? '待填' }} · 单价 {{ row.values.unit_price ?? '待填' }} · 金额 {{ row.values.line_amount ?? '待填' }} · 日期 {{ row.values.purchase_date ?? '待填' }}</text>
-          <text v-for="(issue, index) in row.review_issues" :key="index" class="issue">{{ issue.cell || `第 ${row.source_row} 行` }} · {{ fieldLabel(issue.field) }}：{{ userMessage(issue.message) }}</text>
+          <text class="row-title">{{ t('invoices.import.rowTitle', { n: row.source_row, what: row.values.description || t('invoices.import.rowNoDescription') }) }}</text>
+          <text>{{ t('invoices.import.rowValues', { quantity: row.values.quantity ?? t('invoices.import.blank'), unit: row.values.purchase_unit ?? t('invoices.import.blank'), unitPrice: row.values.unit_price ?? t('invoices.import.blank'), amount: row.values.line_amount ?? t('invoices.import.blank'), date: row.values.purchase_date ?? t('invoices.import.blank') }) }}</text>
+          <text v-for="(issue, index) in row.review_issues" :key="index" class="issue">{{ t('invoices.import.rowIssue', { where: issue.cell || t('invoices.import.rowRef', { n: row.source_row }), field: fieldLabel(issue.field), message: userMessage(issue.message) }) }}</text>
         </view>
       </view>
       <!-- 列对应始终在：自动认不出来的时候，它就是唯一的出路。有预览时它紧跟在
            读出来的那几行下面，看着真实的数据去指；没有预览时它接在设置后面。 -->
-      <view class="mapping"><text class="section-title">哪一列是什么 · 表头在第 {{ headerRow }} 行</text><text class="muted">留空就自动认。要自己指的话，列号从 1 开始，填 0 表示这一列不要。改完要再读一遍。</text><view class="mapping-grid"><label v-for="[key, label] in fields" :key="key">{{ label }}<text v-if="headerFor(key)" class="muted">表头：{{ headerFor(key) }}</text><input v-model="mapping[key]" type="number" min="0" placeholder="自动" @input="invalidate" /></label></view></view>
+      <view class="mapping"><text class="section-title">{{ t('invoices.import.columnsTitle', { n: headerRow }) }}</text><text class="muted">{{ t('invoices.import.columnsHint') }}</text><view class="mapping-grid"><label v-for="[key, label] in fields" :key="key">{{ t(label) }}<text v-if="headerFor(key)" class="muted">{{ t('invoices.import.columnHeader', { header: headerFor(key) }) }}</text><input v-model="mapping[key]" type="number" min="0" :placeholder="t('invoices.import.columnAuto')" @input="invalidate" /></label></view></view>
       <view v-if="preview" class="preview">
-        <text v-if="issueCount" class="issue">有 {{ issueCount }} 处看不准。可以改一下数字或日期的写法再读一遍，也可以先加进来，填表的时候一行一行改。</text>
-        <button class="choice" :aria-pressed="mappingConfirmed" @click="mappingConfirmed = !mappingConfirmed">{{ mappingConfirmed ? '☑' : '□' }} 我看过了，列、数字和日期都对</button>
-        <button v-if="issueCount" class="choice" :aria-pressed="manualReview" @click="manualReview = !manualReview">{{ manualReview ? '☑' : '□' }} 剩下的问题填表时一行一行改</button>
-        <text class="muted">{{ props.batchId === null ? preview.import_metadata.notice : '加进来之后还要核对日期、供应商和明细；这里不会直接入库。' }}</text>
-        <button class="ui-button" :disabled="!canCreate" @click="create">{{ props.batchId === null ? '加进来，待会儿填表' : (duplicateConfirmation ? '确认是重复的，还是加进来' : '加进这个上传任务') }}</button>
+        <text v-if="issueCount" class="issue">{{ t('invoices.import.issueCount', { n: issueCount }) }}</text>
+        <button class="choice" :aria-pressed="mappingConfirmed" @click="mappingConfirmed = !mappingConfirmed">{{ mappingConfirmed ? '☑' : '□' }} {{ t('invoices.import.confirmColumns') }}</button>
+        <button v-if="issueCount" class="choice" :aria-pressed="manualReview" @click="manualReview = !manualReview">{{ manualReview ? '☑' : '□' }} {{ t('invoices.import.confirmIssues') }}</button>
+        <text class="muted">{{ props.batchId === null ? noticeText(preview.import_metadata.notice) : t('invoices.import.noticeBatch') }}</text>
+        <button class="ui-button" :disabled="!canCreate" @click="create">{{ t(props.batchId === null ? 'invoices.import.createLibrary' : (duplicateConfirmation ? 'invoices.import.createDuplicate' : 'invoices.import.createBatch')) }}</button>
       </view>
     </template>
       <view v-if="failure && !sheetBlocked" role="alert" class="failure">
-      <text v-if="!preview && file" class="error">这张表按默认设置读不出来。下面的「读取设置」已经打开——最常见的原因是「表头在第几行」填得不对。</text>
+      <text v-if="!preview && file" class="error">{{ t('invoices.import.defaultsFailed') }}</text>
       <text class="error">{{ failure }}</text>
-      <button v-if="duplicateId && props.batchId === null" class="link" @click="openExisting">打开已导入的单据</button>
+      <button v-if="duplicateId && props.batchId === null" class="link" @click="openExisting">{{ t('invoices.import.openExisting') }}</button>
     </view>
     </template>
     <!-- ⚠️ 这里原来有一块「导出清单」：一个绿按钮，挂在标题写着「导入表格」、说明句
@@ -791,10 +823,10 @@ onUnmounted(() => {
          对话框。 -->
 
     <view v-if="exportDialog" class="export-overlay" @click.self="closeExportDialog">
-      <view class="export-dialog ui-card" role="dialog" aria-modal="true" aria-label="要导出哪一种表">
+      <view class="export-dialog ui-card" role="dialog" aria-modal="true" :aria-label="t('invoices.export.dialogLabel')">
         <view class="dialog-top">
-          <view><text class="title">要导出哪一种表？</text><text class="muted">拿不准的话，选一种再点下面的「看看这种表长什么样」。</text></view>
-          <button class="ui-button secondary" :disabled="expenseBusy || weeklyBusy" @click="closeExportDialog">关闭</button>
+          <view><text class="title">{{ t('invoices.export.dialogTitle') }}</text><text class="muted">{{ t('invoices.export.dialogHint') }}</text></view>
+          <button class="ui-button secondary" :disabled="expenseBusy || weeklyBusy" @click="closeExportDialog">{{ t('invoices.export.close') }}</button>
         </view>
 
         <!-- ⚠️ `role="radiogroup"` / `role="radio"` 在这里是假的：uni-app 的
@@ -802,13 +834,13 @@ onUnmounted(() => {
              `<uni-button role="button" aria-checked="…">`），于是 radiogroup 里
              一个 radio 都没有。改成 `group` + `aria-pressed`，说的就是渲染出来
              真实的那套语义。 -->
-        <view class="format-list" role="group" aria-label="要导出哪一种表">
+        <view class="format-list" role="group" :aria-label="t('invoices.export.dialogLabel')">
           <!-- 整张卡都是选择目标：原来可点的只有卡片顶部 564×38 的那一条，而看起来
                能点的是整张 ~100px 的卡——瞄着卡片中间点下去什么都不会发生。 -->
           <button v-for="option in FORMAT_OPTIONS" :key="option.kind" class="format-choice"
             :class="{ picked: exportKind === option.kind }" :aria-pressed="exportKind === option.kind"
             @click="chooseKind(option.kind)">
-            <text class="format-name"><text class="format-mark" aria-hidden="true">{{ exportKind === option.kind ? '◉' : '○' }}</text>{{ option.title }}</text>
+            <text class="format-name"><text class="format-mark" aria-hidden="true">{{ exportKind === option.kind ? '◉' : '○' }}</text>{{ t(option.title) }}</text>
           </button>
         </view>
 
@@ -816,7 +848,7 @@ onUnmounted(() => {
              选中的那张可以不是同一种：展开采购清单的 13 列表再改选费用报表，表格
              留在上方，所选版式的起止月被顶出可视区（1440×900 实测）。 -->
         <view class="format-preview-slot">
-          <button class="ui-button secondary preview-link" :aria-expanded="previewKind === exportKind" @click="togglePreview(exportKind)">{{ previewKind === exportKind ? '收起' : '看看这种表长什么样' }}</button>
+          <button class="ui-button secondary preview-link" :aria-expanded="previewKind === exportKind" @click="togglePreview(exportKind)">{{ t(previewKind === exportKind ? 'invoices.export.previewClose' : 'invoices.export.previewOpen') }}</button>
           <view v-if="previewKind === exportKind" class="format-preview">
             <view v-for="table in PREVIEWS[exportKind]" :key="table.caption" class="preview-table">
               <text class="preview-caption">{{ table.caption }}</text>
@@ -837,62 +869,62 @@ onUnmounted(() => {
               <text v-if="table.rest" class="muted">{{ table.rest }}</text>
             </view>
             <!-- 窄屏上表还是会被切掉一截，那就说出来，不靠「看上去像被切了」。 -->
-            <text v-if="previewClipped" class="muted preview-clip-note" role="status">→ 表格右边还有一截，按住往左拖可以看完。</text>
-            <text class="muted">上面是编出来的例子，不是你的单据。</text>
+            <text v-if="previewClipped" class="muted preview-clip-note" role="status">{{ t('invoices.export.previewClipped') }}</text>
+            <text class="muted">{{ t('invoices.export.previewMadeUp') }}</text>
           </view>
         </view>
 
         <view v-if="exportKind === 'ledger'" class="format-body">
-          <view class="options"><label>文件格式<select v-model="exportFormat" aria-label="导出格式"><option value="xlsx">XLSX</option><option value="csv">CSV</option></select></label></view>
-          <text class="muted">确认后回到下面的「已完成」列表勾选要导出的单据，一次最多 200 张。</text>
-          <button class="ui-button" @click="download">下一步：去勾选单据</button>
+          <view class="options"><label>{{ t('invoices.export.format') }}<select v-model="exportFormat" :aria-label="t('invoices.export.formatLabel')"><option value="xlsx">XLSX</option><option value="csv">CSV</option></select></label></view>
+          <text class="muted">{{ t('invoices.export.ledgerHint') }}</text>
+          <button class="ui-button" @click="download">{{ t('invoices.export.ledgerNext') }}</button>
         </view>
 
         <view v-else-if="exportKind === 'expenses'" class="format-body">
           <view class="options">
             <!-- `@blur` 是那道闸（点按钮之前浏览器一定先 blur），`@input` 只负责
                  「改对了就把红字撤掉」，见 `relaxExpenseShape`。 -->
-            <label>起始月<input v-model="expenseFrom" class="ui-input" :class="{ bad: expenseProbe.state === 'invalid' && expenseProbe.bad !== 'to' }" placeholder="2026-09" aria-label="费用导出起始月" @input="relaxExpenseShape" @blur="checkExpenseRange" /></label>
-            <label>结束月<input v-model="expenseTo" class="ui-input" :class="{ bad: expenseProbe.state === 'invalid' && expenseProbe.bad !== 'from' }" placeholder="2026-11" aria-label="费用导出结束月" @input="relaxExpenseShape" @blur="checkExpenseRange" /></label>
-            <label>币种<select v-model="expenseCurrency" aria-label="费用导出币种"><option value="">自动</option><option value="USD">USD</option><option value="CNY">CNY</option></select></label>
+            <label>{{ t('invoices.export.fromMonth') }}<input v-model="expenseFrom" class="ui-input" :class="{ bad: expenseProbe.state === 'invalid' && expenseProbe.bad !== 'to' }" placeholder="2026-09" :aria-label="t('invoices.export.expenseFromLabel')" @input="relaxExpenseShape" @blur="checkExpenseRange" /></label>
+            <label>{{ t('invoices.export.toMonth') }}<input v-model="expenseTo" class="ui-input" :class="{ bad: expenseProbe.state === 'invalid' && expenseProbe.bad !== 'from' }" placeholder="2026-11" :aria-label="t('invoices.export.expenseToLabel')" @input="relaxExpenseShape" @blur="checkExpenseRange" /></label>
+            <label>{{ t('invoices.export.currency') }}<select v-model="expenseCurrency" :aria-label="t('invoices.export.expenseCurrencyLabel')"><option value="">{{ t('invoices.export.currencyAuto') }}</option><option value="USD">USD</option><option value="CNY">CNY</option></select></label>
           </view>
           <!-- 区间里有几张单据，按下去之前就说出来；一张都没有就不让按。 -->
           <!-- ⚠️ 填错了要**自己说一句**，不能悄悄把上面那几句话撤掉（2026-12-17）：
                守卫消失和守卫放行在屏幕上长得一模一样。 -->
-          <text v-if="expenseProbe.state === 'invalid'" class="error" role="alert">{{ badRangeText(expenseProbe.bad, '月份', '2026-11', ['起始月', '结束月']) }}</text>
-          <text v-else-if="expenseProbe.state === 'idle' && expenseBlank" class="error" role="alert">起始月和结束月都要填。</text>
-          <text v-else-if="expenseProbe.state === 'idle'" class="muted" role="status">光标离开输入框之后，会重新数一遍这段时间有多少张单据。</text>
-          <text v-else-if="expenseProbe.state === 'checking'" class="muted" role="status">正在数这段时间有多少张单据…</text>
-          <text v-else-if="expenseProbe.state === 'ready' && expenseProbe.count" class="muted" role="status">这段时间有 {{ expenseProbe.count }} 张已入库的单据。</text>
+          <text v-if="expenseProbe.state === 'invalid'" class="error" role="alert">{{ badRangeText(expenseProbe.bad, 'invoices.export.unitMonth', '2026-11', ['invoices.export.fromMonth', 'invoices.export.toMonth']) }}</text>
+          <text v-else-if="expenseProbe.state === 'idle' && expenseBlank" class="error" role="alert">{{ t('invoices.export.monthsBlank') }}</text>
+          <text v-else-if="expenseProbe.state === 'idle'" class="muted" role="status">{{ t('invoices.export.probeIdle') }}</text>
+          <text v-else-if="expenseProbe.state === 'checking'" class="muted" role="status">{{ t('invoices.export.probeChecking') }}</text>
+          <text v-else-if="expenseProbe.state === 'ready' && expenseProbe.count" class="muted" role="status">{{ t('invoices.export.probeCount', { n: expenseProbe.count }) }}</text>
           <view v-else-if="expenseProbe.state === 'ready'" class="range-empty" role="status">
-            <text>这段时间没有已入库的单据，导出来会是一张空表。{{ expenseProbe.latest ? `最近有单据的是 ${expenseProbe.latest}。` : '' }}</text>
-            <button v-if="expenseProbe.latest" class="ui-button secondary small" @click="useLatestExpenseMonth">改成 {{ expenseProbe.latest }}</button>
+            <text>{{ t('invoices.export.probeEmpty') }}{{ expenseProbe.latest ? t('invoices.export.probeLatest', { month: expenseProbe.latest }) : '' }}</text>
+            <button v-if="expenseProbe.latest" class="ui-button secondary small" @click="useLatestExpenseMonth">{{ t('invoices.export.useLatestMonth', { month: expenseProbe.latest }) }}</button>
           </view>
-          <text class="muted">科目号留空，由记账员自己加。没填日期的采购不进任何月份，表里会写明有几条。</text>
+          <text class="muted">{{ t('invoices.export.expenseNote') }}</text>
           <text v-if="expenseError" class="error" role="alert">{{ expenseError }}</text>
-          <button class="ui-button" :disabled="expenseBusy || expenseBlocked" @click="downloadExpenses">{{ expenseBusy ? '正在导出…' : '下载费用报表（XLSX）' }}</button>
+          <button class="ui-button" :disabled="expenseBusy || expenseBlocked" @click="downloadExpenses">{{ t(expenseBusy ? 'invoices.export.busy' : 'invoices.export.downloadExpenses') }}</button>
         </view>
 
         <view v-else class="format-body">
           <view class="options">
-            <label>起始日<input v-model="weeklyFrom" class="ui-input" :class="{ bad: weeklyProbe.state === 'invalid' && weeklyProbe.bad !== 'to' }" placeholder="2026-11-02" aria-label="每周成本起始日" @input="relaxWeeklyShape" @blur="checkWeeklyRange" /></label>
-            <label>结束日<input v-model="weeklyTo" class="ui-input" :class="{ bad: weeklyProbe.state === 'invalid' && weeklyProbe.bad !== 'from' }" placeholder="2026-11-29" aria-label="每周成本结束日" @input="relaxWeeklyShape" @blur="checkWeeklyRange" /></label>
-            <label>币种<select v-model="weeklyCurrency" aria-label="每周成本币种"><option value="">自动</option><option value="USD">USD</option><option value="CNY">CNY</option></select></label>
+            <label>{{ t('invoices.export.fromDay') }}<input v-model="weeklyFrom" class="ui-input" :class="{ bad: weeklyProbe.state === 'invalid' && weeklyProbe.bad !== 'to' }" placeholder="2026-11-02" :aria-label="t('invoices.export.weeklyFromLabel')" @input="relaxWeeklyShape" @blur="checkWeeklyRange" /></label>
+            <label>{{ t('invoices.export.toDay') }}<input v-model="weeklyTo" class="ui-input" :class="{ bad: weeklyProbe.state === 'invalid' && weeklyProbe.bad !== 'from' }" placeholder="2026-11-29" :aria-label="t('invoices.export.weeklyToLabel')" @input="relaxWeeklyShape" @blur="checkWeeklyRange" /></label>
+            <label>{{ t('invoices.export.currency') }}<select v-model="weeklyCurrency" :aria-label="t('invoices.export.weeklyCurrencyLabel')"><option value="">{{ t('invoices.export.currencyAuto') }}</option><option value="USD">USD</option><option value="CNY">CNY</option></select></label>
           </view>
-          <text v-if="weeklyProbe.state === 'invalid'" class="error" role="alert">{{ badRangeText(weeklyProbe.bad, '日期', '2026-11-02', ['起始日', '结束日']) }}</text>
-          <text v-else-if="weeklyProbe.state === 'idle' && weeklyBlank" class="error" role="alert">起始日和结束日都要填。</text>
-          <text v-else-if="weeklyProbe.state === 'idle'" class="muted" role="status">光标离开输入框之后，会重新数一遍这段时间有多少张单据。</text>
-          <text v-else-if="weeklyProbe.state === 'checking'" class="muted" role="status">正在数这段时间有多少张单据…</text>
-          <text v-else-if="weeklyProbe.state === 'ready' && weeklyProbe.count" class="muted" role="status">这段时间有 {{ weeklyProbe.count }} 张已入库的单据。</text>
+          <text v-if="weeklyProbe.state === 'invalid'" class="error" role="alert">{{ badRangeText(weeklyProbe.bad, 'invoices.export.unitDay', '2026-11-02', ['invoices.export.fromDay', 'invoices.export.toDay']) }}</text>
+          <text v-else-if="weeklyProbe.state === 'idle' && weeklyBlank" class="error" role="alert">{{ t('invoices.export.daysBlank') }}</text>
+          <text v-else-if="weeklyProbe.state === 'idle'" class="muted" role="status">{{ t('invoices.export.probeIdle') }}</text>
+          <text v-else-if="weeklyProbe.state === 'checking'" class="muted" role="status">{{ t('invoices.export.probeChecking') }}</text>
+          <text v-else-if="weeklyProbe.state === 'ready' && weeklyProbe.count" class="muted" role="status">{{ t('invoices.export.probeCount', { n: weeklyProbe.count }) }}</text>
           <view v-else-if="weeklyProbe.state === 'ready'" class="range-empty" role="status">
-            <text>这段时间没有已入库的单据，导出来会是一张空表。{{ weeklyProbe.latest ? `最近有单据的是 ${weeklyProbe.latest}。` : '' }}</text>
-            <button v-if="weeklyProbe.latest" class="ui-button secondary small" @click="useLatestWeeklyRange">改成 {{ weeklyProbe.latest }} 整月</button>
+            <text>{{ t('invoices.export.probeEmpty') }}{{ weeklyProbe.latest ? t('invoices.export.probeLatest', { month: weeklyProbe.latest }) : '' }}</text>
+            <button v-if="weeklyProbe.latest" class="ui-button secondary small" @click="useLatestWeeklyRange">{{ t('invoices.export.useLatestWeekly', { month: weeklyProbe.latest }) }}</button>
           </view>
           <!-- 没填日期的采购进不了任何一周，而这张表的文件里本来就印着这句横幅
                （费用面板早就写了同样的话，周成本面板漏了）。 -->
-          <text class="muted">起止日落在周中会向外补成完整的一周。没填日期的采购进不了任何一周，表里会写明有几条。不出营业额与占比——系统里没有销售数据。</text>
+          <text class="muted">{{ t('invoices.export.weeklyNote') }}</text>
           <text v-if="weeklyError" class="error" role="alert">{{ weeklyError }}</text>
-          <button class="ui-button" :disabled="weeklyBusy || weeklyBlocked" @click="downloadWeekly">{{ weeklyBusy ? '正在导出…' : '下载每周成本（XLSX）' }}</button>
+          <button class="ui-button" :disabled="weeklyBusy || weeklyBlocked" @click="downloadWeekly">{{ t(weeklyBusy ? 'invoices.export.busy' : 'invoices.export.downloadWeekly') }}</button>
         </view>
       </view>
     </view>
@@ -944,6 +976,19 @@ input.bad { border-color: var(--error); box-shadow: inset 0 0 0 1px var(--error)
 .preview-cell { padding: 8px 10px; border-right: 1px solid var(--line); border-bottom: 1px solid var(--line); font-size: 14px; line-height: 1.4; white-space: nowrap; }
 .preview-row:last-child .preview-cell { border-bottom: 0; }
 .preview-cell:last-child { border-right: 0; }
+/**
+ * 第一列封顶 200px 并允许换行（英文版开发计划第 4 次）。
+ *
+ * 费用表第一页的第一列是「类别 / 小类」，英文那格最长是 `Adjustment · Freight,
+ * discounts & tax`——实测把列撑到 249px，中文同一格只要 141px。多出来的这 108px
+ * 正好把最后一列「Change」顶出 `.preview-scroll` 之外（601 装在 588 里），于是样表
+ * 又回到 2026-12-17 要修的那个毛病：**裁掉的是合计那一侧**。
+ *
+ * 封顶走格子自己的 `max-width` 而不是改列轨道：`minmax(88px, max-content)` 里塞不进
+ * `fit-content()`，而格子上的 `max-width` 会把它对列宽的贡献一起封住，88px 的下限
+ * 还留着。**中文四张样表的第一列最宽 141px，封在 200px 上一个像素都不受影响。**
+ */
+.preview-cell:first-child { max-width: 200px; white-space: normal; }
 .preview-clip-note { color: #704007; font-weight: 650; }
 .format-body { display: flex; flex-direction: column; gap: 10px; }
 /* 待核黄：这是「这样导出来是空的」，要人看一眼，不是报错。 */

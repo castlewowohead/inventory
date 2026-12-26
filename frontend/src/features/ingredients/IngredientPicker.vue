@@ -110,6 +110,36 @@ function onInput(event: Event) {
   }, 300)
 }
 
+/**
+ * 服务端回的那几条脚注，按闭集翻过来（英文版开发计划第 4 次）。
+ *
+ * ⚠️ 「后端来的中文」的一处：`services/catalog/suggestions.py` 回三种形状。
+ * **后端一个字没改**，和 `intakeBoard.ts` 的 `dateProblemText()`、第 3 次那六处
+ * 同一条做法。形状对不上就原样回显——编一句顶替等于把服务端真正说的话吞掉。
+ *
+ * ⚠️ 中文模式下这三条查回来的就是后端原话，所以中文界面一个字没变。
+ */
+function noteText(note: string): string {
+  const merged = /^「(.+?)」已经被合并到「(.+?)」/.exec(note)
+  if (merged) {
+    return locale.value === 'en'
+      ? t('ingredients.picker.noteMergedText', { old: merged[1]!, name: merged[2]! })
+      : t('ingredients.picker.noteMerged', { raw: note })
+  }
+  if (note.startsWith('食材较多，搜索建议可能不完整')) {
+    return locale.value === 'en'
+      ? t('ingredients.picker.noteTooManyText')
+      : t('ingredients.picker.noteTooMany', { raw: note })
+  }
+  const window = /^「常用」只统计 (\S+) 起（最近 (\d+) 天）/.exec(note)
+  if (window) {
+    return locale.value === 'en'
+      ? t('ingredients.picker.noteFrequentWindowText', { since: window[1]!, days: window[2]! })
+      : t('ingredients.picker.noteFrequentWindow', { raw: note })
+  }
+  return note
+}
+
 onMounted(() => void reload())
 onUnmounted(() => {
   disposed = true
@@ -147,7 +177,7 @@ onUnmounted(() => {
         </view>
       </view>
       <view v-if="suggestions.notes.length" class="suggest-notes">
-        <text v-for="(note, index) in suggestions.notes" :key="index">{{ note }}</text>
+        <text v-for="(note, index) in suggestions.notes" :key="index">{{ noteText(note) }}</text>
       </view>
     </template>
     <view v-else-if="items.length === 0" class="picker-state" role="status">{{ t('ingredients.picker.empty') }}</view>

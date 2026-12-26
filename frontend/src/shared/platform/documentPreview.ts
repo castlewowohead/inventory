@@ -40,6 +40,7 @@
 import * as pdfjs from 'pdfjs-dist'
 import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url'
 // #endif
+import { t } from '../i18n'
 
 export type DocumentKind = 'image' | 'pdf' | 'unknown'
 
@@ -128,7 +129,7 @@ function canvasToUrl(canvas: HTMLCanvasElement): Promise<string> {
   return new Promise((resolve, reject) => {
     canvas.toBlob((blob) => {
       if (blob) resolve(URL.createObjectURL(blob))
-      else reject(new PreviewUnavailableError('浏览器没能把这一页转成图片。'))
+      else reject(new PreviewUnavailableError(t('shared.preview.canvasFailed')))
     }, 'image/png')
   })
 }
@@ -154,13 +155,13 @@ export async function renderImage(
     URL.revokeObjectURL(url)
     throw new PreviewUnavailableError(
       isHeic(name, mediaType)
-        ? `无法预览 ${name}。原件已保存；请换用支持 HEIC 的设备查看，或上传 JPG、PNG 格式。`
-        : `无法预览 ${name}。原件已保存，可下载后查看。`
+        ? t('shared.preview.imageHeic', { name })
+        : t('shared.preview.imageFailed', { name })
     )
   }
   // #endif
   throw new PreviewUnavailableError(
-    '当前设备暂时无法预览图片，请下载原件查看。'
+    t('shared.preview.imageUnsupported')
   )
 }
 
@@ -178,7 +179,7 @@ export async function cropReadablePreview(
   await image.decode()
   const sourceWidth = image.naturalWidth || page.width
   const sourceHeight = image.naturalHeight || page.height
-  if (!sourceWidth || !sourceHeight) throw new PreviewUnavailableError('原件没有可预览的图像内容。')
+  if (!sourceWidth || !sourceHeight) throw new PreviewUnavailableError(t('shared.preview.noImageContent'))
   const fit = Math.min(width / sourceWidth, height / sourceHeight)
   const cover = Math.max(width / sourceWidth, height / sourceHeight)
   const scale = Math.max(fit * zoom, cover)
@@ -188,14 +189,14 @@ export async function cropReadablePreview(
   canvas.width = width
   canvas.height = height
   const context = canvas.getContext('2d')
-  if (!context) throw new PreviewUnavailableError('浏览器没有可用的 canvas 2d 上下文。')
+  if (!context) throw new PreviewUnavailableError(t('shared.preview.noCanvas'))
   context.fillStyle = '#fff'
   context.fillRect(0, 0, width, height)
   context.drawImage(image, (sourceWidth - cropWidth) / 2, 0, cropWidth, cropHeight, 0, 0, width, height)
   const url = await canvasToUrl(canvas)
   return { url, width, height, release: () => URL.revokeObjectURL(url) }
   // #endif
-  throw new PreviewUnavailableError('当前设备暂时无法生成原件缩略图。')
+  throw new PreviewUnavailableError(t('shared.preview.thumbnailUnsupported'))
 }
 
 /** Opens a PDF and keeps it open so page switching does not re-parse the file. */
@@ -220,7 +221,7 @@ export async function openPdf(bytes: ArrayBuffer): Promise<PdfDocument> {
       canvas.width = Math.max(1, Math.floor(viewport.width))
       canvas.height = Math.max(1, Math.floor(viewport.height))
       const context = canvas.getContext('2d')
-      if (!context) throw new PreviewUnavailableError('浏览器没有可用的 canvas 2d 上下文。')
+      if (!context) throw new PreviewUnavailableError(t('shared.preview.noCanvas'))
       await page.render({ canvasContext: context, viewport }).promise
       const url = await canvasToUrl(canvas)
       page.cleanup()
@@ -235,7 +236,7 @@ export async function openPdf(bytes: ArrayBuffer): Promise<PdfDocument> {
   }
   // #endif
   throw new PreviewUnavailableError(
-    'App 端还没有 PDF 预览适配器：pdf.js 在那里没有 canvas，要改用平台的 PDF 组件或原生插件。'
+    t('shared.preview.pdfAppUnsupported')
   )
 }
 
