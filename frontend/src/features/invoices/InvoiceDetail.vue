@@ -36,6 +36,7 @@ import {
 import { formatBytes } from '../../shared/format'
 import { isNarrowViewport, watchViewport } from '../../shared/platform/viewport'
 import { readLineEvidence } from './evidence'
+import { displayName, locale, t, type DictKey } from '../../shared/i18n'
 import { confirmAction } from './detail/confirmAction'
 import { useExtractionGate } from './detail/useExtractionGate'
 import { useInvoiceBoundary } from './detail/useInvoiceBoundary'
@@ -63,9 +64,11 @@ const props = defineProps<{ invoiceId: number | null; returnBatchId?: number | n
 const emit = defineEmits<{ back: [batchId: number | null]; saved: []; completed: [batchId: number | null]; openExisting: [id: number] }>()
 const invoice = ref<Invoice | null>(null)
 const invoiceHeading = computed(() => {
-  if (!invoice.value) return '单据'
+  if (!invoice.value) return t('invoices.detail.heading')
   const parts = [invoice.value.source_name, invoice.value.invoice_date].filter(Boolean)
-  return parts.length ? parts.join(' · ') : `单据 #${invoice.value.id}`
+  return parts.length
+    ? parts.join(' · ')
+    : t('invoices.detail.headingNumbered', { id: invoice.value.id })
 })
 const returnBatchId = computed(() => props.returnBatchId ?? null)
 function returnFromInvoice() { emit('back', returnBatchId.value) }
@@ -118,13 +121,15 @@ const pageCheckLine = computed(() => {
   if (!check) return ''
   switch (check.status) {
     case 'balanced':
-      return `整页对账通过：各行金额合计 ${check.line_total} = 纸面总额 ${check.paper_total}。`
+      return t('invoices.detail.pageCheckBalanced',
+        { lineTotal: check.line_total ?? '', paperTotal: check.paper_total ?? '' })
     case 'mismatch':
       return check.difference === null
-        ? `这一页对不了账：有 ${check.unreadable_lines} 行的金额没读出来。`
-        : `各行金额合计 ${check.line_total}，纸面总额 ${check.paper_total}，差 ${check.difference}。`
+        ? t('invoices.detail.pageCheckUnreadable', { n: check.unreadable_lines })
+        : t('invoices.detail.pageCheckMismatch', { lineTotal: check.line_total ?? '',
+            paperTotal: check.paper_total ?? '', difference: check.difference })
     case 'no_total':
-      return '这张纸上没有总额，合计对不了账——没有自动填好的数字请对着原件逐格核对。'
+      return t('invoices.detail.pageCheckNoTotal')
     default:
       return ''
   }
@@ -132,6 +137,43 @@ const pageCheckLine = computed(() => {
 
 /** U01b：那一句提示。**只提示**——不折叠、不跳过、不自动归档。 */
 const purchaseDocHint = computed(() => invoice.value?.purchase_doc_hint ?? null)
+
+/**
+ * 「本页可能不是进货单」那张提示卡的标题与逐条理由。
+ *
+ * ⚠️ 服务端的 `message` 和 `details` 都是**中文**，但 `reasons` 是闭集的 code
+ * （`money_direction` / `goods_kind` / `no_lines_no_amount`），而 `details` 和它
+ * 一一对应。英文模式因此按 code 重说一遍，不去解析那几句话。
+ * `evidence` 是**纸面上抄下来的原话**，两种语言下都原样印（数据字段，不翻）。
+ */
+const HINT_REASON: Record<string, DictKey> = {
+  money_direction: 'invoices.detail.hintMoneyDirection',
+  goods_kind: 'invoices.detail.hintGoodsKind',
+  no_lines_no_amount: 'invoices.detail.hintNoLinesNoAmount',
+}
+const hintTitle = computed(() =>
+  locale.value === 'en' ? t('invoices.detail.hintTitle') : (purchaseDocHint.value?.message ?? ''))
+/**
+ * 收口对账那几句说明。
+ *
+ * ⚠️ 服务端的 `reconciliation.notes` 是**中文**、而且不带 code，但这一个视图上
+ * **只会有一条**（`_reconciliation()` 里唯一的 `notes.append`：运费 / 折让单独列出），
+ * 而它出现的条件就是 `adjustment_total` 有值。英文模式因此照这个条件自己说，
+ * 不去解析那句话。
+ */
+const reconciliationNotes = computed(() => {
+  const recon = invoice.value?.reconciliation
+  if (!recon) return []
+  if (locale.value !== 'en') return recon.notes.map((note) => note.replace(/\*\*/g, ''))
+  return recon.adjustment_total ? [t('invoices.detail.adjustmentNote')] : []
+})
+
+const hintDetails = computed(() => {
+  const hint = purchaseDocHint.value
+  if (!hint) return []
+  if (locale.value !== 'en') return [...hint.details]
+  return hint.reasons.map((reason) => HINT_REASON[reason]).filter(Boolean).map((key) => t(key))
+})
 
 const lines = computed<InvoiceLine[]>(() => invoice.value?.lines ?? [])
 const selectedLine = computed<InvoiceLine | null>(() =>
@@ -171,7 +213,7 @@ async function load() {
   const sequence = ++requestSequence
   if (props.invoiceId === null) {
     state.value = 'error'
-    failure.value = '链接中没有有效的单据 ID。请返回单据列表重新打开。'
+    failure.value = t('invoices.detail.noInvoiceId')
     return
   }
   state.value = 'loading'
@@ -215,7 +257,8 @@ async function refreshQuiet() {
     // The invoice on screen is still the last good read, so it stays; only the
     // refresh failed, and saying which is the difference between "your edit was
     // lost" and "the list may be a few seconds stale".
-    addLineError.value = `重新读取单据失败：${errorMessage(error).replace(/[。！!？?]+$/, '')}。界面上的内容是上一次读到的，请重试读取。`
+    addLineError.value = t('invoices.detail.rereadFailed',
+      { message: errorMessage(error).replace(/[。！!？?.]+$/, '') })
   }
 }
 
@@ -443,7 +486,7 @@ async function prepareAction(allowArchived = false): Promise<boolean> {
   actionError.value = ''
   actionNote.value = ''
   if (headerDirty.value) {
-    actionError.value = '「单据信息」里有还没保存的修改，请先保存或取消。'
+    actionError.value = t('invoices.detail.headerDirty')
     return false
   }
   return !lineEditor.value || await lineEditor.value.confirmLeaveLine()
@@ -484,27 +527,27 @@ async function cancelInvoice() {
   if (!await prepareAction() || !invoice.value) return
   const id = invoice.value.id
   const onBoard = invoice.value.intake_sources.length
-  if (!await confirmAction('删除本张单据', onBoard
-    ? `是否清空数据，并彻底移除本张单据？这张单据填过的内容会清空，它在整理页上的 ${onBoard} 项内容也会一并移除；重新上传同一份文件会当作全新的一份。`
-    : '是否清空数据，并彻底移除本张单据？这张单据和它的原件都会删掉，同一个文件之后可以重新上传。',
-    { confirmText: '删除这张单据', danger: true })) return
+  if (!await confirmAction(t('invoices.detail.deleteTitle'), onBoard
+    ? t('invoices.detail.deleteTextOnBoard', { n: onBoard })
+    : t('invoices.detail.deleteText'),
+    { confirmText: t('invoices.detail.deleteConfirm'), danger: true })) return
   const bookedIds = invoice.value.lines.filter((line) => line.status === 'confirmed').map((line) => line.id)
   if (bookedIds.length && !await confirmAction(
-    '确认移除已入库数据',
-    `这张单据有 ${bookedIds.length} 行已经入库。确认删除后，这些采购记录会作废，不再计入价格统计；原件也会删除。是否确认删除？`,
-    { confirmText: '确认删除', danger: true }
+    t('invoices.detail.deleteBookedTitle'),
+    t('invoices.detail.deleteBookedText', { n: bookedIds.length }),
+    { confirmText: t('invoices.detail.deleteBookedConfirm'), danger: true }
   )) return
   actionBusy.value = true
   let removed = false
   try {
     const result = await voidInvoice(id, bookedIds.length ? bookedIds : undefined)
     invoice.value = result.invoice
-    if (result.status !== 'voided') throw new Error('暂时无法确认删除结果，请重新读取单据。')
-    actionNote.value = '单据已删除。'
+    if (result.status !== 'voided') throw new Error(t('invoices.detail.deleteUnsure'))
+    actionNote.value = t('invoices.detail.deleted')
     removed = true
     emit('saved')
   } catch (error) {
-    actionError.value = `${errorMessage(error)} 请根据最新状态处理后再试。`
+    actionError.value = t('invoices.detail.actionFailed', { message: errorMessage(error) })
   } finally {
     // 删成功就别再去读它了：那几页内容已经不在整理页上，详情也只剩一个空壳。
     if (!removed) await syncAfterAction()
@@ -527,9 +570,8 @@ async function toggleNotPurchase(archive: boolean) {
   if (!await prepareAction(!archive) || !invoice.value) return
   const id = invoice.value.id
   if (archive && !await confirmAction(
-    '这不是进货单',
-    '把这张单据归档为「不是进货单」？它不会变成采购记录，也不用一行行去跳过；'
-    + '原件和已经填过的内容都留着，随时可以撤销。'
+    t('invoices.detail.archiveTitle'),
+    t('invoices.detail.archiveText')
   )) return
   actionBusy.value = true
   try {
@@ -592,7 +634,7 @@ async function autoFillChecked() {
       // ⚠️ 这一句**不说依据**。放行分几类证据（整页对账的算术、双模型一致），那是
       // 实现的事；站在这一页前的人要知道的只有「哪些已经填好了、他还要看什么」。
       // 依据本身仍然逐格记在服务端，`evidence.ts` 的逐格说明也还在。
-      autoFillNote.value = '可识别信息已自动填好。请核对下面还要你填的内容。'
+      autoFillNote.value = t('invoices.detail.autoFilled')
     }
   } catch {
     // 自动填失败就是没填：页面回到逐格核对的样子，不拿一条红字吓人。
@@ -624,7 +666,7 @@ watch(() => props.invoiceId, () => {
   <CompletedInvoiceView v-if="invoice && state === 'ready' && invoice.status === 'completed'" :invoice="invoice" :return-to-board="returnBatchId !== null" @back="returnFromInvoice" @open-existing="emit('openExisting', $event)" @currency-changed="applyStoredInvoice($event, false)" @reopened="applyStoredInvoice($event, false)" />
   <view v-else class="detail-layout" :class="{ narrow }">
     <view class="detail-heading">
-      <view class="heading-primary"><button class="back-link" @click="returnFromInvoice">← {{ returnBatchId !== null ? '返回整理' : '返回单据库' }}</button><h1 class="page-title">{{ invoiceHeading }}</h1></view>
+      <view class="heading-primary"><button class="back-link" @click="returnFromInvoice">← {{ returnBatchId !== null ? t('invoices.detail.backToBoard') : t('invoices.detail.backToList') }}</button><h1 class="page-title">{{ invoiceHeading }}</h1></view>
       <!-- 右上角只有这一个动作（第 17 节 ④）。原来是一个「单据更多操作」菜单，
            里面混着重新提取、识别记录和删除拍坏文件——那三样都是对着原件做的事，
            已经搬到原件查看器的「管理原件」入口里。 -->
@@ -636,21 +678,21 @@ watch(() => props.invoiceId, () => {
              只是换了个地方问。 -->
         <!-- U01a：导师第 8 条。废油回收单、外卖平台出餐单一下归档，不用一行行
              去点「跳过此行」。⚠️ 它不是红的——红留给「真的会清空已经填的东西」。 -->
-        <button class="ui-button secondary" :disabled="actionBusy" @click="toggleNotPurchase(true)">这不是进货单</button>
-        <button class="ui-button ghost delete-invoice" :disabled="actionBusy" @click="cancelInvoice">删除本张单据</button>
+        <button class="ui-button secondary" :disabled="actionBusy" @click="toggleNotPurchase(true)">{{ t('invoices.detail.notPurchase') }}</button>
+        <button class="ui-button ghost delete-invoice" :disabled="actionBusy" @click="cancelInvoice">{{ t('invoices.detail.deleteInvoice') }}</button>
       </view>
     </view>
-    <view v-if="invoice && state === 'ready' && showHelp" class="page-help"><text>对照原件补齐空格，确认数字；都核对好后，用填写区顶部的按钮入库。</text><button class="ui-button ghost" aria-label="关闭填写说明" @click="showHelp = false">关闭</button></view>
-    <view v-if="state === 'loading'" class="state-card" role="status" aria-live="polite">正在读取单据详情…</view>
-    <view v-else-if="state === 'error'" class="state-card" role="alert"><text>单据详情读取失败：{{ failure }}</text><button v-if="invoiceId !== null" class="ui-button secondary" @click="load">重试读取</button></view>
+    <view v-if="invoice && state === 'ready' && showHelp" class="page-help"><text>{{ t('invoices.detail.help') }}</text><button class="ui-button ghost" :aria-label="t('invoices.detail.helpClose')" @click="showHelp = false">{{ t('invoices.detail.close') }}</button></view>
+    <view v-if="state === 'loading'" class="state-card" role="status" aria-live="polite">{{ t('invoices.detail.loading') }}</view>
+    <view v-else-if="state === 'error'" class="state-card" role="alert"><text>{{ t('invoices.detail.loadFailed', { message: failure }) }}</text><button v-if="invoiceId !== null" class="ui-button secondary" @click="load">{{ t('invoices.detail.retryRead') }}</button></view>
     <template v-else-if="invoice">
       <!-- U01a：归档之后这一页只剩一句话和一个撤销。⚠️ 它说的是「归档了」，
            不是「删掉了」——原件、已填的内容与整理页上那几页都还在。 -->
       <view v-if="invoice.status === 'not_purchase'" class="ui-card section archived-card" role="status">
-        <text class="hint-title">这张单据已归档为「不是进货单」</text>
-        <text class="muted">它不会变成采购记录，也不进价格历史。原件和已经填过的内容都留着。</text>
+        <text class="hint-title">{{ t('invoices.detail.archivedTitle') }}</text>
+        <text class="muted">{{ t('invoices.detail.archivedBody') }}</text>
         <view class="form-actions">
-          <button class="ui-button secondary" :disabled="actionBusy" @click="toggleNotPurchase(false)">撤销归档</button>
+          <button class="ui-button secondary" :disabled="actionBusy" @click="toggleNotPurchase(false)">{{ t('invoices.detail.unarchive') }}</button>
         </view>
         <text v-if="actionError" class="field-error" role="alert">{{ actionError }}</text>
       </view>
@@ -669,54 +711,54 @@ watch(() => props.invoiceId, () => {
       />
       <view v-if="extractionGate" class="extraction-screen">
         <template v-if="originalOnly && (extractionGate === 'busy' || extractionGate === 'failed')">
-          <view class="escape-actions"><button class="ui-button secondary" @click="originalOnly = false">返回识别状态</button></view>
+          <view class="escape-actions"><button class="ui-button secondary" @click="originalOnly = false">{{ t('invoices.detail.backToStatus') }}</button></view>
           <view class="ui-card original-only"><OriginalDocumentViewer :invoice-id="invoice.id" :files="invoice.files" :sources="invoice.intake_sources" :is-fake="invoice.recognition.is_fake" :focus="null" :visible="true" /></view>
         </template>
         <view v-else-if="extractionGate === 'busy'" class="extraction-wait" role="status" aria-live="polite">
           <view class="wait-indicator" aria-hidden="true" />
           <text class="wait-title">{{ waitingText }}</text>
-          <text class="muted">{{ invoice.source_name || '供应商待填' }} · {{ invoice.files.length + invoice.intake_sources.length }} 个原件内容</text>
+          <text class="muted">{{ invoice.source_name || t('invoices.detail.vendorBlank') }} · {{ t('invoices.detail.originalCount', { n: invoice.files.length + invoice.intake_sources.length }) }}</text>
           <view v-if="waitingLong" class="wait-escape">
-            <text>先去忙别的，识别完会留在待办里。</text>
+            <text>{{ t('invoices.detail.waitLeave') }}</text>
             <view class="escape-actions">
-              <button class="ui-button secondary" @click="returnFromInvoice">{{ returnBatchId !== null ? '返回整理' : '返回单据库' }}</button>
-              <button class="ui-button secondary" @click="originalOnly = true">只看原件</button>
-              <button class="ui-button ghost" @click="extractionStatus?.refresh()">刷新识别状态</button>
+              <button class="ui-button secondary" @click="returnFromInvoice">{{ returnBatchId !== null ? t('invoices.detail.backToBoard') : t('invoices.detail.backToList') }}</button>
+              <button class="ui-button secondary" @click="originalOnly = true">{{ t('invoices.detail.onlyOriginal') }}</button>
+              <button class="ui-button ghost" @click="extractionStatus?.refresh()">{{ t('invoices.detail.refreshExtraction') }}</button>
             </view>
           </view>
         </view>
         <view v-else-if="extractionGate === 'failed'" class="extraction-wait failed-screen" role="alert">
-          <text class="wait-title">原件识别失败</text>
-          <text>请重试识别；如果仍然失败，可以对照原件手工录入。</text>
-          <text class="muted">{{ invoice.source_name || '供应商待填' }} · {{ invoice.files.length + invoice.intake_sources.length }} 个原件内容</text>
+          <text class="wait-title">{{ t('invoices.detail.extractionFailedTitle') }}</text>
+          <text>{{ t('invoices.detail.extractionFailedBody') }}</text>
+          <text class="muted">{{ invoice.source_name || t('invoices.detail.vendorBlank') }} · {{ t('invoices.detail.originalCount', { n: invoice.files.length + invoice.intake_sources.length }) }}</text>
           <view class="escape-actions">
-            <button class="ui-button secondary" @click="originalOnly = true">查看原件</button>
-            <button class="ui-button secondary" @click="enterManualReview">加一行</button>
-            <button class="ui-button" :disabled="actionBusy" @click="retryExtraction">重试提取</button>
+            <button class="ui-button secondary" @click="originalOnly = true">{{ t('invoices.detail.viewOriginal') }}</button>
+            <button class="ui-button secondary" @click="enterManualReview">{{ t('invoices.detail.addLine') }}</button>
+            <button class="ui-button" :disabled="actionBusy" @click="retryExtraction">{{ t('invoices.detail.retryExtraction') }}</button>
           </view>
           <text v-if="actionError" class="field-error">{{ actionError }}</text>
         </view>
         <view v-else-if="extractionGate === 'error'" class="state-card" role="alert">
-          <text>读取识别状态失败{{ extractionSettleError ? `：${extractionSettleError}` : '，请重试。' }}</text>
-          <button class="ui-button secondary" @click="extractionSettleError ? extractionFinished() : extractionStatus?.refresh()">重试读取</button>
+          <text>{{ t('invoices.detail.extractionStateFailed', { detail: extractionSettleError ? t('invoices.detail.extractionStateFailedWith', { message: extractionSettleError }) : t('invoices.detail.extractionStateFailedPlain') }) }}</text>
+          <button class="ui-button secondary" @click="extractionSettleError ? extractionFinished() : extractionStatus?.refresh()">{{ t('invoices.detail.retryRead') }}</button>
         </view>
-        <view v-else class="state-card" role="status" aria-live="polite">正在核对单据状态…</view>
+        <view v-else class="state-card" role="status" aria-live="polite">{{ t('invoices.detail.checkingStatus') }}</view>
       </view>
       <template v-else>
       <view v-if="extractionActivity === 'failed' && invoice.lines.length > 0" class="ui-card section failed-review" role="alert">
-        <text>有原件没有识别完成。请核对已有明细与原件。</text>
+        <text>{{ t('invoices.detail.someFilesFailed') }}</text>
         <view class="escape-actions">
-          <button class="ui-button secondary" @click="panel = 'document'">查看原件</button>
-          <button class="ui-button secondary" @click="addLine">加一行</button>
-          <button class="ui-button" :disabled="actionBusy" @click="retryExtraction">重试提取</button>
+          <button class="ui-button secondary" @click="panel = 'document'">{{ t('invoices.detail.viewOriginal') }}</button>
+          <button class="ui-button secondary" @click="addLine">{{ t('invoices.detail.addLine') }}</button>
+          <button class="ui-button" :disabled="actionBusy" @click="retryExtraction">{{ t('invoices.detail.retryExtraction') }}</button>
         </view>
       </view>
       <!-- U01b：只提示。不折叠、不跳过、不自动归档——判断权在人手里。 -->
       <view v-if="purchaseDocHint" class="ui-card section hint-card" role="status">
-        <text class="hint-title">{{ purchaseDocHint.message }}</text>
-        <text v-for="(detail, index) in purchaseDocHint.details" :key="index" class="muted">{{ detail }}</text>
-        <text v-if="purchaseDocHint.evidence" class="muted small">纸面上写着「{{ purchaseDocHint.evidence }}」。</text>
-        <text class="muted small">确实是进货单就照常往下填；不是的话，点右上角「这不是进货单」。</text>
+        <text class="hint-title">{{ hintTitle }}</text>
+        <text v-for="(detail, index) in hintDetails" :key="index" class="muted">{{ detail }}</text>
+        <text v-if="purchaseDocHint.evidence" class="muted small">{{ t('invoices.detail.hintEvidence', { text: purchaseDocHint.evidence }) }}</text>
+        <text class="muted small">{{ t('invoices.detail.hintTail') }}</text>
       </view>
       <!--
         U02：整页对账。对平的数字**打开就已经填好了**（`autoFillChecked`），这里只
@@ -739,31 +781,31 @@ watch(() => props.invoiceId, () => {
         现在这张卡只负责**说现在卡在哪、把人送过去**，不再提供第二个「完成」。
       -->
       <view v-if="invoice.possible_duplicate_invoice_ids.length" class="ui-card section" role="status">
-        <text class="history-note">这张单据的供应商、单号和总额与以下单据相同；请核对是否重复上传。</text>
-        <view class="form-actions"><button v-for="id in invoice.possible_duplicate_invoice_ids" :key="id" class="ui-button secondary" @click="emit('openExisting', id)">打开可能重复的单据 #{{ id }}</button></view>
+        <text class="history-note">{{ t('invoices.detail.duplicateNote') }}</text>
+        <view class="form-actions"><button v-for="id in invoice.possible_duplicate_invoice_ids" :key="id" class="ui-button secondary" @click="emit('openExisting', id)">{{ t('invoices.detail.openDuplicate', { id }) }}</button></view>
       </view>
       <text v-if="actionError" class="field-error" role="alert">{{ actionError }}</text>
       <text v-if="actionNote" class="history-note" role="status">{{ actionNote }}</text>
-      <view v-if="narrow" class="panel-tabs" aria-label="审核视图">
-        <button :class="{ active: panel === 'document' }" :aria-current="panel === 'document' ? 'true' : undefined" @click="panel = 'document'">原件</button>
-        <button :class="{ active: panel === 'form' }" :aria-current="panel === 'form' ? 'true' : undefined" @click="panel = 'form'">填写</button>
+      <view v-if="narrow" class="panel-tabs" :aria-label="t('invoices.detail.panelTabs')">
+        <button :class="{ active: panel === 'document' }" :aria-current="panel === 'document' ? 'true' : undefined" @click="panel = 'document'">{{ t('invoices.detail.tabOriginal') }}</button>
+        <button :class="{ active: panel === 'form' }" :aria-current="panel === 'form' ? 'true' : undefined" @click="panel = 'form'">{{ t('invoices.detail.tabForm') }}</button>
       </view>
 
       <view class="review-grid">
         <view v-if="foodIntakeOpen" v-show="formVisible" class="food-intake-overlay" @click.self="foodIntakeOpen = false">
-          <view class="ui-card food-intake-sheet" role="dialog" aria-modal="false" aria-label="入库前确认食材">
-            <text v-if="narrow" class="intake-mobile-hint">核对原件时可点上方「原件」，再点「填写」继续。</text>
+          <view class="ui-card food-intake-sheet" role="dialog" aria-modal="false" :aria-label="t('invoices.detail.foodIntakeLabel')">
+            <text v-if="narrow" class="intake-mobile-hint">{{ t('invoices.detail.intakeMobileHint') }}</text>
             <FoodItemIntakePage :invoice-id="invoice.id" @back="foodIntakeOpen = false"
               @booked="void finishAfterFoodIntake($event.booked, $event.waiting, $event.priceSummary)" />
           </view>
         </view>
         <view v-show="documentVisible" class="ui-card document-pane">
           <view v-if="invoice.entry_source === 'import'" class="section">
-            <text class="section-title" role="heading" aria-level="2">原始表格</text>
-            <text class="muted">表格没有原图，下载原始文件核对。</text>
-            <button class="ui-button secondary" @click="toggleFiles">管理原件</button>
-            <button v-for="file in invoice.files" :key="file.id" class="ui-button secondary" @click="downloadOriginal(file.id, file.original_name)">下载 {{ file.original_name }}</button>
-            <button v-for="source in invoice.intake_sources" :key="source.item_id" class="ui-button secondary" @click="downloadIntakeOriginal(source.batch_id, source.item_id, source.original_name)">下载 {{ source.original_name }} · 第 {{ source.row_no }} 行</button>
+            <text class="section-title" role="heading" aria-level="2">{{ t('invoices.detail.importTitle') }}</text>
+            <text class="muted">{{ t('invoices.detail.importNote') }}</text>
+            <button class="ui-button secondary" @click="toggleFiles">{{ t('invoices.detail.manageFiles') }}</button>
+            <button v-for="file in invoice.files" :key="file.id" class="ui-button secondary" @click="downloadOriginal(file.id, file.original_name)">{{ t('invoices.detail.download', { name: file.original_name }) }}</button>
+            <button v-for="source in invoice.intake_sources" :key="source.item_id" class="ui-button secondary" @click="downloadIntakeOriginal(source.batch_id, source.item_id, source.original_name)">{{ t('invoices.detail.downloadRow', { name: source.original_name, row: source.row_no ?? '' }) }}</button>
             <text v-if="originalDownloadError" class="field-error" role="alert">{{ originalDownloadError }}</text>
           </view>
           <OriginalDocumentViewer
@@ -775,14 +817,14 @@ watch(() => props.invoiceId, () => {
             :focus="viewerFocus"
             :visible="documentVisible"
           >
-            <template #actions><button class="ui-button secondary small" @click="toggleFiles">管理原件</button></template>
+            <template #actions><button class="ui-button secondary small" @click="toggleFiles">{{ t('invoices.detail.manageFiles') }}</button></template>
           </OriginalDocumentViewer>
         </view>
 
         <view v-show="formVisible && !(narrow && foodIntakeOpen)" class="form-pane" :aria-hidden="foodIntakeOpen ? 'true' : undefined">
-          <view v-if="invoice.reconciliation.line_count > 0" class="ui-card section page-finish" role="region" aria-label="确认入库">
-            <text v-if="invoice.status === 'completed'" class="muted">单据已完成。</text>
-            <text v-else-if="invoice.status === 'voided'" class="muted">单据已作废。</text>
+          <view v-if="invoice.reconciliation.line_count > 0" class="ui-card section page-finish" role="region" :aria-label="t('invoices.detail.finishLabel')">
+            <text v-if="invoice.status === 'completed'" class="muted">{{ t('invoices.detail.statusCompleted') }}</text>
+            <text v-else-if="invoice.status === 'voided'" class="muted">{{ t('invoices.detail.statusVoided') }}</text>
             <template v-else>
               <!--
                 2026-12-07：**这张卡是整张单据唯一的主动作**，三种形状，永远有一个
@@ -800,51 +842,51 @@ watch(() => props.invoiceId, () => {
               -->
               <template v-if="!closeoutOpen && canManage && !extractionGate && needsTypingLines.length">
                 <button class="ui-button" :disabled="pageBusy" @click="confirmWholePage">
-                  去看第 {{ needsTypingLines[0].line_no }} 行
+                  {{ t('invoices.detail.goToLine', { n: needsTypingLines[0].line_no }) }}
                 </button>
                 <text class="muted blocked-reason">
-                  还有 {{ needsTypingLines.length }} 行要你自己看一眼<template v-if="arithmeticLines.length">，其中 {{ arithmeticLines.length }} 行的 数量 × 单价 和金额对不上</template>。
+                  {{ t('invoices.detail.stillToCheck', { n: needsTypingLines.length, arith: arithmeticLines.length ? t('invoices.detail.stillToCheckArith', { n: arithmeticLines.length }) : '' }) }}
                 </text>
               </template>
               <template v-else-if="!closeoutOpen && canManage && !extractionGate && settledPendingCount > 0">
                 <button class="ui-button" :disabled="pageBusy" @click="confirmWholePage">
-                  {{ pageBusy ? '处理中…' : `全部正确，入库并完成（${settledPendingCount} 行）` }}
+                  {{ pageBusy ? t('invoices.detail.busy') : t('invoices.detail.bookAll', { n: settledPendingCount }) }}
                 </button>
-                <text class="muted blocked-reason">还没建过的食材会在下一页一次问完，同一句描述只问一次。</text>
+                <text class="muted blocked-reason">{{ t('invoices.detail.bookAllNote') }}</text>
               </template>
               <template v-else-if="!closeoutOpen">
                 <button class="ui-button" :disabled="!canComplete"
-                  :aria-disabled="!canComplete" @click="openCloseout">检查原件并确认入库</button>
+                  :aria-disabled="!canComplete" @click="openCloseout">{{ t('invoices.detail.openCloseout') }}</button>
                 <text v-if="blockedReason" class="muted blocked-reason">{{ blockedReason }}</text>
               </template>
               <text v-if="pageNote" class="auto-filled" role="status">{{ pageNote }}</text>
               <view v-if="closeoutOpen && canComplete" class="closeout-panel">
-                <text class="section-title" role="heading" aria-level="2">最后核对</text>
+                <text class="section-title" role="heading" aria-level="2">{{ t('invoices.detail.closeoutTitle') }}</text>
                 <view class="summary-grid">
-                  <view><text class="label">原件内容</text><text>{{ invoice.files.length + invoice.intake_sources.length }} 个</text></view>
-                  <view><text class="label">已入库 / 已跳过</text><text>{{ invoice.reconciliation.confirmed_count }} / {{ invoice.reconciliation.skipped_count }} 行</text></view>
-                  <view><text class="label">单据总额</text><text>{{ invoice.reconciliation.invoice_total ?? '未知' }}</text></view>
-                  <view><text class="label">已入库金额</text><text>{{ invoice.reconciliation.confirmed_amount ?? '无法汇总' }}</text></view>
-                  <view><text class="label">差额</text><text>{{ invoice.reconciliation.difference ?? '无法计算' }}</text></view>
+                  <view><text class="label">{{ t('invoices.detail.summaryOriginals') }}</text><text>{{ t('invoices.detail.summaryOriginalsValue', { n: invoice.files.length + invoice.intake_sources.length }) }}</text></view>
+                  <view><text class="label">{{ t('invoices.detail.summaryBookedSkipped') }}</text><text>{{ t('invoices.detail.summaryBookedSkippedValue', { booked: invoice.reconciliation.confirmed_count, skipped: invoice.reconciliation.skipped_count }) }}</text></view>
+                  <view><text class="label">{{ t('invoices.detail.summaryTotal') }}</text><text>{{ invoice.reconciliation.invoice_total ?? t('invoices.detail.summaryUnknown') }}</text></view>
+                  <view><text class="label">{{ t('invoices.detail.summaryBookedAmount') }}</text><text>{{ invoice.reconciliation.confirmed_amount ?? t('invoices.detail.summaryNoSum') }}</text></view>
+                  <view><text class="label">{{ t('invoices.detail.summaryDifference') }}</text><text>{{ invoice.reconciliation.difference ?? t('invoices.detail.summaryNoDiff') }}</text></view>
                 </view>
-                <view v-if="invoice.reconciliation.status === 'mixed_currencies' || invoice.reconciliation.by_category.length || invoice.reconciliation.adjustment_total || invoice.reconciliation.notes.length" class="category-breakdown" aria-label="这张单花在哪">
-                  <text v-if="invoice.reconciliation.by_category.length" class="section-title" role="heading" aria-level="3">这张单花在哪</text>
-                  <text v-if="invoice.reconciliation.status === 'mixed_currencies'" class="muted">这张单有多种币种，不按分类汇总。</text>
+                <view v-if="invoice.reconciliation.status === 'mixed_currencies' || invoice.reconciliation.by_category.length || invoice.reconciliation.adjustment_total || invoice.reconciliation.notes.length" class="category-breakdown" :aria-label="t('invoices.detail.breakdownLabel')">
+                  <text v-if="invoice.reconciliation.by_category.length" class="section-title" role="heading" aria-level="3">{{ t('invoices.detail.breakdownTitle') }}</text>
+                  <text v-if="invoice.reconciliation.status === 'mixed_currencies'" class="muted">{{ t('invoices.detail.mixedCurrencies') }}</text>
                   <template v-else>
                     <view v-if="invoice.reconciliation.by_category.length" class="category-list">
                       <view v-for="category in invoice.reconciliation.by_category" :key="category.category_id ?? category.name" class="category-row">
-                        <text class="category-name">{{ category.name_zh || category.name }}<text v-if="category.name_zh" class="category-name-en"> · {{ category.name }}</text></text>
-                        <text class="category-count">{{ category.line_count }} 行</text>
+                        <text class="category-name">{{ displayName(category) }}</text>
+                        <text class="category-count">{{ t('invoices.detail.categoryLines', { n: category.line_count }) }}</text>
                         <text class="category-amount">{{ category.amount }}</text>
                       </view>
                     </view>
                     <view v-if="invoice.reconciliation.adjustment_total" class="adjustment-row">
-                      <text class="category-name">运费 / 折让</text>
-                      <text class="category-count">{{ invoice.reconciliation.adjustment_total.line_count }} 行</text>
+                      <text class="category-name">{{ t('invoices.detail.adjustmentRow') }}</text>
+                      <text class="category-count">{{ t('invoices.detail.categoryLines', { n: invoice.reconciliation.adjustment_total.line_count }) }}</text>
                       <text class="category-amount">{{ invoice.reconciliation.adjustment_total.amount }}</text>
                     </view>
                   </template>
-                  <text v-for="(note, index) in invoice.reconciliation.notes" :key="index" class="category-note">{{ note.replace(/\*\*/g, '') }}</text>
+                  <text v-for="(note, index) in reconciliationNotes" :key="index" class="category-note">{{ note }}</text>
                 </view>
                 <text v-if="reconciliationNote" class="warning-note" role="status">{{ reconciliationNote }}</text>
                 <!--
@@ -858,9 +900,9 @@ watch(() => props.invoiceId, () => {
                 -->
                 <button class="check-line" role="checkbox" :aria-checked="checkedOriginal"
                   @click="checkedOriginal = !checkedOriginal">
-                  <text class="check-box">{{ checkedOriginal ? '✓' : '' }}</text><text>我已检查原件有无漏行</text>
+                  <text class="check-box">{{ checkedOriginal ? '✓' : '' }}</text><text>{{ t('invoices.detail.checkedOriginal') }}</text>
                 </button>
-                <view class="form-actions"><button class="ui-button" :disabled="!checkedOriginal || completing" @click="finishInvoice">{{ completing ? '正在入库…' : '确认入库' }}</button><button class="ui-button secondary" :disabled="completing" @click="closeoutOpen = false; checkedOriginal = false">取消</button></view>
+                <view class="form-actions"><button class="ui-button" :disabled="!checkedOriginal || completing" @click="finishInvoice">{{ completing ? t('invoices.detail.completing') : t('invoices.detail.finishInvoice') }}</button><button class="ui-button secondary" :disabled="completing" @click="closeoutOpen = false; checkedOriginal = false">{{ t('invoices.detail.cancel') }}</button></view>
               </view>
             </template>
             <text v-if="closeoutError" class="field-error" role="alert">{{ closeoutError }}</text>
@@ -900,29 +942,29 @@ watch(() => props.invoiceId, () => {
 
           <!-- 原件操作从左侧查看器的工具条打开；页面底部不再有「原件文件」卡片。 -->
           <view v-if="filesOpen" class="overlay" @click.self="filesOpen = false">
-            <view class="ui-card files-sheet" role="dialog" aria-modal="true" aria-label="管理原件">
+            <view class="ui-card files-sheet" role="dialog" aria-modal="true" :aria-label="t('invoices.detail.manageFilesLabel')">
               <view class="files-sheet-head">
-                <text class="section-title" role="heading" aria-level="2">管理原件</text>
-                <button class="ui-button ghost" @click="filesOpen = false">关闭</button>
+                <text class="section-title" role="heading" aria-level="2">{{ t('invoices.detail.manageFilesLabel') }}</text>
+                <button class="ui-button ghost" @click="filesOpen = false">{{ t('invoices.detail.close') }}</button>
               </view>
               <view v-if="invoice.files.length" class="rows">
                 <view v-for="file in invoice.files" :key="file.id" class="row">
-                  <text>第 {{ file.page_order }} 页 · {{ file.original_name }}</text>
+                  <text>{{ t('invoices.detail.filePage', { n: file.page_order, name: file.original_name }) }}</text>
                   <text>{{ formatBytes(file.size) }}</text>
-                  <button v-if="invoice.entry_source === 'import'" class="ui-button secondary" @click="downloadOriginal(file.id, file.original_name)">下载原始表格</button>
+                  <button v-if="invoice.entry_source === 'import'" class="ui-button secondary" @click="downloadOriginal(file.id, file.original_name)">{{ t('invoices.detail.downloadSheet') }}</button>
                 </view>
               </view>
               <view v-if="invoice.intake_sources.length" class="rows">
                 <view v-for="source in invoice.intake_sources" :key="source.item_id" class="row">
                   <button v-if="canReassign" class="source-pick"
                     :aria-pressed="selectedSources.includes(source.item_id) ? 'true' : 'false'"
-                    :aria-label="`${selectedSources.includes(source.item_id) ? '取消选中' : '选中'} ${source.original_name} ${source.kind === 'page' ? `第 ${source.page_no} 页` : `第 ${source.row_no} 行`}`"
+                    :aria-label="t('invoices.detail.sourcePick', { action: selectedSources.includes(source.item_id) ? t('invoices.detail.sourcePickOff') : t('invoices.detail.sourcePickOn'), name: source.original_name, where: source.kind === 'page' ? t('invoices.detail.sourcePage', { n: source.page_no ?? '' }) : t('invoices.detail.sourceRow', { n: source.row_no ?? '' }) })"
                     @click="toggleSource(source.item_id)">
                     <text class="tick">{{ selectedSources.includes(source.item_id) ? '✓' : '' }}</text>
-                    <text>{{ source.original_name }} · {{ source.kind === 'page' ? `第 ${source.page_no} 页` : `第 ${source.row_no} 行` }}</text>
+                    <text>{{ source.original_name }} · {{ source.kind === 'page' ? t('invoices.detail.sourcePage', { n: source.page_no ?? '' }) : t('invoices.detail.sourceRow', { n: source.row_no ?? '' }) }}</text>
                   </button>
-                  <text v-else>{{ source.original_name }} · {{ source.kind === 'page' ? `第 ${source.page_no} 页` : `第 ${source.row_no} 行` }}</text>
-                  <button class="ui-button secondary" @click="downloadIntakeOriginal(source.batch_id, source.item_id, source.original_name)">下载原件</button>
+                  <text v-else>{{ source.original_name }} · {{ source.kind === 'page' ? t('invoices.detail.sourcePage', { n: source.page_no ?? '' }) : t('invoices.detail.sourceRow', { n: source.row_no ?? '' }) }}</text>
+                  <button class="ui-button secondary" @click="downloadIntakeOriginal(source.batch_id, source.item_id, source.original_name)">{{ t('invoices.detail.downloadOriginal') }}</button>
                 </view>
               </view>
 
@@ -931,40 +973,40 @@ watch(() => props.invoiceId, () => {
                 所以「这两页其实是一张」必须有一条合回去的路。
               -->
               <view v-if="canReassign" class="boundary">
-                <text class="muted boundary-note">这张单据包含上面这些页。它们不属于同一张单据时，在这里拆开或并到另一张。</text>
+                <text class="muted boundary-note">{{ t('invoices.detail.boundaryNote') }}</text>
                 <view class="boundary-actions">
                   <button class="ui-button secondary" :disabled="!canSplit || boundaryBusy" @click="splitSelected">
-                    {{ selectedSources.length ? `拆出选中的 ${selectedSources.length} 项` : '拆出选中的内容' }}
+                    {{ selectedSources.length ? t('invoices.detail.splitSelected', { n: selectedSources.length }) : t('invoices.detail.splitNone') }}
                   </button>
-                  <text v-if="!selectedSources.length" class="muted boundary-note">先在上方勾选要拆出的原件内容。</text>
+                  <text v-if="!selectedSources.length" class="muted boundary-note">{{ t('invoices.detail.splitHint') }}</text>
                   <picker
                     v-if="mergeCandidates.length"
-                    :range="mergeCandidates.map((row) => `单据 #${row.id}${row.invoice_number ? ' · 单号 ' + row.invoice_number : ' · 无单号'}`)"
+                    :range="mergeCandidates.map((row) => t('invoices.detail.mergeOption', { id: row.id, number: row.invoice_number ? t('invoices.detail.mergeOptionNumber', { number: row.invoice_number }) : t('invoices.detail.mergeOptionNoNumber') }))"
                     :value="mergeCandidates.findIndex((row) => row.id === mergeTargetId)"
                     @change="mergeTargetId = mergeCandidates[Number($event.detail.value)]?.id ?? null"
                   >
-                    <view class="picker-face">{{ mergeTargetId === null ? '选择要并入的单据' : `并入单据 #${mergeTargetId}` }}</view>
+                    <view class="picker-face">{{ mergeTargetId === null ? t('invoices.detail.mergePick') : t('invoices.detail.mergePicked', { id: mergeTargetId }) }}</view>
                   </picker>
                   <button class="ui-button secondary" :disabled="mergeTargetId === null || boundaryBusy" @click="mergeIntoTarget">
-                    整张并过去
+                    {{ t('invoices.detail.mergeGo') }}
                   </button>
                 </view>
-                <text v-if="!mergeCandidates.length" class="muted boundary-note">同一天、同一供应商没有别的没填完的单据，所以只能拆、不能并。</text>
+                <text v-if="!mergeCandidates.length" class="muted boundary-note">{{ t('invoices.detail.mergeNone') }}</text>
                 <text v-if="boundaryNote" class="muted boundary-note">{{ boundaryNote }}</text>
                 <text v-if="boundaryError" class="field-error" role="alert">{{ boundaryError }}</text>
               </view>
-              <text v-if="!invoice.files.length && !invoice.intake_sources.length" class="muted">暂无原件文件。</text>
+              <text v-if="!invoice.files.length && !invoice.intake_sources.length" class="muted">{{ t('invoices.detail.noFiles') }}</text>
               <text v-if="originalDownloadError" class="field-error" role="alert">{{ originalDownloadError }}</text>
-              <button v-if="canManage" class="ui-button secondary" :aria-pressed="appending" @click="appending = !appending">{{ appending ? '收起补传' : '补传文件' }}</button>
+              <button v-if="canManage" class="ui-button secondary" :aria-pressed="appending" @click="appending = !appending">{{ appending ? t('invoices.detail.appendOpen') : t('invoices.detail.appendClosed') }}</button>
               <!-- 原「单据更多操作」菜单里的三样，都是对着这些原件做的事，所以住在这里。 -->
               <view v-if="canManage" class="form-actions">
-                <button v-if="invoice.entry_source !== 'import' && !invoice.intake_sources.length" class="ui-button secondary" :disabled="actionBusy" @click="retryExtraction">重新提取 / 失败重试</button>
+                <button v-if="invoice.entry_source !== 'import' && !invoice.intake_sources.length" class="ui-button secondary" :disabled="actionBusy" @click="retryExtraction">{{ t('invoices.detail.rereadFiles') }}</button>
                 <!-- 批次来的单据在这一页上没有识别任务，这个按钮只会打开一张空卡。 -->
-                <button v-if="invoice.entry_source !== 'import' && !extractionSilent" class="ui-button secondary" :aria-pressed="diagnosticsOpen" @click="diagnosticsOpen = !diagnosticsOpen; filesOpen = false">{{ diagnosticsOpen ? '收起识别记录' : '查看识别记录' }}</button>
+                <button v-if="invoice.entry_source !== 'import' && !extractionSilent" class="ui-button secondary" :aria-pressed="diagnosticsOpen" @click="diagnosticsOpen = !diagnosticsOpen; filesOpen = false">{{ diagnosticsOpen ? t('invoices.detail.diagnosticsOpen') : t('invoices.detail.diagnosticsClosed') }}</button>
               </view>
               <view v-if="canManage && invoice.files.length" class="file-delete-list">
-                <text class="muted">删除拍坏文件</text>
-                <button v-for="file in invoice.files" :key="file.id" class="ui-button ghost" :disabled="actionBusy" @click="removeFile(file.id, file.original_name)">删除第 {{ file.page_order }} 页 · {{ file.original_name }}</button>
+                <text class="muted">{{ t('invoices.detail.deleteBadFiles') }}</text>
+                <button v-for="file in invoice.files" :key="file.id" class="ui-button ghost" :disabled="actionBusy" @click="removeFile(file.id, file.original_name)">{{ t('invoices.detail.deleteFile', { n: file.page_order, name: file.original_name }) }}</button>
               </view>
               <InvoiceUpload
                 v-if="appending"

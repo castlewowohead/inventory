@@ -49,8 +49,9 @@ import { isCatalogUnit, loadUnitCatalog, resetUnitCatalog, unitLabel } from '../
 import { registerLeaveGuard } from '../../shared/platform/leaveGuard'
 import { suggestedValue } from './evidence'
 import DateFieldInput from './DateFieldInput.vue'
+import { displayName, locale, t } from '../../shared/i18n'
 import {
-  changedFields, draftOf, FIELD_LABEL, ISSUE_FIELDS, issuesByField, missingLabel,
+  changedFields, draftOf, FIELD_LABEL, fieldLabel, ISSUE_FIELDS, issuesByField, missingLabel,
   patchBody, plainAmount, validateDraft,
   type DraftField, type LineDraft
 } from './lineDraft'
@@ -172,6 +173,26 @@ const releasedFields = computed(() => new Set(
 const locatedCell = computed(() => {
   const located = props.invoice.page_check?.located ?? null
   return located && located.line_id === props.line.id ? located : null
+})
+
+/**
+ * 「差额定位到这一格」那句话。
+ *
+ * ⚠️ 服务端的 `located.message` 是**中文**，但 `reason` 是闭集（三种），`line_no` /
+ * `current` / `suggested` 也都在同一个对象上，所以英文模式按 `reason` 重说一遍，
+ * 不去解析那句话。数字一个都不自己算。
+ */
+const locatedText = computed(() => {
+  const located = locatedCell.value
+  if (!located) return ''
+  if (locale.value !== 'en') return located.message
+  const key = located.reason === 'only_blank'
+    ? 'invoices.line.locatedOnlyBlank'
+    : located.reason === 'extra_line'
+      ? 'invoices.line.locatedExtraLine'
+      : 'invoices.line.locatedArithmetic'
+  return t(key, { lineNo: located.line_no,
+    current: located.current ?? '', suggested: located.suggested ?? '' })
 })
 
 /**
@@ -342,10 +363,12 @@ async function editSuggestion(name: DraftField) {
 }
 
 function inheritedNote(name: 'purchase_date' | 'source_name' | 'currency'): string {
-  if (draft.value[name].trim()) return '这一行用你填的'
+  if (draft.value[name].trim()) return t('invoices.line.inheritedOwn')
   const header = name === 'purchase_date' ? props.invoice.invoice_date
     : name === 'source_name' ? props.invoice.source_name : props.invoice.currency || 'USD'
-  return header ? `不填就按单据上的 ${header} 记` : '单据上这一项也是空的'
+  return header
+    ? t('invoices.line.inheritedHeader', { value: header })
+    : t('invoices.line.inheritedBlank')
 }
 function changeDate(value: string) {
   draft.value.purchase_date = value
@@ -359,8 +382,8 @@ function changeDate(value: string) {
 // 那一格还没失焦、也就还没存。这条边界要说在提示语里。
 const stopGuard = registerLeaveGuard(
   () => (dirty.value && !readOnly.value
-    ? `第 ${props.line.line_no} 行改了 ${changed.value.map((key) => FIELD_LABEL[key]).join('、')}，还没有保存。`
-      + `光标离开那一格就会自动保存，但现在离开这一页会丢掉这些修改。`
+    ? t('invoices.line.leaveGuard', { n: props.line.line_no,
+        fields: changed.value.map(fieldLabel).join(t('invoices.booking.listSeparator')) })
     : null),
   () => { draft.value = draftOf(props.line) }
 )
@@ -414,7 +437,7 @@ function queueSave(note: string): Promise<InvoiceLine | null> {
  */
 function saveCell() {
   if (readOnly.value || !dirty.value) return
-  void queueSave('已保存。')
+  void queueSave(t('invoices.line.saved'))
 }
 
 /**
@@ -438,7 +461,7 @@ function saveCell() {
  */
 async function saveBeforeLeaving(): Promise<InvoiceLine | null> {
   if (readOnly.value) return props.line
-  return await queueSave('离开这一行前已自动保存。')
+  return await queueSave(t('invoices.line.savedOnLeave'))
 }
 
 /** 父组件在切行 / 收起 / 做整页动作之前调它。`false` = 请让人留在这一行。 */
@@ -449,14 +472,14 @@ async function confirmLeaveLine(): Promise<boolean> {
 defineExpose({ confirmLeaveLine, hasUnsavedEdits: () => dirty.value && !readOnly.value, focusFirstGap })
 
 /** One PATCH of the cells this page holds. 食材不在其中（见 `missing`）。 */
-async function patch(note = '已保存这一行。'): Promise<InvoiceLine | null> {
+async function patch(note = t('invoices.line.savedLine')): Promise<InvoiceLine | null> {
   if (saving.value || readOnly.value) return null
   savedNote.value = ''
   saveError.value = ''
   const errors = validateDraft(draft.value)
   fieldErrors.value = errors
   if (Object.keys(errors).length) {
-    saveError.value = '有内容还填得不对，请按旁边的提示改一下。'
+    saveError.value = t('invoices.line.badFields')
     return null
   }
   const body = patchBody(draft.value, props.line) ?? { version: props.line.version }
@@ -498,7 +521,7 @@ async function undoLastEdit() {
   undoing = true
   draft.value = { ...previous }
   await nextTick()
-  const restored = await queueSave('已撤回刚才的修改。')
+  const restored = await queueSave(t('invoices.line.undone'))
   if (restored) undoDraft.value = null
   undoing = false
 }
@@ -509,7 +532,7 @@ function showActionFailure(code: string, message: string, details?: Record<strin
   if (Array.isArray(missing)) {
     fieldErrors.value = Object.fromEntries(missing.filter((name): name is DraftField =>
       typeof name === 'string' && name in FIELD_LABEL && name !== 'food_item_id')
-      .map((name) => [name, '这一格要先填上。']))
+      .map((name) => [name, t('invoices.line.cellRequired')]))
   }
   if (code === 'conflict') emit('reload')
 }
@@ -537,13 +560,13 @@ async function confirmLine() {
   actionError.value = ''
   actionNote.value = ''
   try {
-    const stored = await queueSave('已存下这一行。')
+    const stored = await queueSave(t('invoices.line.storedLine'))
     if (!stored) return
     emit('lineDone', stored.id)
   } catch (error) {
     actionError.value = errorMessage(error)
     if (error instanceof ApiError && error.status === 409) {
-      actionError.value += ' 请重新读取单据后再试。'
+      actionError.value += t('invoices.line.rereadAndRetry')
       emit('reload')
     }
   } finally { actionBusy.value = false }
@@ -565,10 +588,10 @@ async function skipLine() {
     })
     changedOnServer = true
     emit('stored', await getInvoice(props.invoice.id), true)
-    actionNote.value = '这一行已跳过，没有生成采购记录。'
+    actionNote.value = t('invoices.line.skipped')
   } catch (error) {
     actionError.value = changedOnServer
-      ? `跳过请求已成功，但详情回读失败：${errorMessage(error)}。请点「重新读取详情」核对当前状态。`
+      ? t('invoices.line.skipOkReadFailed', { message: errorMessage(error) })
       : errorMessage(error)
     if (error instanceof ApiError && error.status === 409) emit('reload')
   } finally { actionBusy.value = false }
@@ -587,10 +610,10 @@ async function restoreLine() {
     })
     changedOnServer = true
     emit('stored', await getInvoice(props.invoice.id), false)
-    actionNote.value = '这一行已恢复，可以继续核对。'
+    actionNote.value = t('invoices.line.restored')
   } catch (error) {
     actionError.value = changedOnServer
-      ? `恢复请求已成功，但详情回读失败：${errorMessage(error)}。请点「重新读取详情」核对当前状态。`
+      ? t('invoices.line.restoreOkReadFailed', { message: errorMessage(error) })
       : errorMessage(error)
     if (error instanceof ApiError && error.status === 409) emit('reload')
   } finally { actionBusy.value = false }
@@ -599,9 +622,9 @@ async function restoreLine() {
 async function unconfirmLine() {
   if (actionBusy.value || props.line.status !== 'confirmed') return
   const ok = await new Promise<boolean>((resolve) => uni.showModal({
-    title: '修改这行入库记录？',
-    content: `第 ${props.line.line_no} 行原来的入库记录会撤销并保留历史。修改后请重新确认这一行入库。`,
-    confirmText: '继续修改', cancelText: '取消',
+    title: t('invoices.line.unconfirmTitle'),
+    content: t('invoices.line.unconfirmText', { n: props.line.line_no }),
+    confirmText: t('invoices.line.unconfirmConfirm'), cancelText: t('invoices.line.cancel'),
     confirmColor: '#176b4d',
     success: (result) => resolve(Boolean(result.confirm)), fail: () => resolve(false)
   }))
@@ -613,10 +636,10 @@ async function unconfirmLine() {
     await unconfirmInvoiceLine(props.invoice.id, props.line.id, props.line.version)
     changedOnServer = true
     emit('stored', await getInvoice(props.invoice.id), false)
-    actionNote.value = '这一行已退回待核对。改完之后，它会在整张单据入库时一起入库。'
+    actionNote.value = t('invoices.line.unconfirmed')
   } catch (error) {
     actionError.value = changedOnServer
-      ? `撤销请求已成功，但详情回读失败：${errorMessage(error)}。请点「重新读取详情」核对当前状态。`
+      ? t('invoices.line.unconfirmOkReadFailed', { message: errorMessage(error) })
       : errorMessage(error)
     if (error instanceof ApiError && error.status === 409) emit('reload')
   } finally { actionBusy.value = false }
@@ -643,22 +666,22 @@ function resolveWithServer() {
   fieldErrors.value = {}
   conflict.value = null
   saveError.value = ''
-  savedNote.value = '已改用最新保存的内容。你刚才的输入已丢弃。'
+  savedNote.value = t('invoices.line.usedServer')
 }
 
 function resolveWithMine() {
   draft.value = { ...(conflict.value?.mine ?? draft.value) }
   conflict.value = null
-  void queueSave('已重新保存你的输入。')
+  void queueSave(t('invoices.line.resaved'))
 }
 
 async function removeLine() {
   if (deleting.value) return
   const ok = await new Promise<boolean>((resolve) => {
     uni.showModal({
-      title: '删掉这一行？',
-      content: `第 ${props.line.line_no} 行是手工加的，删掉后不会留下记录。识别出来的行不能删——那种请标成「跳过」。`,
-      confirmText: '删掉这一行', cancelText: '不删',
+      title: t('invoices.line.deleteTitle'),
+      content: t('invoices.line.deleteText', { n: props.line.line_no }),
+      confirmText: t('invoices.line.deleteConfirm'), cancelText: t('invoices.line.deleteCancel'),
       confirmColor: '#9a3b2f',
       success: (result) => resolve(Boolean(result.confirm)),
       fail: () => resolve(false)
@@ -685,9 +708,9 @@ async function skipLineWithConfirm() {
   if (readOnly.value || actionBusy.value || props.line.status !== 'pending' || handAdded.value) return
   const ok = await new Promise<boolean>((resolve) => {
     uni.showModal({
-      title: '跳过这一行？',
-      content: `第 ${props.line.line_no} 行会保留在单据中，可随时恢复。`,
-      confirmText: '跳过这一行', cancelText: '保留',
+      title: t('invoices.line.skipTitle'),
+      content: t('invoices.line.skipText', { n: props.line.line_no }),
+      confirmText: t('invoices.line.skipConfirm'), cancelText: t('invoices.line.skipCancel'),
       confirmColor: '#176b4d',
       success: (result) => resolve(Boolean(result.confirm)),
       fail: () => resolve(false)
@@ -719,68 +742,72 @@ watch(() => props.line.id, () => {
 <template>
   <view class="editor" @keydown.esc.stop.prevent="emit('collapse', line.id)">
     <view v-if="line.status === 'pending' && !readOnly" class="editor-head">
-      <view v-if="handAdded" class="head-tags"><text class="tag">手工加的行</text></view>
+      <view v-if="handAdded" class="head-tags"><text class="tag">{{ t('invoices.line.handAdded') }}</text></view>
       <button v-if="handAdded" class="ui-button secondary remove-row" :disabled="deleting" @click="removeLine">
-        {{ deleting ? '删除中…' : '删掉这一行' }}
+        {{ deleting ? t('invoices.line.deleting') : t('invoices.line.deleteLine') }}
       </button>
       <!-- ⚠️ 不挂 `saving`：blur 先于 click，按钮会在这一下点到之前灰掉（见 `confirmLine`）。 -->
-      <button v-else class="ui-button secondary remove-row" :disabled="actionBusy" @click="skipLineWithConfirm">跳过此行</button>
+      <button v-else class="ui-button secondary remove-row" :disabled="actionBusy" @click="skipLineWithConfirm">{{ t('invoices.line.skipLine') }}</button>
     </view>
 
     <view v-if="readOnly" class="note" role="status">
-      <text v-if="invoice.status === 'completed'">这张单据已完成。如需更改，请点右上角“修改”。</text>
+      <text v-if="invoice.status === 'completed'">{{ t('invoices.line.invoiceCompleted') }}</text>
       <text v-else-if="line.status === 'confirmed'">
-        这一行已经入库。如需更改，请点下方“修改此行”；改完之后，它会在整张单据入库时一起入库。
+        {{ t('invoices.line.lineRecorded') }}
       </text>
-      <text v-else>这张单据已作废，不能再改。</text>
+      <text v-else>{{ t('invoices.line.invoiceVoided') }}</text>
     </view>
     <view v-else-if="line.status === 'skipped'" class="note" role="status">
-      这一行已跳过{{ line.skip_reason ? `（原因：${line.skip_reason}）` : '' }}。恢复后可以继续核对。
+      {{ t('invoices.line.lineSkipped', { reason: line.skip_reason ? t('invoices.line.lineSkippedReason', { text: line.skip_reason }) : '' }) }}
     </view>
 
     <view v-if="conflict" class="conflict" role="alert">
-      <text class="conflict-title">这一行被改过了，两边的值不一样</text>
-      <text class="conflict-message">这行在你编辑期间发生了变化，请对照原件选择要保留的内容。</text>
+      <text class="conflict-title">{{ t('invoices.line.conflictTitle') }}</text>
+      <text class="conflict-message">{{ t('invoices.line.conflictBody') }}</text>
       <view class="conflict-table">
-        <view class="conflict-row heading"><text>项目</text><text>你的输入</text><text>最新保存的内容</text></view>
+        <view class="conflict-row heading"><text>{{ t('invoices.line.conflictField') }}</text><text>{{ t('invoices.line.conflictMine') }}</text><text>{{ t('invoices.line.conflictServer') }}</text></view>
         <view v-for="key in changedFields(conflict.mine, line)" :key="key" class="conflict-row">
           <text>{{ FIELD_LABEL[key] }}</text>
-          <text>{{ conflict.mine[key] || '（空）' }}</text>
-          <text>{{ serverDraft[key] || '（空）' }}</text>
+          <text>{{ conflict.mine[key] || t('invoices.line.conflictEmpty') }}</text>
+          <text>{{ serverDraft[key] || t('invoices.line.conflictEmpty') }}</text>
         </view>
       </view>
-      <text class="muted small">两个值都可能看起来是对的，请对着原件选。</text>
+      <text class="muted small">{{ t('invoices.line.conflictHint') }}</text>
       <view class="conflict-actions">
-        <button class="ui-button secondary" @click="resolveWithServer">使用最新内容</button>
-        <button class="ui-button" @click="resolveWithMine">保留我的输入并保存</button>
+        <button class="ui-button secondary" @click="resolveWithServer">{{ t('invoices.line.useServer') }}</button>
+        <button class="ui-button" @click="resolveWithMine">{{ t('invoices.line.useMine') }}</button>
       </view>
     </view>
 
     <view v-if="hasConsensusPrefill && !readOnly" class="note" role="status">
-      可识别信息已自动填好
+      {{ t('invoices.line.autoFilled') }}
     </view>
     <view v-if="missing.length && !saveError" class="note" role="status">
-      还缺 <text class="emphasis">{{ missing.map(missingLabel).join('、') }}</text>，填上才能入库；也可以在行首跳过这一行。
+      {{ t('invoices.line.missing', { fields: missing.map(missingLabel).join(t('invoices.booking.listSeparator')) }) }}
     </view>
     <view v-if="generalIssues.length" class="issue-block" role="status">
       <text v-for="(issue, index) in generalIssues" :key="`general-${index}`" class="issue-text">
-        待核对（{{ FIELD_LABEL[issue.field as keyof typeof FIELD_LABEL] || '这一项' }}）：{{ issue.message ? userMessage(issue.message) : '请对照原件核对。' }}
+        {{ t('invoices.line.generalIssue', {
+          field: FIELD_LABEL[issue.field as keyof typeof FIELD_LABEL]
+            ? fieldLabel(issue.field as keyof typeof FIELD_LABEL)
+            : t('invoices.line.thisField'),
+          message: issue.message ? userMessage(issue.message) : t('invoices.line.checkAgainstOriginal') }) }}
       </text>
     </view>
 
     <view class="fields">
       <view class="field">
-        <view class="field-label-row"><text class="field-label">{{ FIELD_LABEL.description }}</text><text v-if="suggestion('description')" class="ai-badge">AI 识别 · 待核对</text></view>
+        <view class="field-label-row"><text class="field-label">{{ fieldLabel('description') }}</text><text v-if="suggestion('description')" class="ai-badge">{{ t('invoices.line.aiBadge') }}</text></view>
         <!-- 改了就存，离开这一格那一刻（2026-12-07）。`saveCell()` 没改动时什么都不发。 -->
         <input v-model="draft.description" class="ui-input" :disabled="readOnly || actionBusy"
           :focus="focusField === 'description'" @focus="activeCandidate = 'description'" @blur="saveCell()" @confirm="focusNextField('description')"
-          :aria-label="FIELD_LABEL.description" placeholder="待填" />
-        <text v-if="suggestion('description')" class="suggestion-chip">系统建议：{{ suggestion('description') }}</text>
+          :aria-label="fieldLabel('description')" :placeholder="t('invoices.line.placeholder')" />
+        <text v-if="suggestion('description')" class="suggestion-chip">{{ t('invoices.line.suggestion', { text: suggestion('description') ?? '' }) }}</text>
         <view v-if="suggestion('description') && activeCandidate === 'description'" class="ai-review">
-          <text>请对照原件核对</text>
-          <view class="ai-actions"><button class="accept" @click="acceptSuggestion('description')">此数据正确</button><button class="edit" @click="editSuggestion('description')">修改</button></view>
+          <text>{{ t('invoices.line.checkPrompt') }}</text>
+          <view class="ai-actions"><button class="accept" @click="acceptSuggestion('description')">{{ t('invoices.line.accept') }}</button><button class="edit" @click="editSuggestion('description')">{{ t('invoices.line.edit') }}</button></view>
         </view>
-        <text v-for="(issue, index) in issues.get('description') ?? []" :key="index" class="issue-text">{{ userMessage(issue.message || '请核对商品名称。') }}</text>
+        <text v-for="(issue, index) in issues.get('description') ?? []" :key="index" class="issue-text">{{ issue.message ? userMessage(issue.message) : t('invoices.line.checkDescription') }}</text>
         <text v-if="fieldErrors.description" class="error-text" role="alert">{{ fieldErrors.description }}</text>
       </view>
 
@@ -788,17 +815,17 @@ watch(() => props.line.id, () => {
         <view v-for="name in MONEY_FIELDS" :key="name" class="field">
           <view class="field-label-row">
             <text class="field-label">{{ FIELD_LABEL[name] }}</text>
-            <text v-if="releasedFields.has(name)" class="ai-badge released">整页对账已验过</text>
-            <text v-else-if="suggestion(name)" class="ai-badge">AI 识别 · 待核对</text>
-            <text v-else-if="derivedPrice(name)" class="ai-badge">按金额算出 · 待确认</text>
+            <text v-if="releasedFields.has(name)" class="ai-badge released">{{ t('invoices.line.releasedBadge') }}</text>
+            <text v-else-if="suggestion(name)" class="ai-badge">{{ t('invoices.line.aiBadge') }}</text>
+            <text v-else-if="derivedPrice(name)" class="ai-badge">{{ t('invoices.line.derivedBadge') }}</text>
           </view>
           <input v-model="draft[name]" class="ui-input" :disabled="readOnly || actionBusy" inputmode="decimal"
             :focus="focusField === name" @focus="activeCandidate = name" @blur="saveCell()" @confirm="focusNextField(name)"
-            :aria-label="FIELD_LABEL[name]" placeholder="待填" />
-          <text v-if="suggestion(name) || derivedPrice(name)" class="suggestion-chip">系统建议：{{ suggestion(name) || derivedPrice(name) }}</text>
+            :aria-label="fieldLabel(name)" :placeholder="t('invoices.line.placeholder')" />
+          <text v-if="suggestion(name) || derivedPrice(name)" class="suggestion-chip">{{ t('invoices.line.suggestion', { text: suggestion(name) || derivedPrice(name) || '' }) }}</text>
           <view v-if="suggestion(name) && activeCandidate === name && !releasedFields.has(name)" class="ai-review">
-            <text>请对照原件核对</text>
-            <view class="ai-actions"><button class="accept" @click="acceptSuggestion(name)">此数据正确</button><button class="edit" @click="editSuggestion(name)">修改</button></view>
+            <text>{{ t('invoices.line.checkPrompt') }}</text>
+            <view class="ai-actions"><button class="accept" @click="acceptSuggestion(name)">{{ t('invoices.line.accept') }}</button><button class="edit" @click="editSuggestion(name)">{{ t('invoices.line.edit') }}</button></view>
           </view>
           <!--
             纸上没印单价那一行：**只剩两个按钮，没有说明**（2026-12-07，用户要求）。
@@ -807,10 +834,10 @@ watch(() => props.line.id, () => {
             「纸上没印单价，这是用金额 ÷ 数量算的」，是把同一件事在同一格上说两遍。
           -->
           <view v-else-if="derivedPrice(name) && activeCandidate === name" class="ai-review">
-            <view class="ai-actions"><button class="accept" @click="acceptDerivedPrice(name)">此数据正确</button><button class="edit" @click="editSuggestion(name)">修改</button></view>
+            <view class="ai-actions"><button class="accept" @click="acceptDerivedPrice(name)">{{ t('invoices.line.accept') }}</button><button class="edit" @click="editSuggestion(name)">{{ t('invoices.line.edit') }}</button></view>
           </view>
           <text v-for="(issue, index) in issues.get(name) ?? []" :key="index" class="issue-text">
-            {{ userMessage(issue.message || '请核对这一项。') }}<template v-if="issue.raw_text">（原文「{{ issue.raw_text }}」）</template>
+            {{ issue.message ? userMessage(issue.message) : t('invoices.line.checkField') }}<template v-if="issue.raw_text">{{ t('invoices.line.issueRaw', { text: issue.raw_text }) }}</template>
           </text>
           <text v-if="fieldErrors[name]" class="error-text" role="alert">{{ fieldErrors[name] }}</text>
         </view>
@@ -821,55 +848,55 @@ watch(() => props.line.id, () => {
           的带日期决定，要改先问用户）。
         -->
         <view class="field unit-field">
-          <view class="field-label-row"><text class="field-label">{{ FIELD_LABEL.purchase_unit }}</text><text v-if="suggestion('purchase_unit') && !chosenUnit" class="ai-badge">AI 识别 · 待核对</text></view>
+          <view class="field-label-row"><text class="field-label">{{ fieldLabel('purchase_unit') }}</text><text v-if="suggestion('purchase_unit') && !chosenUnit" class="ai-badge">{{ t('invoices.line.aiBadge') }}</text></view>
           <UnitPicker :model-value="chosenUnit" :catalog="unitCatalog" :label="FIELD_LABEL.purchase_unit"
             :raw-text="unitRawText" :raw-token="line.purchase_unit_token"
             :disabled="readOnly || actionBusy" :loading="unitsLoading" :failure="unitsError || null"
             @update:model-value="chooseUnit" @retry="retryUnits" />
-          <text v-if="chosenUnit" class="unit-chosen" role="status">这一行按「{{ chosenUnitLabel }}」记。</text>
-          <text v-else class="unit-todo" role="status">还没挑单位，这一行入不了库。</text>
-          <text v-for="(issue, index) in issues.get('purchase_unit') ?? []" :key="index" class="issue-text">{{ userMessage(issue.message || '请核对采购单位。') }}</text>
+          <text v-if="chosenUnit" class="unit-chosen" role="status">{{ t('invoices.line.unitChosen', { unit: chosenUnitLabel }) }}</text>
+          <text v-else class="unit-todo" role="status">{{ t('invoices.line.unitTodo') }}</text>
+          <text v-for="(issue, index) in issues.get('purchase_unit') ?? []" :key="index" class="issue-text">{{ issue.message ? userMessage(issue.message) : t('invoices.line.checkUnit') }}</text>
           <text v-if="fieldErrors.purchase_unit" class="error-text" role="alert">{{ fieldErrors.purchase_unit }}</text>
         </view>
       </view>
 
       <view v-if="line.status === 'pending' && (amountMismatch || locatedCell)" class="mismatch" role="alert">
-        <text class="emphasis">这一行的数字对不上</text>
-        <text v-if="recheckingAmount">你刚改了数字，正在按新的数重新核对这三格。</text>
+        <text class="emphasis">{{ t('invoices.line.mismatchTitle') }}</text>
+        <text v-if="recheckingAmount">{{ t('invoices.line.rechecking') }}</text>
         <template v-else>
-          <text v-if="locatedCell">{{ locatedCell.message }}</text>
-          <text v-else-if="amountMismatch">数量 × 单价 = {{ amountCheck.expected ?? '未提供' }}，金额是 {{ line.line_amount ?? '未填' }}，差 {{ amountCheck.difference ?? '未提供' }}。</text>
-          <text v-if="mismatchAccepted">已按纸面金额确认。</text>
+          <text v-if="locatedCell">{{ locatedText }}</text>
+          <text v-else-if="amountMismatch">{{ t('invoices.line.mismatchBody', { expected: amountCheck.expected ?? t('invoices.line.mismatchNotGiven'), amount: line.line_amount ?? t('invoices.line.mismatchBlank'), difference: amountCheck.difference ?? t('invoices.line.mismatchNotGiven') }) }}</text>
+          <text v-if="mismatchAccepted">{{ t('invoices.line.mismatchAccepted') }}</text>
           <view v-else class="mismatch-actions">
-            <button v-if="locatedCell?.suggested" class="ui-button secondary" @click="draft.line_amount = locatedCell.suggested as string; saveCell()">用 {{ locatedCell.suggested }}</button>
-            <button class="ui-button secondary" :disabled="actionBusy" @click="emit('acceptMismatch', line.id)">原件上就是这个数</button>
+            <button v-if="locatedCell?.suggested" class="ui-button secondary" @click="draft.line_amount = locatedCell.suggested as string; saveCell()">{{ t('invoices.line.useSuggested', { value: locatedCell.suggested }) }}</button>
+            <button class="ui-button secondary" :disabled="actionBusy" @click="emit('acceptMismatch', line.id)">{{ t('invoices.line.acceptMismatch') }}</button>
           </view>
         </template>
       </view>
 
       <button class="ui-button ghost override-toggle" :aria-pressed="showOverrides" @click="showOverrides = !showOverrides">
-        {{ showOverrides ? '收起' : '这一行的日期 / 供应商 / 币种和整张单不一样？' }}
+        {{ showOverrides ? t('invoices.line.overridesOpen') : t('invoices.line.overridesClosed') }}
       </button>
       <view v-if="showOverrides" class="field-grid">
         <view class="field">
           <text class="field-label">{{ FIELD_LABEL.purchase_date }}</text>
-          <DateFieldInput :model-value="draft.purchase_date" label="这一行的日期" :disabled="readOnly || actionBusy" @update:model-value="changeDate" />
+          <DateFieldInput :model-value="draft.purchase_date" :label="t('invoices.line.lineDateLabel')" :disabled="readOnly || actionBusy" @update:model-value="changeDate" />
           <text class="muted small">{{ inheritedNote('purchase_date') }}</text>
           <text v-if="fieldErrors.purchase_date" class="error-text" role="alert">{{ fieldErrors.purchase_date }}</text>
         </view>
         <view class="field">
           <text class="field-label">{{ FIELD_LABEL.source_name }}</text>
           <input v-model="draft.source_name" class="ui-input" :disabled="readOnly || actionBusy" @blur="saveCell()"
-            :aria-label="FIELD_LABEL.source_name" placeholder="不填跟单据" />
+            :aria-label="fieldLabel('source_name')" :placeholder="t('invoices.line.sourcePlaceholder')" />
           <text class="muted small">{{ inheritedNote('source_name') }}</text>
           <text v-if="fieldErrors.source_name" class="error-text" role="alert">{{ fieldErrors.source_name }}</text>
         </view>
         <view class="field">
           <text class="field-label">{{ FIELD_LABEL.currency }}</text>
           <!-- 下拉没有「失焦」可言：选中那一下就是人改完了（2026-12-07）。 -->
-          <picker :disabled="readOnly" :range="['与单据相同', 'USD', 'CNY']" :value="CURRENCIES.indexOf(draft.currency)"
+          <picker :disabled="readOnly" :range="[t('invoices.line.currencySame'), 'USD', 'CNY']" :value="CURRENCIES.indexOf(draft.currency)"
             @change="draft.currency = CURRENCIES[Number($event.detail.value)] ?? ''; saveCell()">
-            <view class="ui-input picker-text">{{ draft.currency || '与单据相同' }}</view>
+            <view class="ui-input picker-text">{{ draft.currency || t('invoices.line.currencySame') }}</view>
           </picker>
           <text class="muted small">{{ inheritedNote('currency') }}</text>
         </view>
@@ -890,7 +917,7 @@ watch(() => props.line.id, () => {
       -->
       <view v-if="line.food_item" class="chosen-readonly">
         <text class="field-label">{{ FIELD_LABEL.food_item_id }}</text>
-        <text>{{ line.food_item.name }}（{{ line.food_item.base_unit }}）</text>
+        <text>{{ t('invoices.line.foodItem', { name: displayName(line.food_item), unit: line.food_item.base_unit }) }}</text>
       </view>
     </view>
 
@@ -906,13 +933,13 @@ watch(() => props.line.id, () => {
       ⚠️ `savedNote` 这一支因此要加 `!dirty`：没有这个条件，人改下一格的时候下面还挂着
       上一次那句「已保存」，而眼前这一格的改动其实还没存——一句过时的「已保存」比没有话说糟。
     -->
-    <text v-if="saving" class="saved-note" role="status" aria-live="polite">正在保存…</text>
+    <text v-if="saving" class="saved-note" role="status" aria-live="polite">{{ t('invoices.line.saving') }}</text>
     <text v-else-if="savedNote && !dirty" class="saved-note" role="status" aria-live="polite">{{ savedNote }}</text>
-    <view v-if="saveError && !conflict" class="save-failure" role="alert"><text class="error-text">{{ saveError }} 你填的内容还在。</text><button class="ui-button secondary" :disabled="saving" @click="queueSave('已保存这一行。')">再存一次</button></view>
-    <button v-if="undoDraft && !dirty && !saving && !readOnly" class="ui-button ghost undo-edit" @click="undoLastEdit">撤回刚才的修改</button>
+    <view v-if="saveError && !conflict" class="save-failure" role="alert"><text class="error-text">{{ t('invoices.line.saveFailed', { message: saveError }) }}</text><button class="ui-button secondary" :disabled="saving" @click="queueSave(t('invoices.line.savedLine'))">{{ t('invoices.line.saveAgain') }}</button></view>
+    <button v-if="undoDraft && !dirty && !saving && !readOnly" class="ui-button ghost undo-edit" @click="undoLastEdit">{{ t('invoices.line.undoEdit') }}</button>
 
     <button v-if="!readOnly && handAdded && line.status === 'skipped'" class="ui-button ghost danger" :disabled="deleting" @click="removeLine">
-      {{ deleting ? '删除中…' : '删掉这一行' }}
+      {{ deleting ? t('invoices.line.deleting') : t('invoices.line.deleteLine') }}
     </button>
     <view v-if="invoice.status !== 'voided' && invoice.status !== 'completed'" class="status-actions">
       <text v-if="actionNote" class="saved-note" role="status" aria-live="polite">{{ actionNote }}</text>
@@ -940,14 +967,14 @@ watch(() => props.line.id, () => {
             悄悄产生一条采购记录。
           -->
           <button class="ui-button secondary" :disabled="actionBusy" @click="confirmLine()">
-            {{ actionBusy ? '处理中…' : '这行好了，下一行 →' }}
+            {{ actionBusy ? t('invoices.line.busy') : t('invoices.line.lineDone') }}
           </button>
         </view>
       </template>
-      <button v-else-if="line.status === 'skipped'" class="ui-button secondary" :disabled="actionBusy" @click="restoreLine">恢复这一行</button>
+      <button v-else-if="line.status === 'skipped'" class="ui-button secondary" :disabled="actionBusy" @click="restoreLine">{{ t('invoices.line.restoreLine') }}</button>
       <view v-else-if="line.status === 'confirmed'" class="confirmed-actions">
-        <text class="muted small">如需更改，先退回这一行；改完之后，它会在整张单据入库时一起入库。</text>
-        <button class="ui-button secondary" :disabled="actionBusy" @click="unconfirmLine">修改此行</button>
+        <text class="muted small">{{ t('invoices.line.recordedNote') }}</text>
+        <button class="ui-button secondary" :disabled="actionBusy" @click="unconfirmLine">{{ t('invoices.line.unconfirm') }}</button>
       </view>
     </view>
   </view>

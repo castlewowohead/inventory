@@ -24,6 +24,7 @@ import {
 } from '../../shared/platform/documentPreview'
 import { formatBytes } from '../../shared/format'
 import { downloadAttachment } from '../../shared/platform/download'
+import { t } from '../../shared/i18n'
 
 const props = withDefaults(defineProps<{
   /** Null when the pane shows batch contents instead of an invoice (M10). */
@@ -44,7 +45,9 @@ const props = withDefaults(defineProps<{
    * 回执没有表单可对照，那一格里再滚一遍就是白滚——人要的是一眼看完整张单。
    */
   fitContent?: boolean
-}>(), { invoiceId: null, eyebrow: '单据原件', fitContent: false })
+}>(), { invoiceId: null, eyebrow: '', fitContent: false })
+/** 没传 `eyebrow` 时用「单据原件」，但那个默认值得跟着界面语言走。 */
+const eyebrowText = computed(() => props.eyebrow || t('invoices.original.eyebrow'))
 
 /**
  * Only an invoice file is read through the invoice endpoint; a batch content
@@ -52,7 +55,7 @@ const props = withDefaults(defineProps<{
  * programming error, so it says so instead of sending `/api/invoices/0/...`.
  */
 function invoiceIdOrFail(): number {
-  if (props.invoiceId === null) throw new Error('这个原件不属于单据，不能按单据读取。')
+  if (props.invoiceId === null) throw new Error(t('invoices.original.notOnInvoice'))
   return props.invoiceId
 }
 
@@ -146,7 +149,7 @@ async function render() {
   try {
     if (kind.value === 'unknown') {
       state.value = 'unavailable'
-      failure.value = `${file.original_name} 暂时无法在页面中预览。原件已保存，可以下载后打开。`
+      failure.value = t('invoices.original.previewFailed', { name: file.original_name })
       return
     }
     const bytes = await bytesFor(file)
@@ -354,62 +357,62 @@ defineExpose({ reload: render })
   <view class="viewer" :class="{ fit: fitContent }">
     <view class="viewer-head">
       <view class="head-text">
-        <text class="eyebrow">{{ eyebrow }}</text>
-        <text class="viewer-title">{{ current ? current.original_name : '还没有可看的原件' }}</text>
+        <text class="eyebrow">{{ eyebrowText }}</text>
+        <text class="viewer-title">{{ current ? current.original_name : t('invoices.original.none') }}</text>
         <text v-if="current" class="muted meta">
-          <template v-if="current.intake">整理页上传的原件 · {{ current.intake.kind === 'page' ? `第 ${current.intake.page_no} 页` : `第 ${current.intake.row_no} 行` }}</template>
-          <template v-else>第 {{ current.page_order }} 个文件 · {{ formatBytes(current.size) }}</template>
-          <template v-if="kind === 'pdf'"> · {{ reviewPages ? `本次选中 ${reviewPages.length} 页` : `PDF 共 ${pageCount} 页` }}</template>
+          <template v-if="current.intake">{{ t('invoices.original.fromOrganize', { where: current.intake.kind === 'page' ? t('invoices.original.wherePage', { n: current.intake.page_no ?? '' }) : t('invoices.original.whereRow', { n: current.intake.row_no ?? '' }) }) }}</template>
+          <template v-else>{{ t('invoices.original.fileMeta', { n: current.page_order, size: formatBytes(current.size) }) }}</template>
+          <template v-if="kind === 'pdf'">{{ reviewPages ? t('invoices.original.pickedPages', { n: reviewPages.length }) : t('invoices.original.pdfPages', { n: pageCount }) }}</template>
         </text>
       </view>
-      <text v-if="isFake" class="demo-tag">演示识别结果</text>
+      <text v-if="isFake" class="demo-tag">{{ t('invoices.original.demoTag') }}</text>
     </view>
 
-    <view v-if="ordered.length > 1" class="file-tabs" aria-label="选择原件">
+    <view v-if="ordered.length > 1" class="file-tabs" :aria-label="t('invoices.original.pickFile')">
       <button v-for="file in ordered" :key="file.id" class="file-tab"
         :class="{ active: current?.id === file.id }"
         :aria-current="current?.id === file.id ? 'true' : undefined"
         @click="selectFile(file.id)">
-        {{ file.intake ? (file.intake.kind === 'page' ? `第 ${file.intake.page_no} 页` : `第 ${file.intake.row_no} 行`) : `第 ${file.page_order} 页` }} · {{ file.original_name }}
+        {{ file.intake ? (file.intake.kind === 'page' ? t('invoices.original.wherePage', { n: file.intake.page_no ?? '' }) : t('invoices.original.whereRow', { n: file.intake.row_no ?? '' })) : t('invoices.original.tabPage', { n: file.page_order }) }} · {{ file.original_name }}
       </button>
     </view>
 
     <view class="toolbar">
       <view v-if="kind === 'pdf'" class="toolbar-group">
-        <button class="ui-button secondary small" :disabled="!canPreviousPage" @click="changePage(-1)">上一页</button>
-        <text class="toolbar-text">{{ reviewPages ? `第 ${page} 页 · 共选 ${reviewPages.length} 页` : `${page} / ${pageCount} 页` }}</text>
-        <button class="ui-button secondary small" :disabled="!canNextPage" @click="changePage(1)">下一页</button>
+        <button class="ui-button secondary small" :disabled="!canPreviousPage" @click="changePage(-1)">{{ t('invoices.original.prevPage') }}</button>
+        <text class="toolbar-text">{{ reviewPages ? t('invoices.original.pageOfPicked', { page, total: reviewPages.length }) : t('invoices.original.pageOfTotal', { page, total: pageCount }) }}</text>
+        <button class="ui-button secondary small" :disabled="!canNextPage" @click="changePage(1)">{{ t('invoices.original.nextPage') }}</button>
       </view>
       <view class="toolbar-group">
-        <button class="ui-button secondary small" :disabled="zoomIndex === 0 && !fitPage" @click="changeZoom(-1)">缩小</button>
-        <text class="toolbar-text">{{ fitPage ? '整页' : zoom === 1 ? '适应宽度' : `${zoom}×` }}</text>
-        <button class="ui-button secondary small" :disabled="zoomIndex >= ZOOM_STEPS.length - 1" @click="changeZoom(1)">放大</button>
-        <button v-if="!fitContent" class="ui-button secondary small" :aria-label="fitPage ? '按宽度显示原件' : '整页显示原件'" :aria-pressed="fitPage" @click="fitPage = !fitPage">{{ fitPage ? '按宽度' : '整页' }}</button>
-        <button v-if="!fitContent && kind === 'image'" class="ui-button secondary small" @click="rotatePage">旋转</button>
+        <button class="ui-button secondary small" :disabled="zoomIndex === 0 && !fitPage" @click="changeZoom(-1)">{{ t('invoices.original.zoomOut') }}</button>
+        <text class="toolbar-text">{{ fitPage ? t('invoices.original.fitPage') : zoom === 1 ? t('invoices.original.fitWidth') : t('invoices.original.zoomTimes', { n: zoom }) }}</text>
+        <button class="ui-button secondary small" :disabled="zoomIndex >= ZOOM_STEPS.length - 1" @click="changeZoom(1)">{{ t('invoices.original.zoomIn') }}</button>
+        <button v-if="!fitContent" class="ui-button secondary small" :aria-label="fitPage ? t('invoices.original.toWidthLabel') : t('invoices.original.toPageLabel')" :aria-pressed="fitPage" @click="fitPage = !fitPage">{{ fitPage ? t('invoices.original.toWidth') : t('invoices.original.fitPage') }}</button>
+        <button v-if="!fitContent && kind === 'image'" class="ui-button secondary small" @click="rotatePage">{{ t('invoices.original.rotate') }}</button>
       </view>
-      <button v-if="current && (!reviewPages || reviewPages.length === pageCount)" class="ui-button secondary small" @click="downloadCurrent">下载原件</button>
+      <button v-if="current && (!reviewPages || reviewPages.length === pageCount)" class="ui-button secondary small" @click="downloadCurrent">{{ t('invoices.original.download') }}</button>
       <slot name="actions" />
     </view>
 
     <scroll-view ref="canvasRef" class="canvas" :class="{ fit: fitContent, 'fit-page': fitPage, draggable: zoom > 1 && !fitPage && !fitContent }" scroll-x :scroll-y="!fitContent && !fitPage" tabindex="-1"
       :scroll-top="scrollTop" :scroll-left="scrollLeft"
       :scroll-with-animation="false" @scroll="rememberScroll">
-      <view v-if="state === 'loading'" class="canvas-state" role="status" aria-live="polite">正在读取原件…</view>
-      <view v-else-if="state === 'empty'" class="canvas-state">这张单据上没有文件，没有原件可看。</view>
+      <view v-if="state === 'loading'" class="canvas-state" role="status" aria-live="polite">{{ t('invoices.original.loading') }}</view>
+      <view v-else-if="state === 'empty'" class="canvas-state">{{ t('invoices.original.empty') }}</view>
       <view v-else-if="state === 'unavailable'" class="canvas-state">
-        <text class="unavailable-title">这个文件不能在页面里预览</text>
+        <text class="unavailable-title">{{ t('invoices.original.unavailableTitle') }}</text>
         <text class="placeholder">{{ failure }}</text>
         <text v-if="current && isHeic(current.original_name, current.content_type)" class="placeholder">
-          原件已经保存，可以换个设备查看或下载原件。
+          {{ t('invoices.original.unavailableBody') }}
         </text>
       </view>
       <view v-else-if="state === 'error'" class="canvas-state" role="alert">
-        <text class="unavailable-title">原件读取失败</text>
+        <text class="unavailable-title">{{ t('invoices.original.readFailedTitle') }}</text>
         <text class="placeholder">{{ failure }}</text>
-        <button class="ui-button secondary" @click="render">重试读取</button>
+        <button class="ui-button secondary" @click="render">{{ t('invoices.original.retryRead') }}</button>
       </view>
       <image v-else-if="rendered && fitPage" class="paper-fit" :src="rendered.url" mode="aspectFit"
-        :aria-label="`${current?.original_name ?? '原件'} 第 ${page} 页`" />
+        :aria-label="t('invoices.original.canvasLabel', { name: current?.original_name ?? t('invoices.original.fallbackName'), page })" />
       <view v-else-if="rendered" class="paper-frame" :style="{
         width: `${zoom * 100}%`,
         aspectRatio: rotation % 180 === 0 ? `${rendered.width} / ${rendered.height}` : `${rendered.height} / ${rendered.width}`
@@ -417,7 +420,7 @@ defineExpose({ reload: render })
         <image class="paper" :src="rendered.url" mode="widthFix" :style="{
           width: rotation % 180 === 0 ? '100%' : `${rendered.width / rendered.height * 100}%`,
           transform: `translate(-50%, -50%) rotate(${rotation}deg)`
-        }" :aria-label="`${current?.original_name ?? '原件'} 第 ${page} 页`" />
+        }" :aria-label="t('invoices.original.canvasLabel', { name: current?.original_name ?? t('invoices.original.fallbackName'), page })" />
       </view>
     </scroll-view>
   </view>

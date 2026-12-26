@@ -29,6 +29,8 @@ import { pricesZh } from './zh/prices'
 import { pricesEn } from './en/prices'
 import { invoicesZh } from './zh/invoices'
 import { invoicesEn } from './en/invoices'
+import { ingredientsZh } from './zh/ingredients'
+import { ingredientsEn } from './en/ingredients'
 
 export type Locale = 'zh' | 'en'
 
@@ -59,8 +61,8 @@ export function setLocale(next: Locale): void {
   try { uni.setStorageSync(STORAGE_KEY, next) } catch { /* Storage is optional. */ }
 }
 
-const zh = { ...sharedZh, ...pricesZh, ...invoicesZh }
-const en = { ...sharedEn, ...pricesEn, ...invoicesEn }
+const zh = { ...sharedZh, ...pricesZh, ...invoicesZh, ...ingredientsZh }
+const en = { ...sharedEn, ...pricesEn, ...invoicesEn, ...ingredientsEn }
 
 export type DictKey = keyof typeof zh
 

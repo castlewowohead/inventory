@@ -13,12 +13,15 @@
  * `2026-02-31` is still the caller's to reject — this control only fixes shape.
  */
 import { computed, ref, watch } from 'vue'
+import { t } from '../../shared/i18n'
 
 const props = withDefaults(defineProps<{
   modelValue: string
   disabled?: boolean
   label?: string
-}>(), { disabled: false, label: '日期' })
+}>(), { disabled: false, label: '' })
+/** 没传 `label` 时用「日期」，但那个默认值得跟着界面语言走，所以不写在 `withDefaults` 里。 */
+const fieldLabel = computed(() => props.label || t('invoices.dateField.label'))
 const emit = defineEmits<{ 'update:modelValue': [value: string] }>()
 
 const year = ref('')
@@ -28,14 +31,14 @@ const day = ref('')
 const focused = ref<'year' | 'month' | 'day' | null>(null)
 const problem = computed(() => {
   if (!year.value || !month.value || !day.value) return ''
-  if (year.value.length !== 4) return '年份需要四位数字。'
+  if (year.value.length !== 4) return t('invoices.dateField.badYear')
   const y = Number(year.value)
   const m = Number(month.value)
   const d = Number(day.value)
-  if (m < 1 || m > 12) return '月份需要在 1 到 12 之间。'
+  if (m < 1 || m > 12) return t('invoices.dateField.badMonth')
   const leap = y % 4 === 0 && (y % 100 !== 0 || y % 400 === 0)
   const days = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
-  return d < 1 || d > days[m - 1] ? '日期不存在，请检查月和日。' : ''
+  return d < 1 || d > days[m - 1] ? t('invoices.dateField.badDay') : ''
 })
 
 function split(value: string) {
@@ -106,15 +109,15 @@ function pad(part: 'month' | 'day') {
     <view class="date-field" role="group" :aria-label="label">
       <input class="box year" type="text" inputmode="numeric" :value="year" :disabled="disabled"
         placeholder="YYYY" :focus="focused === 'year'" :aria-invalid="!!problem"
-        :aria-label="`${label} · 年`" @input="edit('year', $event)" />
+        :aria-label="t('invoices.dateField.year', { label: fieldLabel })" @input="edit('year', $event)" />
       <text class="dash" aria-hidden="true">-</text>
       <input class="box part" type="text" inputmode="numeric" :value="month" :disabled="disabled"
         placeholder="MM" :focus="focused === 'month'" :aria-invalid="!!problem"
-        :aria-label="`${label} · 月`" @input="edit('month', $event)" @blur="pad('month')" />
+        :aria-label="t('invoices.dateField.month', { label: fieldLabel })" @input="edit('month', $event)" @blur="pad('month')" />
       <text class="dash" aria-hidden="true">-</text>
       <input class="box part" type="text" inputmode="numeric" :value="day" :disabled="disabled"
         placeholder="DD" :focus="focused === 'day'" :aria-invalid="!!problem"
-        :aria-label="`${label} · 日`" @input="edit('day', $event)" @blur="pad('day')" />
+        :aria-label="t('invoices.dateField.day', { label: fieldLabel })" @input="edit('day', $event)" @blur="pad('day')" />
     </view>
     <text v-if="problem" class="date-error" role="alert">{{ problem }}</text>
   </view>

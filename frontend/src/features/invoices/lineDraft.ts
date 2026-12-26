@@ -22,6 +22,7 @@
  *    optimistic lock exists to prevent.
  */
 import type { InvoiceLine, InvoiceLinePatch, ReviewIssue } from '../../shared/api'
+import { t, type DictKey } from '../../shared/i18n'
 
 /** The editable fields, as strings. `''` means "unknown" (sent as `null`). */
 export interface LineDraft {
@@ -45,17 +46,29 @@ const MAX_INTEGER_DIGITS = 12
  *  `６.００` is a different spelling of the same number, and `Decimal` accepts it. */
 const DECIMAL = /^[+-]?[0-9]+(\.[0-9]+)?$/
 
-export const FIELD_LABEL: Record<DraftField | 'line_kind' | 'food_item_id', string> = {
-  description: '商品名称',
-  quantity: '数量',
-  purchase_unit: '采购单位',
-  unit_price: '单价',
-  line_amount: '金额',
-  purchase_date: '日期',
-  source_name: '供应商',
-  currency: '币种',
-  line_kind: '行类型',
-  food_item_id: '食材'
+/**
+ * 字段名 → 字典 key。
+ *
+ * ⚠️ 这里存的是 **key 不是文案**：这张表是模块级常量，在模块加载时就定死了，而界面语言
+ * 是会被切换的。要取文案请走 `fieldLabel()`，它在**调用时**才查表，于是切语言这些标签
+ * 会跟着一起变（`t()` 读的是响应式的 `locale`）。
+ */
+export const FIELD_LABEL: Record<DraftField | 'line_kind' | 'food_item_id', DictKey> = {
+  description: 'invoices.line.fieldDescription',
+  quantity: 'invoices.line.fieldQuantity',
+  purchase_unit: 'invoices.line.fieldPurchaseUnit',
+  unit_price: 'invoices.line.fieldUnitPrice',
+  line_amount: 'invoices.line.fieldAmount',
+  purchase_date: 'invoices.line.fieldDate',
+  source_name: 'invoices.line.fieldSource',
+  currency: 'invoices.line.fieldCurrency',
+  line_kind: 'invoices.line.fieldKind',
+  food_item_id: 'invoices.line.fieldFoodItem'
+}
+
+/** 一个字段在界面上叫什么。 */
+export function fieldLabel(name: keyof typeof FIELD_LABEL): string {
+  return t(FIELD_LABEL[name])
 }
 
 /** Max lengths, from `backend/src/models.py`. */
@@ -97,35 +110,35 @@ export function validateDraft(draft: LineDraft): Partial<Record<DraftField, stri
     const text = draft[name].trim()
     if (!text) continue
     if (!DECIMAL.test(text)) {
-      errors[name] = `请写成 "12.34" 这样的半角数字，不要带货币符号、千分位逗号或科学计数法。留空表示未知。`
+      errors[name] = t('invoices.draft.badNumber')
       continue
     }
     const [whole, fraction = ''] = text.replace(/^[+-]/, '').split('.')
     if (fraction.length > SCALE[name]) {
-      errors[name] = `最多 ${SCALE[name]} 位小数。超出的位数不会被四舍五入掉，请自己决定存哪个值。`
+      errors[name] = t('invoices.draft.tooManyDecimals', { n: SCALE[name] })
       continue
     }
     if (whole.replace(/^0+(?=\d)/, '').length > MAX_INTEGER_DIGITS) {
-      errors[name] = `整数部分最多 ${MAX_INTEGER_DIGITS} 位。`
+      errors[name] = t('invoices.draft.tooManyDigits', { n: MAX_INTEGER_DIGITS })
       continue
     }
     const negative = text.startsWith('-') && /[1-9]/.test(text)
     const zero = !/[1-9]/.test(text)
     if (negative && !adjustment) {
-      errors[name] = '采购行不能填写负数；请核对原件。'
+      errors[name] = t('invoices.draft.noNegative')
     } else if (zero && name === 'quantity' && !adjustment) {
-      errors[name] = '采购行的数量必须大于 0。真的没有数量就留空（未知），不要写 0。'
+      errors[name] = t('invoices.draft.quantityPositive')
     }
   }
 
   for (const name of ['description', 'purchase_unit', 'source_name'] as const) {
     const text = draft[name].trim()
-    if (text.length > TEXT_MAX[name]) errors[name] = `最多 ${TEXT_MAX[name]} 个字符。`
+    if (text.length > TEXT_MAX[name]) errors[name] = t('invoices.draft.tooLong', { n: TEXT_MAX[name] })
   }
 
   const date = draft.purchase_date.trim()
   if (date && !/^\d{4}-\d{2}-\d{2}$/.test(date)) {
-    errors.purchase_date = '请写成 YYYY-MM-DD；留空表示跟随单据头。'
+    errors.purchase_date = t('invoices.draft.badDate')
   }
   return errors
 }
@@ -204,5 +217,6 @@ export const ISSUE_FIELDS = new Set([
 ])
 
 export function missingLabel(name: string): string {
-  return FIELD_LABEL[name as DraftField] ?? name
+  const key = FIELD_LABEL[name as DraftField]
+  return key ? t(key) : name
 }

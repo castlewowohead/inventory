@@ -3,6 +3,7 @@ import { computed, onUnmounted, ref, watch } from 'vue'
 import { errorMessage, getIntakeItemOriginal, getInvoiceFileContent, getPurchase, reopenInvoice, updateInvoice, voidInvoice, type Invoice, type InvoiceLine, type Purchase } from '../../shared/api'
 import { downloadAttachment } from '../../shared/platform/download'
 import OriginalDocumentViewer from './OriginalDocumentViewer.vue'
+import { displayName, t } from '../../shared/i18n'
 
 const props = defineProps<{ invoice: Invoice; returnToBoard: boolean }>()
 const emit = defineEmits<{ back: []; openExisting: [id: number]; currencyChanged: [invoice: Invoice]; reopened: [invoice: Invoice] }>()
@@ -59,8 +60,8 @@ function purchaseFor(line: InvoiceLine): Purchase | null {
 }
 
 function productName(purchase: Purchase): string {
-  if (purchase.line_kind === 'adjustment') return purchase.original_description || '调整项'
-  return purchase.food_item?.name_zh || purchase.food_item?.name || purchase.original_description || '未命名商品'
+  if (purchase.line_kind === 'adjustment') return purchase.original_description || t('invoices.receipt.adjustment')
+  return displayName(purchase.food_item) || purchase.original_description || t('invoices.receipt.unnamed')
 }
 
 function description(purchase: Purchase): string | null {
@@ -74,7 +75,7 @@ function grouped(value: string): string {
 }
 
 function money(value: string | null, currency: string | null): string {
-  if (value === null) return '未知'
+  if (value === null) return t('invoices.receipt.unknownAmount')
   const sign = value.startsWith('-') ? '−' : ''
   const digits = grouped(sign ? value.slice(1) : value)
   if (currency === 'USD') return `${sign}$${digits}`
@@ -83,7 +84,7 @@ function money(value: string | null, currency: string | null): string {
 }
 
 function quantity(purchase: Purchase): string {
-  if (purchase.quantity === null) return '数量未知'
+  if (purchase.quantity === null) return t('invoices.receipt.unknownQuantity')
   return `${grouped(purchase.quantity)}${purchase.purchase_unit ? ` ${purchase.purchase_unit}` : ''}`
 }
 
@@ -99,25 +100,28 @@ function quantity(purchase: Purchase): string {
  * 没说差多少，人得自己滚到回执底部去找两个数。这里把数字写进话里。
  */
 const reconciliationTitle = computed(() =>
-  props.invoice.reconciliation.status === 'mismatch' ? '这张单据的金额对不上' : '这张单据算不出差额')
+  props.invoice.reconciliation.status === 'mismatch'
+    ? t('invoices.receipt.alertMismatch')
+    : t('invoices.receipt.alertNoDiff'))
 
 const reconciliationMessage = computed(() => {
   const result = props.invoice.reconciliation
   const currency = receiptCurrency.value
   // 「完成入库时实际记进去的」= 完成那一刻服务端的对账结果，和回执底部那一行同源。
   const booked = result.confirmed_amount === null
-    ? '' : `完成入库时实际记进去的是 ${money(result.confirmed_amount, currency)}。`
+    ? '' : t('invoices.receipt.bookedWas', { amount: money(result.confirmed_amount, currency) })
   switch (result.status) {
     case 'balanced': return ''
-    case 'mismatch': return `单据上写的总额是 ${money(result.invoice_total ?? props.invoice.invoice_total, currency)}，`
-      + `完成入库时实际记进去的是 ${money(result.confirmed_amount, currency)}，`
-      + `差 ${money(result.difference, currency)}。请对照下面的原件核对：可能漏了一行，或者哪一行的金额填错了。`
-    case 'no_total': return `这张单据没有填总额，所以算不出差额。${booked}请对照下面的原件核对。`
-    case 'mixed_currencies': return '这张单据的明细里有多种币种，金额不能直接相加，所以算不出差额。'
-      + '请对照下面的原件，按币种分别核对下面的采购明细。'
-    case 'currency_required': return `这张旧单据完成时没有记币种，所以算不出差额；这里的金额按默认的美元显示。${booked}`
-    case 'currency_mismatch': return `明细的币种和单据上写的不一样，所以算不出差额。${booked}请对照下面的原件核对。`
-    default: return `现在算不出这张单据的差额。${booked}`
+    case 'mismatch': return t('invoices.receipt.reconMismatch', {
+      total: money(result.invoice_total ?? props.invoice.invoice_total, currency),
+      booked: money(result.confirmed_amount, currency),
+      difference: money(result.difference, currency),
+    })
+    case 'no_total': return t('invoices.receipt.reconNoTotal', { booked })
+    case 'mixed_currencies': return t('invoices.receipt.reconMixed')
+    case 'currency_required': return t('invoices.receipt.reconCurrencyRequired', { booked })
+    case 'currency_mismatch': return t('invoices.receipt.reconCurrencyMismatch', { booked })
+    default: return t('invoices.receipt.reconUnknown', { booked })
   }
 })
 
@@ -186,12 +190,16 @@ async function reopenForEditing() {
 async function removeInvoice() {
   if (deleting.value || reopening.value || currencySaving.value) return
   const name = props.invoice.source_name
-    ? `${props.invoice.source_name}${props.invoice.invoice_date ? `（${props.invoice.invoice_date}）` : ''}`
-    : (props.invoice.invoice_date ? `${props.invoice.invoice_date} 这张单据` : '这张单据')
+    ? t('invoices.receipt.deleteNamed', { name: props.invoice.source_name,
+        date: props.invoice.invoice_date
+          ? t('invoices.receipt.deleteNamedDate', { date: props.invoice.invoice_date }) : '' })
+    : (props.invoice.invoice_date
+        ? t('invoices.receipt.deleteDated', { date: props.invoice.invoice_date })
+        : t('invoices.receipt.deleteThisOne'))
   const agreed = await new Promise<boolean>((resolve) => uni.showModal({
-    title: '删除这张单据',
-    content: `${name}会连同上传的原件一起删掉。同一个文件之后可以重新上传。`,
-    confirmText: '删除', cancelText: '取消',
+    title: t('invoices.receipt.deleteTitle'),
+    content: t('invoices.receipt.deleteText', { name }),
+    confirmText: t('invoices.receipt.deleteConfirm'), cancelText: t('invoices.receipt.cancel'),
     confirmColor: '#9a3b2f',
     success: (result) => resolve(Boolean(result.confirm)), fail: () => resolve(false)
   }))
@@ -199,9 +207,10 @@ async function removeInvoice() {
   const bookedIds = confirmed.value.map((line) => line.id)
   if (bookedIds.length) {
     const agreedBooked = await new Promise<boolean>((resolve) => uni.showModal({
-      title: '这张单据有已入库的行',
-      content: `这张单据有 ${bookedIds.length} 行已经入库。删掉之后，这些采购记录会作废，不再计入价格统计；原件也会一起删掉。`,
-      confirmText: '仍要删除', cancelText: '保留单据',
+      title: t('invoices.receipt.deleteBookedTitle'),
+      content: t('invoices.receipt.deleteBookedText', { n: bookedIds.length }),
+      confirmText: t('invoices.receipt.deleteBookedConfirm'),
+      cancelText: t('invoices.receipt.deleteBookedCancel'),
       confirmColor: '#9a3b2f',
       success: (result) => resolve(Boolean(result.confirm)), fail: () => resolve(false)
     }))
@@ -222,39 +231,39 @@ async function removeInvoice() {
 
 <template>
   <view class="receipt-page">
-    <button class="back-link" @click="emit('back')">← {{ returnToBoard ? '返回整理' : '返回单据库' }}</button>
+    <button class="back-link" @click="emit('back')">← {{ returnToBoard ? t('invoices.receipt.backToBoard') : t('invoices.receipt.backToList') }}</button>
     <view class="receipt ui-card">
       <view class="receipt-header">
         <view class="supplier-block">
-          <text class="eyebrow">采购回执 · 单据 #{{ invoice.id }}</text>
-          <text class="field-label">供应商</text>
-          <text class="supplier" role="heading" aria-level="1">{{ invoice.source_name || '供应商待填' }}</text>
+          <text class="eyebrow">{{ t('invoices.receipt.eyebrow', { id: invoice.id }) }}</text>
+          <text class="field-label">{{ t('invoices.receipt.vendorLabel') }}</text>
+          <text class="supplier" role="heading" aria-level="1">{{ invoice.source_name || t('invoices.receipt.vendorBlank') }}</text>
           <view class="metadata">
-            <text>日期 {{ invoice.invoice_date || '待填' }}</text>
+            <text>{{ t('invoices.receipt.date', { date: invoice.invoice_date || t('invoices.receipt.dateBlank') }) }}</text>
           </view>
         </view>
         <view class="total-block">
-          <view class="badges"><text class="status">已完成</text><text v-if="invoice.recognition.is_fake" class="demo">演示识别结果</text><button class="edit-receipt" :disabled="reopening || currencySaving" @click="reopenForEditing">{{ reopening ? '正在打开…' : '修改' }}</button></view>
+          <view class="badges"><text class="status">{{ t('invoices.receipt.status') }}</text><text v-if="invoice.recognition.is_fake" class="demo">{{ t('invoices.receipt.demo') }}</text><button class="edit-receipt" :disabled="reopening || currencySaving" @click="reopenForEditing">{{ reopening ? t('invoices.receipt.reopening') : t('invoices.receipt.reopen') }}</button></view>
           <text v-if="reopenError" class="load-error reopen-error" role="alert">{{ reopenError }}</text>
-          <text class="field-label">单据总额</text>
+          <text class="field-label">{{ t('invoices.receipt.totalLabel') }}</text>
           <text class="grand-total">{{ money(invoice.invoice_total, receiptCurrency) }}</text>
-          <button v-if="!editingCurrency" class="currency-edit" @click="beginCurrencyEdit">币种 {{ receiptCurrency }} · 修改</button>
+          <button v-if="!editingCurrency" class="currency-edit" @click="beginCurrencyEdit">{{ t('invoices.receipt.currencyEdit', { currency: receiptCurrency }) }}</button>
           <view v-else class="currency-form">
-            <text>只改单据总额的币种标记，已入库明细不会自动换算或改币种。</text>
+            <text>{{ t('invoices.receipt.currencyNote') }}</text>
             <picker :range="['USD', 'CNY']" :value="currencyChoice === 'CNY' ? 1 : 0" @change="currencyChoice = Number($event.detail.value) === 1 ? 'CNY' : 'USD'">
               <view class="ui-input currency-picker">{{ currencyChoice }} ▾</view>
             </picker>
-            <view class="currency-actions"><button class="ui-button" :disabled="currencySaving" @click="saveCurrency">保存</button><button class="ui-button secondary" :disabled="currencySaving" @click="editingCurrency = false">取消</button></view>
+            <view class="currency-actions"><button class="ui-button" :disabled="currencySaving" @click="saveCurrency">{{ t('invoices.receipt.save') }}</button><button class="ui-button secondary" :disabled="currencySaving" @click="editingCurrency = false">{{ t('invoices.receipt.cancel') }}</button></view>
             <text v-if="currencyError" class="load-error" role="alert">{{ currencyError }}</text>
           </view>
         </view>
       </view>
 
       <view class="summary-bar">
-        <text>已入库 <strong>{{ invoice.reconciliation.confirmed_count }}</strong> 行</text>
-        <text>已跳过 <strong>{{ invoice.reconciliation.skipped_count }}</strong> 行</text>
-        <text>原件 <strong>{{ fileCount }}</strong> 份</text>
-        <button v-if="fileCount" class="original-button" :aria-expanded="originalExpanded" @click="originalExpanded = !originalExpanded">{{ originalExpanded ? '收起原件 ↑' : '展开原件 ↓' }}</button>
+        <text>{{ t('invoices.receipt.recordedCount', { n: invoice.reconciliation.confirmed_count }) }}</text>
+        <text>{{ t('invoices.receipt.skippedCount', { n: invoice.reconciliation.skipped_count }) }}</text>
+        <text>{{ t('invoices.receipt.fileCount', { n: fileCount }) }}</text>
+        <button v-if="fileCount" class="original-button" :aria-expanded="originalExpanded" @click="originalExpanded = !originalExpanded">{{ originalExpanded ? t('invoices.receipt.hideOriginal') : t('invoices.receipt.showOriginal') }}</button>
       </view>
 
       <!-- ⚠️ 差额警示和实际入库金额在**原件之前**（2026-12-16 用户拍板，Q4）：
@@ -270,58 +279,58 @@ async function removeInvoice() {
       </view>
 
       <view v-if="originalExpanded && invoice.entry_source === 'import' && fileCount" class="import-files">
-        <button v-for="file in invoice.files" :key="file.id" class="ui-button secondary" @click="downloadOriginal(file.id, file.original_name)">下载原始表格 · {{ file.original_name }}</button>
-        <button v-for="source in invoice.intake_sources" :key="source.item_id" class="ui-button secondary" @click="downloadIntakeOriginal(source.batch_id, source.item_id, source.original_name)">下载原始表格 · {{ source.original_name }} · 第 {{ source.row_no }} 行</button>
+        <button v-for="file in invoice.files" :key="file.id" class="ui-button secondary" @click="downloadOriginal(file.id, file.original_name)">{{ t('invoices.receipt.downloadSheet', { name: file.original_name }) }}</button>
+        <button v-for="source in invoice.intake_sources" :key="source.item_id" class="ui-button secondary" @click="downloadIntakeOriginal(source.batch_id, source.item_id, source.original_name)">{{ t('invoices.receipt.downloadSheetRow', { name: source.original_name, row: source.row_no ?? '' }) }}</button>
         <text v-if="downloadError" class="load-error" role="alert">{{ downloadError }}</text>
       </view>
 
       <view v-if="invoice.possible_duplicate_invoice_ids.length" class="duplicate-note" role="status">
-        <text>这张单据可能与已有单据重复，请核对。</text>
-        <button v-for="id in invoice.possible_duplicate_invoice_ids" :key="id" class="retry-button" @click="emit('openExisting', id)">查看单据 #{{ id }}</button>
+        <text>{{ t('invoices.receipt.duplicate') }}</text>
+        <button v-for="id in invoice.possible_duplicate_invoice_ids" :key="id" class="retry-button" @click="emit('openExisting', id)">{{ t('invoices.receipt.openDuplicate', { id }) }}</button>
       </view>
 
-      <view v-if="hasRevisions" class="revision-note" role="status">下方明细显示当前采购记录；完成时的入库金额保留在回执底部。</view>
+      <view v-if="hasRevisions" class="revision-note" role="status">{{ t('invoices.receipt.revisionNote') }}</view>
 
-      <view class="items-heading"><text role="heading" aria-level="2">采购明细</text><text class="item-count">{{ confirmed.length }} 项</text></view>
-      <view class="table-head" aria-hidden="true"><text>商品 / 记录描述</text><text>数量</text><text>单价</text><text>金额</text></view>
-      <view v-if="loading" class="loading-row" role="status">正在读取当前采购记录…</view>
-      <view v-else-if="confirmed.length === 0" class="loading-row">这张单据没有已入库明细。</view>
+      <view class="items-heading"><text role="heading" aria-level="2">{{ t('invoices.receipt.itemsTitle') }}</text><text class="item-count">{{ t('invoices.receipt.itemCount', { n: confirmed.length }) }}</text></view>
+      <view class="table-head" aria-hidden="true"><text>{{ t('invoices.receipt.headItem') }}</text><text>{{ t('invoices.receipt.headQuantity') }}</text><text>{{ t('invoices.receipt.headPrice') }}</text><text>{{ t('invoices.receipt.headAmount') }}</text></view>
+      <view v-if="loading" class="loading-row" role="status">{{ t('invoices.receipt.loadingPurchases') }}</view>
+      <view v-else-if="confirmed.length === 0" class="loading-row">{{ t('invoices.receipt.noItems') }}</view>
       <view v-else class="item-list">
         <view v-for="line in confirmed" :key="line.id" class="item-row" :class="{ voided: purchaseFor(line)?.voided_at }">
           <template v-if="purchaseFor(line)">
             <view class="item-name">
               <text class="product">{{ productName(purchaseFor(line)!) }}</text>
-              <text v-if="description(purchaseFor(line)!)" class="description">记录描述 · {{ description(purchaseFor(line)!) }}</text>
-              <text v-if="purchaseFor(line)!.line_kind === 'adjustment'" class="row-note">调整项</text>
-              <text v-if="purchaseFor(line)!.voided_at" class="row-note">这条采购记录已作废</text>
-              <text v-else-if="purchaseFor(line)!.amount_mismatch" class="row-note">已确认按纸面金额入库</text>
+              <text v-if="description(purchaseFor(line)!)" class="description">{{ t('invoices.receipt.recordDescription', { text: description(purchaseFor(line)!) ?? '' }) }}</text>
+              <text v-if="purchaseFor(line)!.line_kind === 'adjustment'" class="row-note">{{ t('invoices.receipt.adjustment') }}</text>
+              <text v-if="purchaseFor(line)!.voided_at" class="row-note">{{ t('invoices.receipt.voidedPurchase') }}</text>
+              <text v-else-if="purchaseFor(line)!.amount_mismatch" class="row-note">{{ t('invoices.receipt.amountMismatch') }}</text>
             </view>
             <text class="item-quantity">{{ quantity(purchaseFor(line)!) }}</text>
             <text class="item-price">{{ money(purchaseFor(line)!.unit_price, purchaseFor(line)!.currency) }}<text v-if="purchaseFor(line)!.purchase_unit" class="per-unit"> / {{ purchaseFor(line)!.purchase_unit }}</text></text>
             <text class="item-amount">{{ money(purchaseFor(line)!.line_amount, purchaseFor(line)!.currency) }}</text>
           </template>
           <template v-else>
-            <view class="item-name"><text class="product">{{ line.description || `第 ${line.line_no} 行` }}</text><text class="row-note">{{ line.purchase_id === null ? '关联采购记录缺失' : '采购记录读取失败' }}</text></view>
+            <view class="item-name"><text class="product">{{ line.description || t('invoices.receipt.lineNo', { n: line.line_no }) }}</text><text class="row-note">{{ line.purchase_id === null ? t('invoices.receipt.purchaseMissing') : t('invoices.receipt.purchaseReadFailed') }}</text></view>
             <text class="item-quantity">—</text><text class="item-price">—</text><text class="item-amount">—</text>
           </template>
         </view>
       </view>
-      <view v-if="failedIds.length" class="load-error" role="alert">{{ failedIds.length }} 条采购记录未能读取。<button class="retry-button" @click="loadPurchases">重试</button></view>
+      <view v-if="failedIds.length" class="load-error" role="alert">{{ t('invoices.receipt.loadError', { n: failedIds.length }) }}<button class="retry-button" @click="loadPurchases">{{ t('invoices.receipt.retry') }}</button></view>
 
       <view v-if="skipped.length" class="skipped-section">
-        <text class="skipped-title">未入库 · 已跳过 {{ skipped.length }} 行</text>
+        <text class="skipped-title">{{ t('invoices.receipt.skippedTitle', { n: skipped.length }) }}</text>
         <!--
           原因只在**真有**的时候摆（2026-12-15）。跳过不再要求写原因，
           原来那句「未填写原因」于是会挂在**每一行**上，把一个正常结果
           说成一件没做完的事。旧单据里存过的原因照旧显示。
         -->
-        <view v-for="line in skipped" :key="line.id" class="skipped-row"><text>{{ line.description || `第 ${line.line_no} 行` }}</text><text v-if="line.skip_reason">{{ line.skip_reason }}</text></view>
+        <view v-for="line in skipped" :key="line.id" class="skipped-row"><text>{{ line.description || t('invoices.receipt.lineNo', { n: line.line_no }) }}</text><text v-if="line.skip_reason">{{ line.skip_reason }}</text></view>
       </view>
 
       <view class="receipt-footer">
-        <view><text class="footer-label">完成时入库金额</text><text class="footer-value">{{ money(invoice.reconciliation.confirmed_amount, receiptCurrency) }}</text></view>
-        <view v-if="invoice.reconciliation.difference !== null"><text class="footer-label">完成时差额</text><text class="footer-value">{{ money(invoice.reconciliation.difference, receiptCurrency) }}</text></view>
-        <text v-if="invoice.completed_at" class="completed-date">完成于 {{ invoice.completed_at.slice(0, 10) }}</text>
+        <view><text class="footer-label">{{ t('invoices.receipt.footerBooked') }}</text><text class="footer-value">{{ money(invoice.reconciliation.confirmed_amount, receiptCurrency) }}</text></view>
+        <view v-if="invoice.reconciliation.difference !== null"><text class="footer-label">{{ t('invoices.receipt.footerDifference') }}</text><text class="footer-value">{{ money(invoice.reconciliation.difference, receiptCurrency) }}</text></view>
+        <text v-if="invoice.completed_at" class="completed-date">{{ t('invoices.receipt.completedAt', { date: invoice.completed_at.slice(0, 10) }) }}</text>
       </view>
     </view>
 
@@ -330,10 +339,10 @@ async function removeInvoice() {
          部分，所以在卡片之外另起一块，不占回执里任何版面。 -->
     <view class="receipt-danger">
       <text class="danger-note">
-        删掉这张单据，上传的原件会一起删掉，删了找不回来。<text v-if="confirmed.length">这张单据有 {{ confirmed.length }} 行已经入库，这些采购记录会作废，不再计入价格统计。</text>要改供应商、日期或金额，用上面的「修改」，不用删。
+        {{ t('invoices.receipt.deleteNote') }}<text v-if="confirmed.length">{{ t('invoices.receipt.deleteNoteBooked', { n: confirmed.length }) }}</text>{{ t('invoices.receipt.deleteNoteTail') }}
       </text>
-      <button class="danger-button" :aria-label="`删除这张单据：${invoice.source_name || '供应商待填'}${invoice.invoice_date ? ` ${invoice.invoice_date}` : ''}`"
-        :disabled="deleting || reopening || currencySaving" @click="removeInvoice">{{ deleting ? '删除中…' : '删除这张单据' }}</button>
+      <button class="danger-button" :aria-label="t('invoices.receipt.deleteAria', { name: `${invoice.source_name || t('invoices.receipt.vendorBlank')}${invoice.invoice_date ? ` ${invoice.invoice_date}` : ''}` })"
+        :disabled="deleting || reopening || currencySaving" @click="removeInvoice">{{ deleting ? t('invoices.receipt.deleting') : t('invoices.receipt.delete') }}</button>
       <text v-if="deleteError" class="load-error" role="alert">{{ deleteError }}</text>
     </view>
   </view>

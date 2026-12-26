@@ -6,14 +6,15 @@ import { registerLeaveGuard } from '../../shared/platform/leaveGuard'
 import { readDocumentEvidence } from './evidence'
 import { plainAmount } from './lineDraft'
 import DateFieldInput from './DateFieldInput.vue'
+import { t, type DictKey } from '../../shared/i18n'
 
 type HeaderKey = keyof InvoiceHeaderInput
-const fields: { key: HeaderKey; label: string }[] = [
-  { key: 'source_name', label: '供应商' },
-  { key: 'invoice_date', label: '日期（必填）' },
-  { key: 'invoice_number', label: '单号' },
-  { key: 'currency', label: '币种' },
-  { key: 'invoice_total', label: '总额' }
+const fields: { key: HeaderKey; labelKey: DictKey }[] = [
+  { key: 'source_name', labelKey: 'invoices.header.fieldSource' },
+  { key: 'invoice_date', labelKey: 'invoices.header.fieldDate' },
+  { key: 'invoice_number', labelKey: 'invoices.header.fieldNumber' },
+  { key: 'currency', labelKey: 'invoices.header.fieldCurrency' },
+  { key: 'invoice_total', labelKey: 'invoices.header.fieldTotal' }
 ]
 const evidenceKey: Record<HeaderKey, string> = {
   source_name: 'supplier', invoice_date: 'invoice_date', invoice_number: 'invoice_number',
@@ -116,13 +117,13 @@ async function saveOnce(keys?: HeaderKey[]): Promise<boolean> {
   const patch: Partial<InvoiceHeaderInput> = {}
   for (const key of changed) patch[key] = key === 'currency' ? form.value[key] || 'USD' : form.value[key].trim() || null
   if (patch.invoice_total !== undefined && patch.invoice_total !== null && !/^\d+(?:\.\d{1,2})?$/.test(patch.invoice_total)) {
-    fieldError.value = { invoice_total: '请输入非负金额，最多两位小数。' }
+    fieldError.value = { invoice_total: t('invoices.header.badTotal') }
     return false
   }
   const classificationChanged = props.invoice.intake_sources.length > 0 &&
     (patch.invoice_date !== undefined || patch.source_name !== undefined)
   if (classificationChanged && (!form.value.invoice_date.trim() || !form.value.source_name.trim())) {
-    fieldError.value = { invoice_date: '这张单据必须保留已确认的日期和供应商。' }
+    fieldError.value = { invoice_date: t('invoices.header.keepDateAndSource') }
     return false
   }
   saving.value = true
@@ -234,7 +235,7 @@ function changeDate(value: string) {
   if (value) void save(['invoice_date'])
 }
 const stopGuard = registerLeaveGuard(
-  () => dirty.value ? '单据信息有未保存的修改。离开会丢掉这些修改。' : null,
+  () => dirty.value ? t('invoices.header.leaveGuard') : null,
   () => reset(props.invoice)
 )
 defineExpose({ hasUnsavedChanges: () => dirty.value || saving.value, savePending, acceptAllSuggestions })
@@ -242,41 +243,41 @@ onUnmounted(stopGuard)
 </script>
 
 <template>
-  <view class="ui-card header-card" role="region" aria-label="单据信息">
-    <text class="section-title" role="heading" aria-level="2">单据信息</text>
-    <text v-if="invoice.recognition.is_fake" class="muted">演示识别结果，请对照原件核对。</text>
-    <text class="muted">系统已填入有把握的单据信息。请核对供应商和日期；这两项会用于食材价格记录。</text>
-    <text v-if="invoice.intake_sources.length" class="muted">修改日期或供应商会同步这张单据关联的 {{ invoice.intake_sources.length }} 个整理内容，以及沿用整张单据信息的已入库采购记录。</text>
+  <view class="ui-card header-card" role="region" :aria-label="t('invoices.header.region')">
+    <text class="section-title" role="heading" aria-level="2">{{ t('invoices.header.title') }}</text>
+    <text v-if="invoice.recognition.is_fake" class="muted">{{ t('invoices.header.demo') }}</text>
+    <text class="muted">{{ t('invoices.header.lede') }}</text>
+    <text v-if="invoice.intake_sources.length" class="muted">{{ t('invoices.header.syncNote', { n: invoice.intake_sources.length }) }}</text>
     <view class="header-grid">
       <view v-for="field in fields" :key="field.key" class="field">
-        <view class="field-heading"><text class="label">{{ field.label }}</text><text v-if="suggestion(field.key)" class="ai-badge">AI 识别 · 待核对</text></view>
+        <view class="field-heading"><text class="label">{{ t(field.labelKey) }}</text><text v-if="suggestion(field.key)" class="ai-badge">{{ t('invoices.header.aiBadge') }}</text></view>
         <template v-if="canManage">
           <view v-if="field.key === 'currency' && !suggestion(field.key)">
             <picker :range="['USD', 'CNY']" :value="['USD', 'CNY'].indexOf(form.currency)" @change="changeCurrency($event.detail.value)"><view class="ui-input picker-text">{{ form.currency }}</view></picker>
           </view>
-          <DateFieldInput v-else-if="field.key === 'invoice_date' && !suggestion(field.key)" :model-value="form.invoice_date" label="日期" @update:model-value="changeDate" />
-          <view v-else-if="suggestion(field.key)" class="suggestion-chip">系统建议：{{ suggestion(field.key) }}</view>
+          <DateFieldInput v-else-if="field.key === 'invoice_date' && !suggestion(field.key)" :model-value="form.invoice_date" :label="t('invoices.header.fieldDateShort')" @update:model-value="changeDate" />
+          <view v-else-if="suggestion(field.key)" class="suggestion-chip">{{ t('invoices.header.suggestion', { text: suggestion(field.key) ?? '' }) }}</view>
           <!-- 通用输入框：单号、总额、供应商走这里。**日期走不到这一支**——无候选时
                命中上面的 DateFieldInput，有候选时命中下面的 chip，点「修改」把候选置空
                之后又落回 DateFieldInput。所以这里原先那个 `invoice_date ? 'YYYY-MM-DD'`
                的占位字是够不到的死代码（2026-12-15 核实），去掉了。 -->
-          <input v-else v-model="form[field.key]" class="ui-input" :inputmode="field.key === 'invoice_total' ? 'decimal' : 'text'" :aria-label="field.label" placeholder="待填" @blur="save([field.key])" />
-          <view v-if="suggestion(field.key)" class="ai-review"><text>请对照原件核对</text><view class="ai-actions"><button class="accept" :disabled="saving" @click="accept(field.key)">{{ field.key === 'source_name' ? '这个供应商对' : '此数据正确' }}</button><button class="edit" :disabled="saving" @click="edit(field.key)">修改</button></view></view>
+          <input v-else v-model="form[field.key]" class="ui-input" :inputmode="field.key === 'invoice_total' ? 'decimal' : 'text'" :aria-label="t(field.labelKey)" :placeholder="t('invoices.header.placeholder')" @blur="save([field.key])" />
+          <view v-if="suggestion(field.key)" class="ai-review"><text>{{ t('invoices.header.checkAgainstOriginal') }}</text><view class="ai-actions"><button class="accept" :disabled="saving" @click="accept(field.key)">{{ field.key === 'source_name' ? t('invoices.header.acceptSource') : t('invoices.header.accept') }}</button><button class="edit" :disabled="saving" @click="edit(field.key)">{{ t('invoices.header.edit') }}</button></view></view>
           <!-- 已经确认过的来源：同一对按钮，没有「待核对」那个假标签（第 17 节 ⑤）。 -->
           <view v-else-if="field.key === 'source_name' && sourceReview" class="ai-review">
-            <text>{{ sourceMismatch ? `纸面读出：${sourceMismatch}` : '请对照原件核对供应商' }}</text>
+            <text>{{ sourceMismatch ? t('invoices.header.sourceFromPaper', { text: sourceMismatch }) : t('invoices.header.checkSource') }}</text>
             <view class="ai-actions">
-              <button class="accept" :disabled="saving" @click="confirmSource">这个供应商对</button>
-              <button class="edit" :disabled="saving" @click="edit('source_name')">修改</button>
+              <button class="accept" :disabled="saving" @click="confirmSource">{{ t('invoices.header.acceptSource') }}</button>
+              <button class="edit" :disabled="saving" @click="edit('source_name')">{{ t('invoices.header.edit') }}</button>
             </view>
           </view>
           <text v-if="fieldError[field.key]" class="field-error" role="alert">{{ fieldError[field.key] }}</text>
         </template>
-        <text v-else>{{ form[field.key] || '待填' }}</text>
+        <text v-else>{{ form[field.key] || t('invoices.header.placeholder') }}</text>
       </view>
     </view>
     <text v-if="errorText" class="field-error" role="alert">{{ errorText }}</text>
-    <view v-if="dirty && canManage" class="form-actions"><button class="ui-button secondary" :disabled="saving" @click="save()">{{ saving ? '保存中…' : '保存单据信息' }}</button><button class="ui-button ghost" :disabled="saving" @click="reset(invoice)">取消修改</button></view>
+    <view v-if="dirty && canManage" class="form-actions"><button class="ui-button secondary" :disabled="saving" @click="save()">{{ saving ? t('invoices.header.saving') : t('invoices.header.save') }}</button><button class="ui-button ghost" :disabled="saving" @click="reset(invoice)">{{ t('invoices.header.discard') }}</button></view>
   </view>
 </template>
 

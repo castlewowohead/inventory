@@ -17,6 +17,7 @@ import {
   type ExtractionJob, type InvoiceFile
 } from '../../shared/api'
 import { formatClock } from '../../shared/format'
+import { t, type DictKey } from '../../shared/i18n'
 
 const props = defineProps<{
   invoiceId: number
@@ -57,8 +58,9 @@ let pollingSince = 0
 let requestSequence = 0
 let mounted = true
 
-const statusLabel: Record<ExtractionJob['status'], string> = {
-  queued: '排队中', running: '识别中', succeeded: '已完成', failed: '失败'
+const statusLabel: Record<ExtractionJob['status'], DictKey> = {
+  queued: 'invoices.extraction.statusQueued', running: 'invoices.extraction.statusRunning',
+  succeeded: 'invoices.extraction.statusSucceeded', failed: 'invoices.extraction.statusFailed',
 }
 const recognizableFiles = computed(() => props.files.filter((file) => {
   const dot = file.original_name.lastIndexOf('.')
@@ -124,7 +126,9 @@ watch(activity, (kind) => emit('activity', kind), { immediate: true })
 
 function fileName(job: ExtractionJob): string {
   const match = props.files.find((file) => file.id === job.invoice_file_id)
-  return match ? `第 ${match.page_order} 页 · ${match.original_name}` : '原件已不在这张单据上'
+  return match
+    ? t('invoices.extraction.fileName', { n: match.page_order, name: match.original_name })
+    : t('invoices.extraction.fileGone')
 }
 
 function stopPolling() {
@@ -221,55 +225,55 @@ defineExpose({ refresh: () => load(false) })
 <template>
   <view v-if="!hidden" class="ui-card section">
     <view class="section-heading">
-      <text class="section-title">识别进度</text>
-      <text v-if="isFake" class="demo-tag">演示识别结果</text>
+      <text class="section-title">{{ t('invoices.extraction.title') }}</text>
+      <text v-if="isFake" class="demo-tag">{{ t('invoices.extraction.demoTag') }}</text>
     </view>
 
-    <view v-if="state === 'loading'" class="muted" role="status" aria-live="polite">正在查看识别进度…</view>
+    <view v-if="state === 'loading'" class="muted" role="status" aria-live="polite">{{ t('invoices.extraction.loading') }}</view>
     <template v-else-if="state === 'error'">
-      <text class="field-error" role="alert">暂时无法查看识别进度：{{ failure }}</text>
-      <button class="ui-button secondary" @click="load(false)">重试读取</button>
+      <text class="field-error" role="alert">{{ t('invoices.extraction.failed', { message: failure }) }}</text>
+      <button class="ui-button secondary" @click="load(false)">{{ t('invoices.extraction.retryRead') }}</button>
     </template>
     <template v-else>
       <text v-if="jobs.length === 0" class="muted">
-        {{ readOnly ? '单据已完成，可回看原件与已入库行。' : recognizableFiles.length ? '可以开始识别，也可以对着原件手工录入。' : '请先上传可识别的单据文件。' }}
+        {{ readOnly ? t('invoices.extraction.readOnly') : recognizableFiles.length ? t('invoices.extraction.canStart') : t('invoices.extraction.needFiles') }}
       </text>
 
       <view v-for="job in visibleJobs" :key="job.id" class="job" :class="job.status">
         <view class="job-head">
-          <text class="job-status">{{ statusLabel[job.status] }}</text>
-          <text v-if="job.provider === 'fake'" class="demo-tag">演示识别结果</text>
+          <text class="job-status">{{ t(statusLabel[job.status]) }}</text>
+          <text v-if="job.provider === 'fake'" class="demo-tag">{{ t('invoices.extraction.demoTag') }}</text>
           <text class="muted">{{ fileName(job) }}</text>
         </view>
         <text v-if="job.status === 'succeeded'" class="muted">
-          产出 {{ job.lines_created }} 条待核对行{{ job.pages_total ? ` · 处理 ${job.pages_done}/${job.pages_total} 页` : '' }}
+          {{ t('invoices.extraction.succeeded', { n: job.lines_created, pages: job.pages_total ? t('invoices.extraction.succeededPages', { done: job.pages_done, total: job.pages_total }) : '' }) }}
         </text>
         <text v-else-if="job.status === 'failed'" class="field-error">
-          识别没有完成。请重试；如果仍然失败，可以对着原件手工录入。
+          {{ t('invoices.extraction.jobFailed') }}
         </text>
         <text v-else class="muted">
-          正在识别。可以先离开，稍后再回来查看。
+          {{ t('invoices.extraction.running') }}
         </text>
         <view v-if="job.id === latestJob?.id && alerts.length" class="alerts" role="status">
-          <text class="alert-lead">识别没有把单据上的行全部收进来。请对着原件核对，缺的行用「加一行」补上。</text>
+          <text class="alert-lead">{{ t('invoices.extraction.droppedLines') }}</text>
         </view>
         <view v-if="showDiagnostics" class="diagnostics">
-          <text>第 {{ job.attempt }} 次识别</text>
-          <text>开始：{{ formatClock(job.started_at) || '尚未开始' }} · 结束：{{ formatClock(job.finished_at) || '尚未结束' }}</text>
-          <text v-if="job.warnings.length" class="warning">识别结果可能不完整，请对照原件核对每一行。</text>
+          <text>{{ t('invoices.extraction.attempt', { n: job.attempt }) }}</text>
+          <text>{{ t('invoices.extraction.clock', { start: formatClock(job.started_at) || t('invoices.extraction.notStarted'), end: formatClock(job.finished_at) || t('invoices.extraction.notFinished') }) }}</text>
+          <text v-if="job.warnings.length" class="warning">{{ t('invoices.extraction.warned') }}</text>
         </view>
       </view>
 
       <text v-if="pollingGaveUp" class="history-note">
-        已经查询了 6 分钟，任务还没结束。页面停止自动查询了，请点「刷新状态」再看一次。
+        {{ t('invoices.extraction.gaveUp') }}
       </text>
       <text v-if="startError" class="field-error" role="alert">{{ startError }}</text>
 
       <view class="actions">
-        <button v-if="canStart" class="ui-button" @click="start">{{ starting ? '启动中…' : '开始识别' }}</button>
-        <button v-if="jobs.length > 0" class="ui-button secondary" @click="load(true)">刷新状态</button>
+        <button v-if="canStart" class="ui-button" @click="start">{{ starting ? t('invoices.extraction.starting') : t('invoices.extraction.start') }}</button>
+        <button v-if="jobs.length > 0" class="ui-button secondary" @click="load(true)">{{ t('invoices.extraction.refresh') }}</button>
         <button v-if="jobs.length > 0" class="ui-button ghost" :aria-pressed="showDiagnostics" @click="showDiagnostics = !showDiagnostics">
-          {{ showDiagnostics ? '收起识别记录' : '识别记录' }}
+          {{ showDiagnostics ? t('invoices.extraction.diagnosticsOpen') : t('invoices.extraction.diagnosticsClosed') }}
         </button>
       </view>
     </template>

@@ -2,6 +2,7 @@
 import { onMounted, onUnmounted, ref } from 'vue'
 import { errorMessage, getFoodItems, getFoodItemSuggestions } from '../../shared/api'
 import type { CategoryRef, FoodItem, FoodItemSuggestion, FoodItemSuggestions } from '../../shared/api'
+import { displayName, locale, t } from '../../shared/i18n'
 
 const props = withDefaults(defineProps<{ initialQuery?: string; mode?: 'library' | 'suggest' }>(), { initialQuery: '', mode: 'library' })
 const emit = defineEmits<{ select: [id: number, item: FoodItem]; close: [] }>()
@@ -18,7 +19,9 @@ let generation = 0
 let disposed = false
 let timer: ReturnType<typeof setTimeout> | null = null
 
+/** 分类名：英文模式印 `name`，缺英文名才回退中文名（「已定的决定」第 4 条）。 */
 function categoryDisplay(category: CategoryRef) {
+  if (locale.value === 'en') return displayName(category)
   return category.name_zh ? `${category.name_zh} / ${category.name}` : category.name
 }
 
@@ -61,13 +64,13 @@ async function reload() {
 
 function reasonLabel(item: FoodItemSuggestion): string {
   switch (item.match_reason) {
-    case 'exact': return '精确匹配'
-    case 'prefix': return '开头匹配'
-    case 'contains': return '名称包含'
-    case 'fuzzy': return '模糊匹配'
-    case 'merged_from': return '旧名称已合并'
-    case 'recent': return '最近采购'
-    case 'frequent': return '常用采购'
+    case 'exact': return t('ingredients.picker.reasonExact')
+    case 'prefix': return t('ingredients.picker.reasonPrefix')
+    case 'contains': return t('ingredients.picker.reasonContains')
+    case 'fuzzy': return t('ingredients.picker.reasonFuzzy')
+    case 'merged_from': return t('ingredients.picker.reasonMerged')
+    case 'recent': return t('ingredients.picker.reasonRecent')
+    case 'frequent': return t('ingredients.picker.reasonFrequent')
   }
 }
 
@@ -117,29 +120,29 @@ onUnmounted(() => {
 
 <template>
   <view class="picker-body">
-    <view class="picker-head"><text class="picker-title">{{ mode === 'suggest' ? '食材建议' : '选择食材' }}</text><button class="text-button" @click="emit('close')">关闭</button></view>
-    <text class="picker-note">找到后请点击「选择」。列表不会自动决定食材。</text>
-    <input class="ui-input" :value="query" :aria-label="mode === 'suggest' ? '查找食材建议' : '选择器搜索食材'" :placeholder="mode === 'suggest' ? '输入名称查模糊候选；清空看最近与常用' : '搜索英文名、中文名或规格'" @input="onInput" />
-    <view v-if="state === 'loading'" class="picker-state" role="status">正在查找食材…</view>
-    <view v-else-if="state === 'error'" class="picker-state error" role="alert">{{ errorText }}<button class="ui-button secondary" @click="reload">重试</button></view>
+    <view class="picker-head"><text class="picker-title">{{ mode === 'suggest' ? t('ingredients.picker.titleSuggest') : t('ingredients.picker.titleLibrary') }}</text><button class="text-button" @click="emit('close')">{{ t('ingredients.picker.close') }}</button></view>
+    <text class="picker-note">{{ t('ingredients.picker.note') }}</text>
+    <input class="ui-input" :value="query" :aria-label="mode === 'suggest' ? t('ingredients.picker.searchAriaSuggest') : t('ingredients.picker.searchAriaLibrary')" :placeholder="mode === 'suggest' ? t('ingredients.picker.searchPlaceholderSuggest') : t('ingredients.picker.searchPlaceholderLibrary')" @input="onInput" />
+    <view v-if="state === 'loading'" class="picker-state" role="status">{{ t('ingredients.picker.loading') }}</view>
+    <view v-else-if="state === 'error'" class="picker-state error" role="alert">{{ errorText }}<button class="ui-button secondary" @click="reload">{{ t('ingredients.picker.retry') }}</button></view>
     <template v-else-if="mode === 'suggest' && suggestions">
       <view class="picker-results" role="status" aria-live="polite">
         <view v-for="group in (appliedQuery.trim()
-          ? [{ title: '名称匹配', items: suggestions.matches }]
-          : [{ title: '最近', items: suggestions.recent }, { title: '常用', items: suggestions.frequent }])"
+          ? [{ title: t('ingredients.picker.groupMatches'), items: suggestions.matches }]
+          : [{ title: t('ingredients.picker.groupRecent'), items: suggestions.recent }, { title: t('ingredients.picker.groupFrequent'), items: suggestions.frequent }])"
           :key="group.title" class="suggest-group">
           <text class="suggest-title">{{ group.title }}</text>
-          <text v-if="!group.items.length" class="picker-note">{{ appliedQuery.trim() ? '没有匹配的食材，可改用别的名称或新建。' : '暂无记录。' }}</text>
+          <text v-if="!group.items.length" class="picker-note">{{ appliedQuery.trim() ? t('ingredients.picker.noMatch') : t('ingredients.picker.noRecords') }}</text>
           <view v-for="item in group.items" :key="`${group.title}-${item.food_item.id}`" class="picker-row">
             <view class="picker-info">
-              <text class="picker-name">{{ item.food_item.name }}</text>
+              <text class="picker-name">{{ displayName(item.food_item) }}</text>
               <text v-if="item.food_item.name_zh" class="muted">{{ item.food_item.name_zh }}</text>
               <text class="muted">{{ categoryDisplay(item.food_item.category) }} · {{ item.food_item.base_unit }}</text>
               <text class="muted">{{ reasonLabel(item) }}</text>
-              <text v-if="item.match_reason === 'merged_from'" class="merged-note">「{{ item.merged_from }}」这个旧叫法已经合并到「{{ item.food_item.name }}」。</text>
-              <text class="muted">历史采购 {{ item.purchase_count ?? '—' }} 次 · 最近采购 {{ item.last_purchase_date ?? '—' }}</text>
+              <text v-if="item.match_reason === 'merged_from'" class="merged-note">{{ t('ingredients.picker.mergedNote', { old: item.merged_from ?? '', name: displayName(item.food_item) }) }}</text>
+              <text class="muted">{{ t('ingredients.picker.history', { n: item.purchase_count ?? '—', date: item.last_purchase_date ?? '—' }) }}</text>
             </view>
-            <button class="ui-button secondary" :aria-label="`选择 ${item.food_item.name}`" @click="emit('select', item.food_item.id, item.food_item)">选择</button>
+            <button class="ui-button secondary" :aria-label="t('ingredients.picker.selectAria', { name: displayName(item.food_item) })" @click="emit('select', item.food_item.id, item.food_item)">{{ t('ingredients.picker.select') }}</button>
           </view>
         </view>
       </view>
@@ -147,14 +150,14 @@ onUnmounted(() => {
         <text v-for="(note, index) in suggestions.notes" :key="index">{{ note }}</text>
       </view>
     </template>
-    <view v-else-if="items.length === 0" class="picker-state" role="status">没有符合条件的食材。</view>
+    <view v-else-if="items.length === 0" class="picker-state" role="status">{{ t('ingredients.picker.empty') }}</view>
     <view v-else class="picker-results">
       <view v-for="item in items" :key="item.id" class="picker-row">
-        <view class="picker-info"><text class="picker-name">{{ item.name }}</text><text v-if="item.name_zh" class="muted">{{ item.name_zh }}</text><text class="muted">{{ categoryDisplay(item.category) }} · {{ item.base_unit }}</text></view>
-        <button class="ui-button secondary" :aria-label="`选择 ${item.name}`" @click="emit('select', item.id, item)">选择</button>
+        <view class="picker-info"><text class="picker-name">{{ displayName(item) }}</text><text v-if="item.name_zh" class="muted">{{ item.name_zh }}</text><text class="muted">{{ categoryDisplay(item.category) }} · {{ item.base_unit }}</text></view>
+        <button class="ui-button secondary" :aria-label="t('ingredients.picker.selectAria', { name: displayName(item) })" @click="emit('select', item.id, item)">{{ t('ingredients.picker.select') }}</button>
       </view>
-      <button v-if="nextOffset < total" class="ui-button secondary more" :disabled="loadingMore" @click="loadMore">{{ loadingMore ? '正在加载…' : '加载更多' }}</button>
-      <text v-if="errorText" class="error" role="alert">{{ errorText }}；可重试加载更多。</text>
+      <button v-if="nextOffset < total" class="ui-button secondary more" :disabled="loadingMore" @click="loadMore">{{ loadingMore ? t('ingredients.picker.loadingMore') : t('ingredients.picker.loadMore') }}</button>
+      <text v-if="errorText" class="error" role="alert">{{ t('ingredients.picker.moreFailed', { message: errorText }) }}</text>
     </view>
   </view>
 </template>

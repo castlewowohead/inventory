@@ -14,6 +14,7 @@
  */
 import { computed, ref, watch } from 'vue'
 import type { Invoice, InvoiceLine } from '../../shared/api'
+import { t, type DictKey } from '../../shared/i18n'
 
 const props = defineProps<{
   invoice: Invoice
@@ -29,15 +30,17 @@ watch(() => props.invoice.reconciliation.skipped_count, (next, previous) => {
   if (next > previous) showRemoved.value = false
 })
 
-const statusLabel: Record<InvoiceLine['status'], string> = {
-  pending: '待核对', confirmed: '已入库', skipped: '已跳过'
+const statusLabel: Record<InvoiceLine['status'], DictKey> = {
+  pending: 'invoices.lineTable.statusPending',
+  confirmed: 'invoices.lineTable.statusConfirmed',
+  skipped: 'invoices.lineTable.statusSkipped',
 }
 
 /** 一个格子：显示什么、是不是还空着。 */
 interface Cell { text: string; empty: boolean }
 
 function cell(value: string | null): Cell {
-  if (value === null || value === '') return { text: '待填', empty: true }
+  if (value === null || value === '') return { text: t('invoices.lineTable.cellBlank'), empty: true }
   return { text: value, empty: false }
 }
 
@@ -53,7 +56,7 @@ interface Row {
 
 const rows = computed<Row[]>(() => props.invoice.lines.filter((line) => showRemoved.value || line.status !== 'skipped').map((line) => ({
   line,
-  description: line.description ? cell(line.description) : { text: '未填写商品名称', empty: true },
+  description: line.description ? cell(line.description) : { text: t('invoices.lineTable.noDescription'), empty: true },
   quantity: cell(line.quantity),
   unit: cell(line.purchase_unit),
   unitPrice: cell(line.unit_price),
@@ -82,31 +85,31 @@ const handwritten = computed(() => props.invoice.recognition.raw_document_fields
 function automaticReason(line: InvoiceLine): string {
   if (line.food_item?.id !== line.food_item_match?.food_item_id) return ''
   switch (line.food_item_match?.reason) {
-    case 'description_exact': return '历史描述自动选中'
-    case 'keyword_exact': return '商品名自动认出'
-    case 'keyword_created': return '系统新建并选中'
+    case 'description_exact': return t('invoices.lineTable.reasonDescription')
+    case 'keyword_exact': return t('invoices.lineTable.reasonKeyword')
+    case 'keyword_created': return t('invoices.lineTable.reasonCreated')
     default: return ''
   }
 }
 </script>
 
 <template>
-  <view class="ui-card section" role="region" aria-label="识别结果">
+  <view class="ui-card section" role="region" :aria-label="t('invoices.lineTable.region')">
     <view class="section-heading">
-      <text class="section-title" role="heading" aria-level="2">识别结果</text>
+      <text class="section-title" role="heading" aria-level="2">{{ t('invoices.lineTable.title') }}</text>
       <view class="heading-actions">
         <button v-if="canManage" class="ui-button secondary" :disabled="addingLine" @click="emit('addLine')">
-          {{ addingLine ? '正在加…' : '加一行' }}
+          {{ addingLine ? t('invoices.lineTable.adding') : t('invoices.lineTable.addLine') }}
         </button>
       </view>
     </view>
 
     <view class="counts-row">
       <text class="counts" role="status" aria-live="polite">
-        共 {{ counts.line_count }} 行 · 还要看 {{ needsAttentionCount }} 行 · 已入库 {{ counts.confirmed_count }} 行
+        {{ t('invoices.lineTable.counts', { total: counts.line_count, attention: needsAttentionCount, confirmed: counts.confirmed_count }) }}
       </text>
       <button v-if="counts.skipped_count" class="removed-toggle" :aria-expanded="showRemoved" @click="showRemoved = !showRemoved">
-        {{ showRemoved ? '收起已跳过的行' : `查看已跳过的 ${counts.skipped_count} 行` }}
+        {{ showRemoved ? t('invoices.lineTable.hideSkipped') : t('invoices.lineTable.showSkipped', { n: counts.skipped_count }) }}
       </button>
     </view>
 
@@ -122,7 +125,7 @@ function automaticReason(line: InvoiceLine): string {
           <view class="line-top">
             <text class="no">{{ entry.row.line.line_no }}</text>
             <text class="desc" :class="{ empty: entry.row.description.empty }">{{ entry.row.description.text }}</text>
-            <text class="state">{{ statusLabel[entry.row.line.status] }}</text>
+            <text class="state">{{ t(statusLabel[entry.row.line.status]) }}</text>
             <text class="chevron" aria-hidden="true">{{ selectedLineId === entry.row.line.id ? '▲' : '▼' }}</text>
           </view>
           <view
@@ -138,26 +141,26 @@ function automaticReason(line: InvoiceLine): string {
             </template>
             <!-- 只剩「调整项」这一个标记：它说的是**这一行不是进货行**（运费、折让），
                  不是食材。行上原来还写「食材 X」，U13 之后这一页不该出现食材，删掉了。 -->
-            <text v-if="entry.row.line.line_kind === 'adjustment'" class="food">{{ entry.row.showCalculation ? '· ' : '' }}调整项</text>
+            <text v-if="entry.row.line.line_kind === 'adjustment'" class="food">{{ entry.row.showCalculation ? '· ' : '' }}{{ t('invoices.lineTable.adjustment') }}</text>
             <!-- ⚠️ 算术对不上要在**合着的那一行上**就看得见（2026-12-07）：
                  入库是整张单据最后那一下，没人会为了找问题把每一行都展开一遍。 -->
             <text v-if="entry.row.line.status === 'pending' && entry.row.line.amount_check?.status === 'mismatch'"
-              class="review-badge">数字对不上</text>
+              class="review-badge">{{ t('invoices.lineTable.amountMismatch') }}</text>
             <text v-if="automaticReason(entry.row.line)" class="source-badge">{{ automaticReason(entry.row.line) }}</text>
-            <text v-if="entry.row.line.food_item?.needs_review" class="review-badge">待确认</text>
-            <text v-if="!entry.row.line.food_item && entry.row.line.food_item_match?.reason === 'needs_base_unit'" class="source-badge">请核对采购单位</text>
-            <text v-if="!entry.row.line.food_item && handwritten" class="source-badge">手写件食材待确认</text>
+            <text v-if="entry.row.line.food_item?.needs_review" class="review-badge">{{ t('invoices.lineTable.needsReview') }}</text>
+            <text v-if="!entry.row.line.food_item && entry.row.line.food_item_match?.reason === 'needs_base_unit'" class="source-badge">{{ t('invoices.lineTable.needsUnit') }}</text>
+            <text v-if="!entry.row.line.food_item && handwritten" class="source-badge">{{ t('invoices.lineTable.handwritten') }}</text>
           </view>
         </button>
         <view v-if="selectedLineId === entry.row.line.id" class="line-body">
           <slot name="editor" :line="entry.row.line" />
-          <button class="collapse" @click="emit('select', entry.row.line)">收起第 {{ entry.row.line.line_no }} 行</button>
+          <button class="collapse" @click="emit('select', entry.row.line)">{{ t('invoices.lineTable.collapse', { n: entry.row.line.line_no }) }}</button>
         </view>
       </view>
       </template>
 
     </template>
-    <text v-else class="muted">当前没有需要核对的行。可以点「加一行」继续录入。</text>
+    <text v-else class="muted">{{ t('invoices.lineTable.empty') }}</text>
   </view>
 </template>
 

@@ -18,21 +18,22 @@
  */
 import type { CropField, InvoiceLine } from '../../shared/api'
 import { plainAmount } from './lineDraft'
+import type { DictKey } from '../../shared/i18n'
 
 /** The five cells the crop endpoint knows, in the order the form shows them. */
 export const EVIDENCE_FIELDS = [
-  { crop: 'item_description', label: '商品名称', sheet: 'description' },
-  { crop: 'quantity', label: '数量', sheet: 'quantity' },
-  { crop: 'unit', label: '采购单位', sheet: 'purchase_unit' },
-  { crop: 'unit_price', label: '单价', sheet: 'unit_price' },
-  { crop: 'line_amount', label: '金额', sheet: 'line_amount' }
-] as const satisfies readonly { crop: CropField; label: string; sheet: string }[]
+  { crop: 'item_description', labelKey: 'invoices.evidence.cellDescription', sheet: 'description' },
+  { crop: 'quantity', labelKey: 'invoices.evidence.cellQuantity', sheet: 'quantity' },
+  { crop: 'unit', labelKey: 'invoices.evidence.cellUnit', sheet: 'purchase_unit' },
+  { crop: 'unit_price', labelKey: 'invoices.evidence.cellUnitPrice', sheet: 'unit_price' },
+  { crop: 'line_amount', labelKey: 'invoices.evidence.cellAmount', sheet: 'line_amount' }
+] as const satisfies readonly { crop: CropField; labelKey: DictKey; sheet: string }[]
 
 export type BoxSource = 'grid' | 'grid_row' | 'vendor'
 
 export interface FieldEvidence {
   field: CropField
-  label: string
+  labelKey: DictKey
   /** `recognized` / `unreadable` / `missing`, or null when nothing was recorded. */
   status: string | null
   rawText: string | null
@@ -153,7 +154,7 @@ export function readLineEvidence(line: InvoiceLine): LineEvidenceView {
     const sheetRow = asInteger(raw.row)
     return {
       field: entry.crop,
-      label: entry.label,
+      labelKey: entry.labelKey,
       status: asText(payload.status),
       rawText: typeof payload.raw_text === 'string' ? payload.raw_text : null,
       confidence: asNumber(payload.confidence),
@@ -228,28 +229,28 @@ function cleanProductName(value: string): string | null {
   return clean || null
 }
 
-export const FIELD_STATUS_LABEL: Record<string, string> = {
-  recognized: '识别出内容',
-  unreadable: '这一格认不出',
-  missing: '单据上没有这一格',
-  invalid: '这一格读不出来'
+export const FIELD_STATUS_LABEL: Record<string, DictKey> = {
+  recognized: 'invoices.evidence.statusRecognized',
+  unreadable: 'invoices.evidence.statusUnreadable',
+  missing: 'invoices.evidence.statusMissing',
+  invalid: 'invoices.evidence.statusInvalid'
 }
 
 /** The five invoice-header cells (backend `src/contracts.py` DOCUMENT_FIELDS). */
 const DOCUMENT_FIELDS = [
-  { key: 'supplier', label: '供应商' },
-  { key: 'supplier_english', label: '纸面英文商家名' },
-  { key: 'supplier_chinese', label: '纸面中文商家名' },
-  { key: 'supplier_evidence', label: '纸面上的商家线索' },
-  { key: 'invoice_date', label: '日期' },
-  { key: 'invoice_number', label: '单号' },
-  { key: 'invoice_total', label: '总额' },
-  { key: 'currency', label: '币种' }
-] as const
+  { key: 'supplier', labelKey: 'invoices.evidence.docSupplier' },
+  { key: 'supplier_english', labelKey: 'invoices.evidence.docSupplierEnglish' },
+  { key: 'supplier_chinese', labelKey: 'invoices.evidence.docSupplierChinese' },
+  { key: 'supplier_evidence', labelKey: 'invoices.evidence.docSupplierEvidence' },
+  { key: 'invoice_date', labelKey: 'invoices.evidence.docDate' },
+  { key: 'invoice_number', labelKey: 'invoices.evidence.docNumber' },
+  { key: 'invoice_total', labelKey: 'invoices.evidence.docTotal' },
+  { key: 'currency', labelKey: 'invoices.evidence.docCurrency' }
+] as const satisfies readonly { key: string; labelKey: DictKey }[]
 
 export interface DocumentFieldEvidence {
   key: string
-  label: string
+  labelKey: DictKey
   status: string | null
   rawText: string | null
   page: number | null
@@ -284,7 +285,7 @@ export function readDocumentEvidence(raw: unknown): DocumentEvidenceView | null 
       const found = asRecord(fields[entry.key])
       return {
         key: entry.key,
-        label: entry.label,
+        labelKey: entry.labelKey,
         status: asText(found.status),
         rawText: typeof found.raw_text === 'string' ? found.raw_text : null,
         page: asInteger(found.page),

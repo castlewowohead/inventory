@@ -6,6 +6,7 @@ import {
 } from '../../shared/api'
 import UnitPicker from './UnitPicker.vue'
 import { canBeBaseUnit, isPackageUnit, loadUnitCatalog, resetUnitCatalog, unitLabel, unitsInterchangeable } from './unitCatalog'
+import { locale, t } from '../../shared/i18n'
 
 const props = defineProps<{
   purchaseUnit: string | null
@@ -32,13 +33,15 @@ const chosen = ref<PackDecision | null>(null)
 const chosenText = ref('')
 const editing = ref(false)
 const preview = ref<PackChainPreview | null>(null)
+/** 预览里的 `reason` 是不是 `errorMessage()` 来的（那一支已经是当前语言，别再翻）。 */
+const previewFromError = ref(false)
 let requestSerial = 0
 let previewSerial = 0
 
 const packaging = computed(() => context.value?.is_packaging ?? false)
 const maxLevels = computed(() => context.value?.max_levels ?? 4)
 function label(token: string | null | undefined): string {
-  return unitLabel(catalog.value, token) || '所选单位'
+  return unitLabel(catalog.value, token) || t('ingredients.pack.someUnit')
 }
 const purchaseLabel = computed(() => {
   const raw = props.purchaseUnit?.trim()
@@ -160,14 +163,54 @@ async function refreshPreview() {
   if (!unit || !base || !filledLevels.value.length) { preview.value = null; return }
   try {
     const next = await previewPackChain({ purchase_unit: unit, base_unit: base, levels: filledLevels.value })
-    if (serial === previewSerial) preview.value = next
+    if (serial === previewSerial) { preview.value = next; previewFromError.value = false }
   } catch (cause) {
     if (serial === previewSerial) {
+      previewFromError.value = true
       preview.value = { ok: false, text: null, pack_size: null, pack_unit: null,
         reason: errorMessage(cause), needs_more_levels: false, max_levels: maxLevels.value }
     }
   }
 }
+
+/**
+ * 服务端折出来的那句话（`1 箱 = 24 瓶 × 355 毫升/瓶 = 8520 毫升`）。
+ *
+ * ⚠️ 服务端的 `text` 是**拼好的中文**（`describe_pack_chain`），英文模式下不能用。
+ * 这里按同样的形状重拼：每一级的数字是人自己填进去的，乘积 `pack_size` 取服务端算的
+ * 那个值——**前端一次乘除都不做**（`lineDraft.ts` 的契约）。
+ */
+const previewText = computed(() => {
+  const shown = preview.value
+  if (!shown?.ok || !shown.text) return ''
+  const chain = filledLevels.value
+  if (locale.value !== 'en' || !chain.length) return shown.text
+  const head = `${chain[0].pack_size} ${label(chain[0].pack_unit)}`
+  const middle = chain.slice(1)
+    .map((level, i) => ` × ${level.pack_size} ${label(level.pack_unit)}/${label(chain[i].pack_unit)}`)
+    .join('')
+  const tail = chain.length > 1 ? ` = ${shown.pack_size} ${label(shown.pack_unit)}` : ''
+  return t('ingredients.pack.chainText', { unit: purchaseLabel.value, text: head + middle + tail })
+})
+
+/**
+ * 「还差一级」那句话。
+ *
+ * ⚠️ 服务端的 `reason` 也是中文，而且**不带 code**——预览接口只回 `reason` 和
+ * `needs_more_levels`，`details` 没出来。界面自己的两道闸（`excludeAt()` 排掉链子上游的
+ * token、`canAddLevel` 只在包装单位后面放行）把「循环定义」和「这一级多余」挡在外面，
+ * 所以这个接口在界面上**走得到的只有两种**：差一级、换不过来。按 `needs_more_levels` 分。
+ */
+const previewReason = computed(() => {
+  const shown = preview.value
+  if (!shown || shown.ok || !shown.reason) return ''
+  const last = filledLevels.value[filledLevels.value.length - 1]?.pack_unit
+  if (locale.value !== 'en' || previewFromError.value || !last || !previewBaseUnit.value) {
+    return shown.reason
+  }
+  return t(shown.needs_more_levels ? 'ingredients.pack.needsMoreLevels' : 'ingredients.pack.incompatible',
+    { from: label(last), to: label(previewBaseUnit.value) })
+})
 
 function setLevelUnit(index: number, unit: string) {
   levels.value[index].unit = unit
@@ -203,23 +246,23 @@ function confirm() {
   if (!context.value?.purchase_unit) return
   for (const [index, level] of levels.value.entries()) {
     if (!/^\d+(?:\.\d{1,4})?$/.test(level.size.trim()) || Number(level.size) <= 0) {
-      error.value = `第 ${index + 1} 行要填一个大于 0 的数字，最多四位小数。`
+      error.value = t('ingredients.pack.badNumber', { n: index + 1 })
       return
     }
     if (!level.unit) {
-      error.value = `第 ${index + 1} 行还没挑单位：一${label(outerOf(index))}里装的是什么。`
+      error.value = t('ingredients.pack.noUnitAt', { n: index + 1, unit: label(outerOf(index)) })
       return
     }
   }
   if (!preview.value?.ok) {
-    error.value = preview.value?.reason || '这条包装链还算不出每单位多少钱，请检查上面几行。'
+    error.value = previewReason.value || t('ingredients.pack.cannotCollapse')
     return
   }
   select({ mode: 'confirmed', purchase_unit: context.value.purchase_unit,
     levels: filledLevels.value,
     spec_text: evidence.value.trim() || null,
     change_kind: 'product_change', reason: reason.value.trim() || null, remember: true },
-    preview.value.text || '')
+    previewText.value)
 }
 
 function unknown() { select({ mode: 'unknown', purchase_unit: context.value?.purchase_unit || props.purchaseUnit || '' }) }
@@ -247,35 +290,35 @@ function retryUnits() { resetUnitCatalog(); void load() }
   -->
   <view class="pack-spec">
     <!-- 标题跟着分支走：成箱成包的货问「一箱里有多少」，不是的就只说价格按什么算。 -->
-    <text class="pack-title">{{ !context || packaging ? (purchaseUnit?.trim() ? `一${purchaseLabel}里有多少？` : '一箱、一包里有多少？') : '价格按什么单位算' }}</text>
-    <text v-if="!ready || !purchaseUnit?.trim()" class="pack-muted">先把采购单位选好（箱、包、瓶……），再来说一箱里装多少。</text>
-    <text v-else-if="!foodItemId && !baseUnit" class="pack-muted">先给这个食材定下价格按什么单位算，再来说一{{ purchaseLabel }}里装多少。</text>
-    <text v-else-if="loading" class="pack-muted">正在读以前记过的规格…</text>
-    <view v-else-if="failure" class="pack-error" role="alert">{{ failure }} <button class="pack-link" @click="load">重试</button></view>
+    <text class="pack-title">{{ !context || packaging ? (purchaseUnit?.trim() ? t('ingredients.pack.titleUnit', { unit: purchaseLabel }) : t('ingredients.pack.titleGeneric')) : t('ingredients.pack.titleBaseUnit') }}</text>
+    <text v-if="!ready || !purchaseUnit?.trim()" class="pack-muted">{{ t('ingredients.pack.needPurchaseUnit') }}</text>
+    <text v-else-if="!foodItemId && !baseUnit" class="pack-muted">{{ t('ingredients.pack.needBaseUnit', { unit: purchaseLabel }) }}</text>
+    <text v-else-if="loading" class="pack-muted">{{ t('ingredients.pack.loading') }}</text>
+    <view v-else-if="failure" class="pack-error" role="alert">{{ failure }} <button class="pack-link" @click="load">{{ t('ingredients.pack.retry') }}</button></view>
     <template v-else-if="context">
-      <text v-if="!context.purchase_unit" class="pack-muted">这个采购单位系统认不出来，请核对原件上写的是什么。</text>
-      <text v-else-if="!packaging && samePurchaseAndBase" class="pack-muted">按 {{ purchaseLabel }} 买，价格就按 <strong class="pack-compare-unit">{{ label(context.base_unit) }}</strong> 算——买的和算价的是同一个单位，这里不用再填。要改成按重量比价，先把这个食材的单位改成克或千克。</text>
-      <text v-else-if="!packaging" class="pack-muted">按 {{ purchaseLabel }} 买，价格按 <strong class="pack-compare-unit">{{ label(context.base_unit) }}</strong> 算，这里不用再填。要改成按重量比价，先把这个食材的单位改成克或千克。</text>
+      <text v-if="!context.purchase_unit" class="pack-muted">{{ t('ingredients.pack.unknownUnit') }}</text>
+      <text v-else-if="!packaging && samePurchaseAndBase" class="pack-muted">{{ t('ingredients.pack.sameUnit', { unit: purchaseLabel, base: label(context.base_unit) }) }}</text>
+      <text v-else-if="!packaging" class="pack-muted">{{ t('ingredients.pack.notPackaging', { unit: purchaseLabel, base: label(context.base_unit) }) }}</text>
       <template v-else>
-        <text v-if="legacyPackageBase" class="pack-muted">这条食材以前按 {{ purchaseLabel }} 算价。要能比较涨跌，请在下面填一 {{ purchaseLabel }} 装多少，并选克、磅等能比较的单位。</text>
-        <text v-else class="pack-muted">按 <strong>{{ purchaseLabel }}</strong> 买，每 {{ purchaseLabel }} 多少钱照原样记着。要和别家比价，还得知道一 {{ purchaseLabel }} 里有多少 <strong class="pack-compare-unit">{{ label(context.base_unit) }}</strong>。</text>
-        <text v-if="context.existing" class="pack-muted">以前记过：1 {{ purchaseLabel }} = {{ context.existing.pack_size }} {{ label(context.existing.pack_unit) }}{{ context.existing.source_name ? `（${context.existing.source_name}）` : '' }}。</text>
-        <text v-if="context.candidate" class="pack-muted">原件上写着「{{ context.candidate.spec_text }}」，看着是 1 {{ purchaseLabel }} = {{ context.candidate.pack_size }} {{ label(context.candidate.pack_unit) }}。请你确认一下。</text>
-        <text v-if="chosen?.mode === 'confirmed'" class="pack-success" role="status">这一笔按 {{ chosenText || '刚才填的规格' }} 记。</text>
-        <text v-else-if="chosen?.mode === 'unknown'" class="pack-muted" role="status">这一笔先不填一{{ purchaseLabel }}里有多少。照样能入库，只是暂时算不出{{ legacyPackageBase ? '可比较的单位价格' : `每 ${label(context.base_unit)} 多少钱` }}。</text>
-        <text v-else-if="chosen?.mode === 'existing'" class="pack-success" role="status">这一笔按以前记过的规格记。</text>
-        <text v-else-if="context.existing && !context.needs_confirmation" class="pack-success">这一笔沿用以前记过的规格，不用再确认。</text>
+        <text v-if="legacyPackageBase" class="pack-muted">{{ t('ingredients.pack.legacyBase', { unit: purchaseLabel }) }}</text>
+        <text v-else class="pack-muted">{{ t('ingredients.pack.lede', { unit: purchaseLabel, base: label(context.base_unit) }) }}</text>
+        <text v-if="context.existing" class="pack-muted">{{ t('ingredients.pack.existing', { unit: purchaseLabel, size: context.existing.pack_size, packUnit: label(context.existing.pack_unit), source: context.existing.source_name ? t('ingredients.pack.existingSource', { name: context.existing.source_name }) : '' }) }}</text>
+        <text v-if="context.candidate" class="pack-muted">{{ t('ingredients.pack.candidate', { text: context.candidate.spec_text, unit: purchaseLabel, size: context.candidate.pack_size, packUnit: label(context.candidate.pack_unit) }) }}</text>
+        <text v-if="chosen?.mode === 'confirmed'" class="pack-success" role="status">{{ t('ingredients.pack.chosenConfirmed', { text: chosenText || t('ingredients.pack.chosenFallback') }) }}</text>
+        <text v-else-if="chosen?.mode === 'unknown'" class="pack-muted" role="status">{{ t('ingredients.pack.chosenUnknown', { unit: purchaseLabel, what: legacyPackageBase ? t('ingredients.pack.chosenUnknownLegacy') : t('ingredients.pack.chosenUnknownPerBase', { base: label(context.base_unit) }) }) }}</text>
+        <text v-else-if="chosen?.mode === 'existing'" class="pack-success" role="status">{{ t('ingredients.pack.chosenExisting') }}</text>
+        <text v-else-if="context.existing && !context.needs_confirmation" class="pack-success">{{ t('ingredients.pack.keptExisting') }}</text>
         <template v-if="(context.needs_confirmation && !chosen) || editing">
           <view v-for="(level, index) in levels" :key="index" class="pack-level">
             <view class="pack-row">
-              <text class="pack-lead">1 {{ index === 0 ? purchaseLabel : label(outerOf(index)) }} =</text>
-              <input v-model="level.size" class="ui-input pack-number" :aria-label="`一${index === 0 ? purchaseLabel : label(outerOf(index))}里有多少`"
-                inputmode="decimal" placeholder="例如 24" @blur="refreshPreview" @confirm="refreshPreview" />
-              <text class="pack-chosen-unit">{{ level.unit ? label(level.unit) : '还没挑单位' }}</text>
-              <button v-if="index > 0" class="pack-link pack-drop" @click="dropLevel(index)">去掉这一级</button>
+              <text class="pack-lead">{{ t('ingredients.pack.levelLead', { unit: index === 0 ? purchaseLabel : label(outerOf(index)) }) }}</text>
+              <input v-model="level.size" class="ui-input pack-number" :aria-label="t('ingredients.pack.levelAria', { unit: index === 0 ? purchaseLabel : label(outerOf(index)) })"
+                inputmode="decimal" :placeholder="t('ingredients.pack.levelPlaceholder')" @blur="refreshPreview" @confirm="refreshPreview" />
+              <text class="pack-chosen-unit">{{ level.unit ? label(level.unit) : t('ingredients.pack.levelNoUnit') }}</text>
+              <button v-if="index > 0" class="pack-link pack-drop" @click="dropLevel(index)">{{ t('ingredients.pack.dropLevel') }}</button>
             </view>
             <UnitPicker :model-value="level.unit" :catalog="catalog"
-              :label="`一${index === 0 ? purchaseLabel : label(outerOf(index))}里装的是什么`"
+              :label="t('ingredients.pack.levelPickerLabel', { unit: index === 0 ? purchaseLabel : label(outerOf(index)) })"
               :exclude="excludeAt(index)" :failure="failure || null"
               @update:model-value="value => setLevelUnit(index, value)" @retry="retryUnits" />
           </view>
@@ -283,27 +326,27 @@ function retryUnits() { resetUnitCatalog(); void load() }
             服务端折出来的那句话。⚠️ 填到一半时后端回的是 200 + ok:false + 人话原因，
             不是错误——人正一级一级地填，填到一半当然还换不出来。
           -->
-          <text v-if="preview?.ok" class="pack-success" role="status">{{ preview.text }}</text>
+          <text v-if="preview?.ok" class="pack-success" role="status">{{ previewText }}</text>
           <view v-else-if="preview && preview.reason" class="pack-hint" role="status">
-            {{ preview.reason }}
-            <button v-if="preview.needs_more_levels && canAddLevel" class="pack-link" @click="addLevel">再加一级</button>
+            {{ previewReason }}
+            <button v-if="preview.needs_more_levels && canAddLevel" class="pack-link" @click="addLevel">{{ t('ingredients.pack.addLevel') }}</button>
           </view>
           <button v-if="canAddLevel && !(preview && !preview.ok && preview.needs_more_levels)" class="pack-link" @click="addLevel">
-            再加一级：说一{{ label(filledLevels[filledLevels.length - 1]?.pack_unit) }}里装多少
+            {{ t('ingredients.pack.addLevelLong', { unit: label(filledLevels[filledLevels.length - 1]?.pack_unit) }) }}
           </button>
-          <input v-model="evidence" class="ui-input" aria-label="原件上写的规格" placeholder="原件上写的规格，可不填" />
-          <input v-if="context.change_suspected" v-model="reason" class="ui-input" aria-label="规格变化说明" placeholder="例如供应商换成 500g 包装" />
+          <input v-model="evidence" class="ui-input" :aria-label="t('ingredients.pack.evidenceAria')" :placeholder="t('ingredients.pack.evidencePlaceholder')" />
+          <input v-if="context.change_suspected" v-model="reason" class="ui-input" :aria-label="t('ingredients.pack.reasonAria')" :placeholder="t('ingredients.pack.reasonPlaceholder')" />
           <text v-if="error" class="pack-error" role="alert">{{ error }}</text>
           <view class="pack-actions">
-            <button class="ui-button" @click="confirm">这一笔就按这个记</button>
-            <button v-if="context.existing" class="ui-button secondary" @click="useExisting">还是用以前那个规格</button>
+            <button class="ui-button" @click="confirm">{{ t('ingredients.pack.confirm') }}</button>
+            <button v-if="context.existing" class="ui-button secondary" @click="useExisting">{{ t('ingredients.pack.useExisting') }}</button>
             <!-- ⚠️「不知道，稍后补」一个字不改：`FoodItemIntakePage` 的两句拦截提示
                  («请确认包装规格，或选择「不知道，稍后补」») 引的就是这个按钮名。 -->
-            <button class="ui-button secondary" @click="unknown">不知道，稍后补</button>
+            <button class="ui-button secondary" @click="unknown">{{ t('ingredients.pack.unknown') }}</button>
           </view>
         </template>
-        <button v-else-if="context.existing" class="pack-link" @click="editing = true">这一次的包装不一样？改一下</button>
-        <button v-if="chosen && !editing" class="pack-link" @click="editing = true">改一下刚才填的</button>
+        <button v-else-if="context.existing" class="pack-link" @click="editing = true">{{ t('ingredients.pack.editExisting') }}</button>
+        <button v-if="chosen && !editing" class="pack-link" @click="editing = true">{{ t('ingredients.pack.editChosen') }}</button>
       </template>
     </template>
   </view>
@@ -323,7 +366,7 @@ function retryUnits() { resetUnitCatalog(); void load() }
 .pack-level { display: flex; flex-direction: column; gap: 8px; padding: 10px; border: 1px solid #dbe6dd; border-radius: 8px; background: #fff; }
 .pack-row, .pack-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .pack-lead { font-size: 16px; font-weight: 650; }
-.pack-number { width: 120px; }
+.pack-number { width: 150px; }
 .pack-chosen-unit { font-size: 16px; font-weight: 650; }
 .pack-drop { margin-left: auto; }
 /* 点击区 ≥44px（PRODUCT.md 硬要求）：原来这个文字按钮没有任何最小高度。 */

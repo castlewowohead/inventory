@@ -33,6 +33,7 @@ import type { PriceUnits } from '../../shared/api'
 import PackSpecConfirm from '../ingredients/PackSpecConfirm.vue'
 import UnitPicker from '../ingredients/UnitPicker.vue'
 import { canBeBaseUnit, loadUnitCatalog, resetUnitCatalog, unitDisplayLabel, unitLabel } from '../ingredients/unitCatalog'
+import { displayName, t, type DictKey } from '../../shared/i18n'
 
 const props = defineProps<{ batchId?: number; invoiceId?: number }>()
 const emit = defineEmits<{
@@ -107,7 +108,9 @@ const savedPrices = ref<string[]>([])
 const openMenu = ref<'category' | null>(null)
 /** 顶层类型。采购清单导出的「类别」那一列取的就是它，所以建分类时必须选一次：
  *  把清洁用品算成食材，导出的食材小计会悄悄偏高（与 `CategoryManager` 同一条）。 */
-const KIND_LABELS: Record<CategoryKind, string> = { food: '食材', supplies: '杂货' }
+const KIND_LABELS: Record<CategoryKind, DictKey> = {
+  food: 'invoices.intake.kindFood', supplies: 'invoices.intake.kindSupplies',
+}
 const KINDS = Object.keys(KIND_LABELS) as CategoryKind[]
 const creatingCategory = ref(false)
 const newCategoryName = ref('')
@@ -163,7 +166,7 @@ const newBaseUnitLabel = computed(() => unitDisplayLabel(unitCatalog.value, newB
  * `UnitPicker` 自己编的原因）。
  */
 const paperPackHint = computed(() => paperPackUnit.value
-  ? `填表的时候，写的是按「${unitLabel(unitCatalog.value, paperPackUnit.value)}」记。`
+  ? t('invoices.intake.paperPackHint', { unit: unitLabel(unitCatalog.value, paperPackUnit.value) })
   : null)
 
 const entries = computed(() => intake.value?.entries ?? [])
@@ -192,17 +195,19 @@ function hasListedSelection(entry: FoodItemIntakeEntry) {
 }
 
 /** 这条食材是哪来的。10.C 记在 `food_item_match.reason` 里。 */
-const MATCH_REASON: Record<string, string> = {
-  description_exact: '以前这句描述确认成过它',
-  keyword_exact: '按商品名在食材库里找到的',
-  keyword_created: '系统按商品名新建的，请核对分类',
-  needs_base_unit: '单位认不出来，系统没有建——请在这里建一条',
-  intake_page: '你刚在这一页上挂的'
+const MATCH_REASON: Record<string, DictKey> = {
+  description_exact: 'invoices.intake.matchDescription',
+  keyword_exact: 'invoices.intake.matchKeyword',
+  keyword_created: 'invoices.intake.matchCreated',
+  needs_base_unit: 'invoices.intake.matchNeedsUnit',
+  intake_page: 'invoices.intake.matchIntakePage'
 }
 
 function matchNote(entry: FoodItemIntakeEntry) {
   const reason = entry.food_item_match?.reason
-  return reason ? MATCH_REASON[reason] ?? reason : ''
+  if (!reason) return ''
+  const key = MATCH_REASON[reason]
+  return key ? t(key) : reason
 }
 
 async function load() {
@@ -451,7 +456,7 @@ async function createAndChooseCategory() {
   if (categoryBusy.value) return
   const name = newCategoryName.value.trim()
   if (!name) {
-    categoryError.value = '请先填分类名称。'
+    categoryError.value = t('invoices.intake.categoryNameRequired')
     return
   }
   categoryBusy.value = true
@@ -494,11 +499,11 @@ onUnmounted(() => watchOutside(false))
 async function createAndAssign(entry: FoodItemIntakeEntry) {
   if (busy.value) return
   if (!newName.value.trim() || newCategoryId.value === null || !newBaseUnit.value.trim()) {
-    createError.value = '新建食材要填名称、分类，还要挑一下价格按什么单位算。'
+    createError.value = t('invoices.intake.createMissing')
     return
   }
   // 这两句引的是 `PackSpecConfirm` 上那个按钮名，所以「不知道，稍后补」一个字不动。
-  if (createPackPending.value) { createError.value = '请先说一下一箱里有多少，或者点「不知道，稍后补」。'; return }
+  if (createPackPending.value) { createError.value = t('invoices.intake.createPackPending'); return }
   busy.value = true
   createError.value = ''
   try {
@@ -526,7 +531,7 @@ async function createAndAssign(entry: FoodItemIntakeEntry) {
 async function book() {
   if (busy.value || readyCount.value === 0) return
   if (Object.values(pendingPackLines.value).some(Boolean)) {
-    bookError.value = '还有商品的包装规格待确认。请在对应商品下填好规格，或点「不知道，稍后补」。'
+    bookError.value = t('invoices.intake.bookPackPending')
     return
   }
   busy.value = true
@@ -540,13 +545,13 @@ async function book() {
       delete pendingPackLines.value[row.line_id]
     }
     actionNote.value = outcome.failed
-      ? `已入库 ${outcome.booked} 行，${outcome.failed} 行没能入库，请看下面的提示。`
-      : `已入库 ${outcome.booked} 行。`
+      ? t('invoices.intake.bookedSome', { booked: outcome.booked, failed: outcome.failed })
+      : t('invoices.intake.bookedAll', { booked: outcome.booked })
     if (outcome.failed) {
       bookError.value = outcome.results
         .filter((row) => !row.ok)
-        .map((row) => row.error?.message ?? '这一行暂时入不了库。')
-        .join('；')
+        .map((row) => row.error?.message ?? t('invoices.intake.lineFailed'))
+        .join(t('invoices.intake.failureSeparator'))
     }
     savedPrices.value = []
     const foodByLine = new Map(bookingLines.map(line => [line.line_id, line.food_item_id]))
@@ -566,22 +571,28 @@ async function book() {
             if (!remaining.delete(row.purchase.id)) continue
             const conversion = row.conversion
             savedPrices.value.push(conversion.normalized_unit_price !== null
-              ? `${row.purchase.quantity} ${row.purchase.purchase_unit} · ${row.purchase.currency} ${conversion.normalized_unit_price}/${conversion.base_unit}`
+              ? t('invoices.intake.priceLine', {
+                  quantity: row.purchase.quantity ?? '', unit: row.purchase.purchase_unit ?? '',
+                  currency: row.purchase.currency ?? '', price: conversion.normalized_unit_price,
+                  base: unitLabel(unitCatalog.value, conversion.base_unit) })
               : conversion.status === 'pending_pack_spec'
-                ? `${row.purchase.quantity} ${row.purchase.purchase_unit} · 原始价格已保存，内容量待补`
-                : `${row.purchase.quantity} ${row.purchase.purchase_unit} · 原始价格已保存，暂不能按 ${conversion.base_unit} 比价`)
+                ? t('invoices.intake.pricePendingPack', {
+                    quantity: row.purchase.quantity ?? '', unit: row.purchase.purchase_unit ?? '' })
+                : t('invoices.intake.priceNoCompare', {
+                    quantity: row.purchase.quantity ?? '', unit: row.purchase.purchase_unit ?? '',
+                    base: unitLabel(unitCatalog.value, conversion.base_unit) }))
           }
           offset += history.items.length
           if (!history.items.length || offset >= history.total) break
         }
-        if (remaining.size) savedPrices.value.push('已入库，部分价格摘要未查到；请到价格历史查看。')
-      } catch { savedPrices.value.push('已入库，价格摘要暂时读取失败；请到价格历史重试。') }
+        if (remaining.size) savedPrices.value.push(t('invoices.intake.priceMissing'))
+      } catch { savedPrices.value.push(t('invoices.intake.priceReadFailed')) }
     }
     if (!outcome.failed) {
       emit('booked', {
         booked: outcome.booked,
         waiting: outcome.intake.needs_food_item_line_count,
-        priceSummary: savedPrices.value.join('；')
+        priceSummary: savedPrices.value.join(t('invoices.intake.failureSeparator'))
       })
     }
   } catch (reason) {
@@ -593,21 +604,21 @@ async function book() {
 <template>
   <view class="intake-page">
     <view class="page-head">
-      <button class="back-link" @click="emit('back')">← 返回</button>
-      <text class="page-title">入库前：确认食材</text>
+      <button class="back-link" @click="emit('back')">{{ t('invoices.intake.back') }}</button>
+      <text class="page-title">{{ t('invoices.intake.title') }}</text>
     </view>
 
-    <view v-if="state === 'loading'" class="state-card" role="status">正在读取…</view>
+    <view v-if="state === 'loading'" class="state-card" role="status">{{ t('invoices.intake.loading') }}</view>
     <view v-else-if="state === 'error'" class="state-card" role="alert">
-      <text>读取失败：{{ failure }}</text>
-      <button class="ui-button secondary" @click="load">重试</button>
+      <text>{{ t('invoices.intake.failed', { message: failure }) }}</text>
+      <button class="ui-button secondary" @click="load">{{ t('invoices.intake.retry') }}</button>
     </view>
 
     <template v-else-if="intake">
       <view v-if="entries.length" class="ui-card summary" role="status">
-        <text class="summary-title">{{ entries.length }} 个商品待确认</text>
+        <text class="summary-title">{{ t('invoices.intake.summary', { n: entries.length }) }}</text>
         <text v-if="intake.incomplete_line_count" class="muted small">
-          另有 {{ intake.incomplete_line_count }} 行尚未填齐，暂不能入库。
+          {{ t('invoices.intake.incomplete', { n: intake.incomplete_line_count }) }}
         </text>
       </view>
 
@@ -615,19 +626,19 @@ async function book() {
 
       <view v-for="entry in displayedEntries" :key="entry.description_normalized" class="ui-card entry">
         <view class="entry-head">
-          <text class="entry-name">{{ entry.description || '（这一格没读出商品名）' }}</text>
+          <text class="entry-name">{{ entry.description || t('invoices.intake.noDescription') }}</text>
         </view>
 
         <view v-if="entry.food_item && entry.food_item_match?.reason !== 'intake_page'" class="prefilled">
           <text class="prefilled-name">
-            {{ entry.food_item.name_zh ? `${entry.food_item.name_zh} / ` : '' }}{{ entry.food_item.name }}
-            <text class="muted small">· {{ entry.food_item.category.name_zh || entry.food_item.category.name }}</text>
+            {{ displayName(entry.food_item) }}
+            <text class="muted small">· {{ displayName(entry.food_item.category) }}</text>
           </text>
           <text v-if="matchNote(entry)" class="muted small">{{ matchNote(entry) }}</text>
           <button class="ui-button" :class="{ selected: isSelected(entry, entry.food_item.id) }"
             :aria-pressed="isSelected(entry, entry.food_item.id)" :disabled="busy"
-            @click="toggleChoice(entry, entry.food_item.id, entry.food_item.name_zh || entry.food_item.name)">
-            {{ isSelected(entry, entry.food_item.id) ? '✓ 已选定' : '就用它' }}
+            @click="toggleChoice(entry, entry.food_item.id, displayName(entry.food_item))">
+            {{ isSelected(entry, entry.food_item.id) ? t('invoices.intake.chosen') : t('invoices.intake.useIt') }}
           </button>
         </view>
 
@@ -635,25 +646,25 @@ async function book() {
             <button v-for="candidate in entry.candidates" :key="candidate.food_item.id"
               class="ui-button secondary candidate-button" :class="{ selected: isSelected(entry, candidate.food_item.id) }"
               :aria-pressed="isSelected(entry, candidate.food_item.id)" :disabled="busy"
-              @click="toggleChoice(entry, candidate.food_item.id, candidate.food_item.name_zh || candidate.food_item.name)">
-              <text v-if="isSelected(entry, candidate.food_item.id)">✓ 已选定 · </text>
-              {{ candidate.food_item.name_zh || candidate.food_item.name }}
-              <text class="candidate-count">（买过 {{ candidate.purchase_count }} 次）</text>
+              @click="toggleChoice(entry, candidate.food_item.id, displayName(candidate.food_item))">
+              <text v-if="isSelected(entry, candidate.food_item.id)">{{ t('invoices.intake.chosenPrefix') }}</text>
+              {{ displayName(candidate.food_item) }}
+              <text class="candidate-count">{{ t('invoices.intake.candidateCount', { n: candidate.purchase_count }) }}</text>
             </button>
         </view>
 
         <button v-if="selectedFoodItems[entry.description_normalized] && !hasListedSelection(entry)"
           class="ui-button candidate-button selected" aria-pressed="true" :disabled="busy"
           @click="unassign(entry)">
-          ✓ 已选定 · {{ selectedFoodItems[entry.description_normalized].name }}
+          {{ t('invoices.intake.chosenPrefix') }}{{ selectedFoodItems[entry.description_normalized].name }}
         </button>
 
         <view class="selection-tools">
           <text v-if="selectedFoodItems[entry.description_normalized] && needsPackDecision(entry)"
-            class="pack-attention" role="status">这件商品还要确认包装规格。</text>
+            class="pack-attention" role="status">{{ t('invoices.intake.packAttention') }}</text>
           <view class="tool-buttons">
             <button class="ui-button secondary browse-button" :disabled="busy" @click="pickingFor = entry">
-              查看其他已创建食材
+              {{ t('invoices.intake.browse') }}
             </button>
           </view>
         </view>
@@ -668,7 +679,7 @@ async function book() {
           class="pack-lines">
           <view v-for="line in packLinesFor(entry)" v-show="pendingPackLines[line.line_id] || linePackDecisions[line.line_id]"
             :key="line.line_id" class="line-pack">
-            <text class="line-pack-title">{{ line.source_name || '这笔采购' }} · 包装规格</text>
+            <text class="line-pack-title">{{ t('invoices.intake.linePack', { source: line.source_name || t('invoices.intake.thisPurchase') }) }}</text>
             <PackSpecConfirm :purchase-unit="line.purchase_unit" :food-item-id="line.food_item_id"
               :base-unit="line.base_unit" :description="line.description" :source-name="line.source_name"
               :ready="true" @decision="value => { if (value) linePackDecisions[line.line_id] = value; else delete linePackDecisions[line.line_id] }"
@@ -688,31 +699,31 @@ async function book() {
           <button class="ui-button secondary create-toggle" :disabled="busy"
             :aria-expanded="creatingFor === entry.description_normalized"
             @click="toggleCreate(entry)">
-            <text>建一个新食材</text>
+            <text>{{ t('invoices.intake.createToggle') }}</text>
             <text class="create-caret" aria-hidden="true">{{ creatingFor === entry.description_normalized ? '▲' : '▼' }}</text>
           </button>
 
           <view v-if="creatingFor === entry.description_normalized" class="create-form">
-            <text class="create-hint">建好之后直接挂到「{{ entry.description || '这一句描述' }}」上。</text>
+            <text class="create-hint">{{ t('invoices.intake.createHint', { description: entry.description || t('invoices.intake.thisDescription') }) }}</text>
             <view class="field">
-              <text class="field-label">名称</text>
-              <input v-model="newName" class="ui-input" aria-label="食材名称" />
+              <text class="field-label">{{ t('invoices.intake.nameLabel') }}</text>
+              <input v-model="newName" class="ui-input" :aria-label="t('invoices.intake.nameAria')" />
             </view>
             <view class="field">
-              <text class="field-label">中文名（可不填）</text>
-              <input v-model="newNameZh" class="ui-input" aria-label="食材中文名" />
+              <text class="field-label">{{ t('invoices.intake.nameZhLabel') }}</text>
+              <input v-model="newNameZh" class="ui-input" :aria-label="t('invoices.intake.nameZhAria')" />
             </view>
             <!--
               ⚠️ 分类**不用 `<picker>`**（2026-12-07，用户要求）：那东西在 H5 上盖住整屏，
               人正要给「响铃卷」选分类，而「响铃卷」四个字被遮掉了。这里贴着格子往下展开。
             -->
             <view class="field anchored-select category-select">
-              <text class="field-label">分类</text>
+              <text class="field-label">{{ t('invoices.intake.categoryLabel') }}</text>
               <button class="ui-input select-face" :class="{ open: openMenu === 'category' }"
-                aria-haspopup="listbox" :aria-expanded="openMenu === 'category'" aria-label="分类"
+                aria-haspopup="listbox" :aria-expanded="openMenu === 'category'" :aria-label="t('invoices.intake.categoryAria')"
                 @click="toggleMenu('category')">
                 <text :class="{ 'select-placeholder': !chosenCategory }">
-                  {{ chosenCategory ? (chosenCategory.name_zh || chosenCategory.name) : '请选择分类' }}
+                  {{ chosenCategory ? displayName(chosenCategory) : t('invoices.intake.categoryPlaceholder') }}
                 </text>
                 <text class="select-caret" aria-hidden="true">{{ openMenu === 'category' ? '▲' : '▼' }}</text>
               </button>
@@ -723,12 +734,12 @@ async function book() {
                     :class="{ chosen: item.id === newCategoryId }"
                     :aria-pressed="item.id === newCategoryId"
                     @click="chooseCategory(item)">
-                    <text>{{ item.name_zh || item.name }}</text>
+                    <text>{{ displayName(item) }}</text>
                     <!-- 只给杂货打标：食材是这张单上的常态，给常态打标只是噪声，
                          而把清洁用品当成食材选进去是会算错周报的那一种错。 -->
-                    <text v-if="item.kind === 'supplies'" class="select-kind">杂货</text>
+                    <text v-if="item.kind === 'supplies'" class="select-kind">{{ t('invoices.intake.kindSupplies') }}</text>
                   </button>
-                  <text v-if="!categories.length" class="select-empty">还没有任何分类，先在下面建一个。</text>
+                  <text v-if="!categories.length" class="select-empty">{{ t('invoices.intake.noCategories') }}</text>
                 </scroll-view>
 
                 <!-- 当场建分类（2026-12-07，用户要求）：没有这一下，碰到一个
@@ -736,23 +747,23 @@ async function book() {
                      回来之后这张表单填的东西全没了。 -->
                 <view class="select-foot">
                   <button v-if="!creatingCategory" class="ui-button ghost select-new" @click="startCategoryCreate">
-                    ＋ 新建一个分类
+                    {{ t('invoices.intake.newCategory') }}
                   </button>
                   <view v-else class="new-category">
-                    <input v-model="newCategoryName" class="ui-input" aria-label="新分类名称" placeholder="分类名称" />
+                    <input v-model="newCategoryName" class="ui-input" :aria-label="t('invoices.intake.newCategoryAria')" :placeholder="t('invoices.intake.newCategoryPlaceholder')" />
                     <view class="kind-row">
-                      <text class="field-label">这一类算</text>
+                      <text class="field-label">{{ t('invoices.intake.newCategoryKind') }}</text>
                       <button v-for="kind in KINDS" :key="kind" class="ui-button secondary kind-button"
                         :class="{ selected: newCategoryKind === kind }" :aria-pressed="newCategoryKind === kind"
-                        @click="newCategoryKind = kind">{{ KIND_LABELS[kind] }}</button>
+                        @click="newCategoryKind = kind">{{ t(KIND_LABELS[kind]) }}</button>
                     </view>
-                    <text class="muted small">周报把食材和杂货分开统计，选错了那边的小计就不对。</text>
+                    <text class="muted small">{{ t('invoices.intake.newCategoryHelp') }}</text>
                     <text v-if="categoryError" class="field-error" role="alert">{{ categoryError }}</text>
                     <view class="entry-actions">
                       <button class="ui-button" :disabled="categoryBusy" @click="createAndChooseCategory">
-                        {{ categoryBusy ? '正在建…' : '建好并选上' }}
+                        {{ categoryBusy ? t('invoices.intake.categoryBusy') : t('invoices.intake.categoryCreate') }}
                       </button>
-                      <button class="ui-button ghost" :disabled="categoryBusy" @click="creatingCategory = false">取消</button>
+                      <button class="ui-button ghost" :disabled="categoryBusy" @click="creatingCategory = false">{{ t('invoices.intake.cancel') }}</button>
                     </view>
                   </view>
                 </view>
@@ -771,22 +782,22 @@ async function book() {
                  ——人接着就知道下面那一格要填的是「1 袋 = 多少克」。
             -->
             <view class="field unit-select">
-              <text class="field-label">价格按什么单位算</text>
-              <text class="muted unit-help">选了什么，这个食材的价格就按什么比。按箱 / 袋 / 瓶买的货也选这里的单位——一箱里有多少，下面那一格填。</text>
+              <text class="field-label">{{ t('invoices.intake.baseUnitLabel') }}</text>
+              <text class="muted unit-help">{{ t('invoices.intake.baseUnitHelp') }}</text>
               <UnitPicker :model-value="newBaseUnit" :catalog="unitCatalog"
-                label="价格按什么单位算" :raw-text="entry.purchase_unit"
+                :label="t('invoices.intake.baseUnitLabel')" :raw-text="entry.purchase_unit"
                 :raw-token="droppedUnit ? null : newBaseUnit"
                 :only-base-units="true" :hint="paperPackHint"
                 :loading="!unitCatalog && !unitsError" :failure="unitsError || null"
                 @update:model-value="chooseUnit" @retry="retryUnits" />
-              <text v-if="newBaseUnit" class="unit-chosen" role="status">已选：{{ newBaseUnitLabel }}</text>
+              <text v-if="newBaseUnit" class="unit-chosen" role="status">{{ t('invoices.intake.baseUnitChosen', { unit: newBaseUnitLabel }) }}</text>
             </view>
             <PackSpecConfirm v-if="entry.purchase_unit" :purchase-unit="entry.purchase_unit"
               :base-unit="newBaseUnit" :description="entry.description" :source-name="entry.source_name"
               :ready="true" @decision="createPackDecision = $event" @pending="createPackPending = $event" />
             <view class="entry-actions">
-              <button class="ui-button" :disabled="busy" @click="createAndAssign(entry)">新建并使用</button>
-              <button class="ui-button ghost" :disabled="busy" @click="closeCreate">取消</button>
+              <button class="ui-button" :disabled="busy" @click="createAndAssign(entry)">{{ t('invoices.intake.createAndUse') }}</button>
+              <button class="ui-button ghost" :disabled="busy" @click="closeCreate">{{ t('invoices.intake.cancel') }}</button>
             </view>
             <!--
               ⚠️ 这一下存不下去，话要说在**这里**，不是页顶（2026-12-07）：表单展开之后
@@ -800,8 +811,8 @@ async function book() {
 
       <view v-for="line in standalonePackLines" v-show="pendingPackLines[line.line_id] || linePackDecisions[line.line_id]"
         :key="line.line_id" class="ui-card entry standalone-pack">
-        <text class="entry-name">{{ line.description || '这件商品' }}</text>
-        <text class="muted">{{ line.source_name || '这笔采购' }} · 请确认包装规格</text>
+        <text class="entry-name">{{ line.description || t('invoices.intake.thisItem') }}</text>
+        <text class="muted">{{ t('invoices.intake.standalonePack', { source: line.source_name || t('invoices.intake.thisPurchase') }) }}</text>
         <PackSpecConfirm :purchase-unit="line.purchase_unit" :food-item-id="line.food_item_id"
             :base-unit="line.base_unit" :description="line.description" :source-name="line.source_name"
             :ready="true" @decision="value => { if (value) linePackDecisions[line.line_id] = value; else delete linePackDecisions[line.line_id] }"
@@ -813,13 +824,13 @@ async function book() {
         <text v-for="(line, index) in savedPrices" :key="index" class="history-note" role="status">{{ line }}</text>
         <text v-if="bookError" class="field-error" role="alert">{{ bookError }}</text>
         <button class="ui-button book-all" :disabled="busy || readyCount === 0" @click="book">
-          {{ readyCount ? `入库这 ${readyCount} 行` : '没有可以入库的行' }}
+          {{ readyCount ? t('invoices.intake.book', { n: readyCount }) : t('invoices.intake.bookNothing') }}
         </button>
       </view>
     </template>
 
     <view v-if="pickingFor" class="picker-overlay" @click.self="pickingFor = null">
-      <view class="ui-card picker-dialog" role="dialog" aria-modal="true" aria-label="查看其他已创建食材">
+      <view class="ui-card picker-dialog" role="dialog" aria-modal="true" :aria-label="t('invoices.intake.pickerLabel')">
         <IngredientPicker mode="library" @select="chooseFromPicker" @close="pickingFor = null" />
         <text v-if="entryErrors[pickingFor.description_normalized]" class="field-error" role="alert">
           {{ entryErrors[pickingFor.description_normalized] }}

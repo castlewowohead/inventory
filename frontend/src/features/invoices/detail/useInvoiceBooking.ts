@@ -14,6 +14,7 @@ import {
   getFoodItemIntake, getInvoice, getPackSpecContext, type Invoice
 } from '../../../shared/api'
 import type { ActionBus, InvoiceStore, LineNavigation } from './types'
+import { t } from '../../../shared/i18n'
 
 export interface BookingDeps {
   /** 先把单据头上还没保存的修改存下来；存不下去就不往下走。 */
@@ -69,10 +70,13 @@ export function useInvoiceBooking(store: InvoiceStore, actions: ActionBus, deps:
     const item = store.invoice.value
     if (!item || canComplete.value) return ''
     const pending = item.reconciliation.pending_count
-    if (pending > 0) return `还有 ${pending} 行待核对${item.invoice_date ? '' : '；请填写单据日期'}`
-    if (!item.invoice_date) return '请填写单据日期'
-    if (item.reconciliation.line_count === 0) return '这张单据还没有行'
-    return '暂时不能完成，请重新读取详情'
+    if (pending > 0) {
+      return t('invoices.booking.blockedPending',
+        { n: pending, date: item.invoice_date ? '' : t('invoices.booking.blockedPendingDate') })
+    }
+    if (!item.invoice_date) return t('invoices.booking.blockedDate')
+    if (item.reconciliation.line_count === 0) return t('invoices.booking.blockedNoLines')
+    return t('invoices.booking.blockedUnknown')
   })
 
   /**
@@ -83,12 +87,13 @@ export function useInvoiceBooking(store: InvoiceStore, actions: ActionBus, deps:
     const result = store.invoice.value?.reconciliation
     switch (result?.status) {
       case 'balanced': return ''
-      case 'not_checked': return `还有 ${result.pending_count} 行没处理完，算不了差额。`
-      case 'no_total': return '单据上没有总额，算不了差额。'
-      case 'mixed_currencies': return '这张单里有多种币种，金额不能直接相加。'
-      case 'currency_required': return '还没填币种，算不了差额。'
-      case 'currency_mismatch': return '行的币种和单据上的不一样，算不了差额。'
-      case 'mismatch': return `入库金额和单据总额差 ${result.difference ?? '未知'}，可能漏了行或者哪一行金额填错了。`
+      case 'not_checked': return t('invoices.booking.reconNotChecked', { n: result.pending_count })
+      case 'no_total': return t('invoices.booking.reconNoTotal')
+      case 'mixed_currencies': return t('invoices.booking.reconMixed')
+      case 'currency_required': return t('invoices.booking.reconCurrencyRequired')
+      case 'currency_mismatch': return t('invoices.booking.reconCurrencyMismatch')
+      case 'mismatch': return t('invoices.booking.reconMismatch',
+        { difference: result.difference ?? t('invoices.booking.reconUnknown') })
       default: return ''
     }
   })
@@ -180,7 +185,7 @@ export function useInvoiceBooking(store: InvoiceStore, actions: ActionBus, deps:
     const rest = item.lines.filter((line) => needsTyping(line) && line.id !== doneLineId)
     if (rest.length === 0) {
       // ⚠️ 说「下面」：那一下在页面底部「完成单据」那张卡上（2026-12-07 搬过去的）。
-      pageNote.value = '这一页都填完了。到页面底部点「全部正确，入库并完成」把整张单据入库。'
+      pageNote.value = t('invoices.booking.pageDone')
       deps.clearSelectedLine()
       return
     }
@@ -219,7 +224,7 @@ export function useInvoiceBooking(store: InvoiceStore, actions: ActionBus, deps:
     actions.error.value = ''
     try {
       if (!await deps.saveHeaderBeforeConfirm()) {
-        actions.error.value = '单据信息还有没保存的修改，请先在「单据信息」那张卡上处理。'
+        actions.error.value = t('invoices.booking.headerDirty')
         return
       }
       // 待确认与已在本页选定的描述都进食材页：重新打开时仍能取消选择。
@@ -234,7 +239,7 @@ export function useInvoiceBooking(store: InvoiceStore, actions: ActionBus, deps:
           || check.value.needs_confirmation)
         if (intake.entries.length > 0 || (intake.selected_entries?.length ?? 0) > 0 || needsSpec) {
           pageNote.value = intake.entries.length > 0
-            ? `这张单上还有 ${intake.entries.length} 个商品待确认。`
+            ? t('invoices.booking.intakePending', { n: intake.entries.length })
             : ''
           foodIntakeOpen.value = true
           return
@@ -270,10 +275,11 @@ export function useInvoiceBooking(store: InvoiceStore, actions: ActionBus, deps:
       const outcome = await bookFoodItemIntake(
         { invoiceId }, acceptedMismatches.value.size > 0)
       waiting = outcome.intake.needs_food_item_line_count
-      if (outcome.booked > 0) pageNote.value = `已入库 ${outcome.booked} 行。`
+      if (outcome.booked > 0) pageNote.value = t('invoices.booking.booked', { n: outcome.booked })
       if (outcome.failed > 0) {
         const first = outcome.results.find((row) => !row.ok)
-        actions.error.value = `有 ${outcome.failed} 行没能入库：${first?.error?.message ?? '请逐行核对。'}`
+        actions.error.value = t('invoices.booking.bookFailed', { n: outcome.failed,
+          message: first?.error?.message ?? t('invoices.booking.bookFailedFallback') })
       }
     } catch (error) {
       // 409「没有可以入库的行」= 该入的都入过了，或者剩下的还差数字。不是错误。
@@ -299,8 +305,7 @@ export function useInvoiceBooking(store: InvoiceStore, actions: ActionBus, deps:
       // ⚠️ 这一句要自己说清「这张单据还没完成」（2026-12-16）：原先它只写「还有 N 行
       // 在等食材」，和前半句「已入库 M 行」连成一条灰提示，人读到的重点是「已入库」，
       // 而这张单其实没走完，页面底部那张卡也还按不动。
-      pageNote.value += ` 还有 ${waiting} 行在等食材：它们没有入库，也不进价格统计，`
-        + `所以这张单据还没有完成。回到那几行把食材挂上，再回来入库。`
+      pageNote.value += t('invoices.booking.waitingFood', { n: waiting })
       return
     }
     if (needsTypingLines.value.length) { await locateNeedsInput(latest); return }
@@ -320,7 +325,7 @@ export function useInvoiceBooking(store: InvoiceStore, actions: ActionBus, deps:
     if (!item) return
     pageBusy.value = true
     try {
-      pageNote.value = `已入库 ${booked} 行。`
+      pageNote.value = t('invoices.booking.booked', { n: booked })
       await completeAfterBooking(item.id, waiting)
       if (priceSummary) pageNote.value = `${pageNote.value} ${priceSummary}`.trim()
     } catch (error) {
@@ -345,7 +350,7 @@ export function useInvoiceBooking(store: InvoiceStore, actions: ActionBus, deps:
     if (!store.invoice.value || closeoutOpen.value) return
     closeoutError.value = ''
     if (deps.headerDirty()) {
-      closeoutError.value = '「单据信息」里有还没保存的修改。请先保存或取消，再检查完成前的汇总。'
+      closeoutError.value = t('invoices.booking.closeoutHeaderDirty')
       return
     }
     if (!await deps.confirmLeaveLine()) return
@@ -356,14 +361,18 @@ export function useInvoiceBooking(store: InvoiceStore, actions: ActionBus, deps:
       if (!canComplete.value) {
         locatePending(item)
         closeoutError.value = item.reconciliation.pending_count > 0
-          ? `还有 ${item.reconciliation.pending_count} 行待核对，请逐行确认或跳过。`
-          : !item.invoice_date ? '请先填写单据日期。' : '单据尚不能完成；请先添加并处理至少一行。'
+          ? t('invoices.booking.closeoutPending', { n: item.reconciliation.pending_count })
+          : !item.invoice_date
+            ? t('invoices.booking.closeoutNoDate')
+            : t('invoices.booking.closeoutNoLines')
         return
       }
       checkedOriginal.value = false
       closeoutSnapshot.value = closeoutValues(item)
       closeoutOpen.value = true
-    } catch (error) { closeoutError.value = `读取最新对账结果失败：${errorMessage(error)}` }
+    } catch (error) {
+      closeoutError.value = t('invoices.booking.closeoutReadFailed', { message: errorMessage(error) })
+    }
   }
 
   async function finishInvoice() {
@@ -378,19 +387,21 @@ export function useInvoiceBooking(store: InvoiceStore, actions: ActionBus, deps:
         closeoutOpen.value = false
         checkedOriginal.value = false
         locatePending(latest)
-        closeoutError.value = latest.invoice_date ? '单据状态已变化，请处理待核对行后重新检查完成前的汇总。' : '请先填写单据日期。'
+        closeoutError.value = latest.invoice_date
+          ? t('invoices.booking.closeoutChanged')
+          : t('invoices.booking.closeoutNoDate')
         return
       }
       if (closeoutValues(latest) !== closeoutSnapshot.value) {
         closeoutOpen.value = false
         checkedOriginal.value = false
-        closeoutError.value = '单据内容已变化，请重新检查最新的原件、行数和对账结果。'
+        closeoutError.value = t('invoices.booking.closeoutContentChanged')
         return
       }
       const outcome = await completeInvoice(latest.id)
       store.invoice.value = outcome.invoice
       if (outcome.status !== 'completed' || outcome.invoice.status !== 'completed') {
-        throw new Error('暂时无法确认单据是否完成，请重新读取单据。')
+        throw new Error(t('invoices.booking.closeoutUnsure'))
       }
       deps.emitCompleted(deps.returnBatchId())
     } catch (error) {
@@ -404,16 +415,17 @@ export function useInvoiceBooking(store: InvoiceStore, actions: ActionBus, deps:
           checkedOriginal.value = false
           locatePending(latest, numbers)
           if (Array.isArray(numbers) && numbers.length) {
-            closeoutError.value += ` 请处理第 ${numbers.join('、')} 行。已定位到第一条未处理行。`
+            closeoutError.value += t('invoices.booking.closeoutLines',
+              { numbers: numbers.join(t('invoices.booking.listSeparator')) })
           }
-        } catch { closeoutError.value += ' 请重新读取详情。' }
+        } catch { closeoutError.value += t('invoices.booking.closeoutRereadDetail') }
       } else {
         // A lost response may follow a successful POST. Re-read before offering a retry.
         try {
           const latest = await getInvoice(store.invoice.value.id)
           store.invoice.value = latest
           if (latest.status === 'completed') deps.emitCompleted(deps.returnBatchId())
-        } catch { closeoutError.value += ' 请重新读取详情确认是否已完成。' }
+        } catch { closeoutError.value += t('invoices.booking.closeoutRereadCheck') }
       }
     } finally { completing.value = false }
   }

@@ -1,15 +1,19 @@
 <script setup lang="ts">
-import { ref } from 'vue'
+import { computed, ref } from 'vue'
 import { ApiError, createCategory, deleteCategory, errorMessage, updateCategory } from '../../shared/api'
 import type { Category, CategoryKind } from '../../shared/api'
+import { displayName, t } from '../../shared/i18n'
 
 defineProps<{ categories: Category[] }>()
 const emit = defineEmits<{ changed: []; close: [] }>()
 
 // 顶层类型。采购清单导出的「类别」那一列取的就是它，所以建分类时必须选一次：
 // 把清洁用品算成食材，导出的食材小计会悄悄偏高。
-const KIND_LABELS: Record<CategoryKind, string> = { food: '食材', supplies: '杂货' }
-const KINDS = Object.keys(KIND_LABELS) as CategoryKind[]
+const KINDS: CategoryKind[] = ['food', 'supplies']
+const kindLabel = (kind: CategoryKind): string =>
+  t(kind === 'food' ? 'ingredients.category.kindFood' : 'ingredients.category.kindSupplies')
+const KIND_LABELS = computed<Record<CategoryKind, string>>(
+  () => ({ food: kindLabel('food'), supplies: kindLabel('supplies') }))
 
 const newName = ref('')
 const newNameZh = ref('')
@@ -46,7 +50,7 @@ async function add() {
   otherError.value = ''
   notice.value = ''
   if (!newName.value.trim()) {
-    nameError.value = '请填写分类英文名。'
+    nameError.value = t('ingredients.category.nameRequired')
     return
   }
   if (busy.value) return
@@ -60,7 +64,7 @@ async function add() {
     newName.value = ''
     newNameZh.value = ''
     newKind.value = 'food'
-    notice.value = '分类已新增。'
+    notice.value = t('ingredients.category.added')
     emit('changed')
   } catch (error) {
     failure(error)
@@ -73,7 +77,7 @@ async function saveEdit() {
   const id = editingId.value
   if (id === null || busy.value) return
   if (!editName.value.trim()) {
-    rowError.value = { ...rowError.value, [id]: '请填写分类英文名。' }
+    rowError.value = { ...rowError.value, [id]: t('ingredients.category.nameRequired') }
     return
   }
   busy.value = true
@@ -85,7 +89,7 @@ async function saveEdit() {
       kind: editKind.value,
     })
     editingId.value = null
-    notice.value = '分类已更新。'
+    notice.value = t('ingredients.category.updated')
     emit('changed')
   } catch (error) {
     failure(error, id)
@@ -102,13 +106,13 @@ async function remove(id: number) {
   try {
     await deleteCategory(id)
     confirmDeleteId.value = null
-    notice.value = '分类已删除。'
+    notice.value = t('ingredients.category.deleted')
     emit('changed')
   } catch (error) {
     if (error instanceof ApiError && error.status === 409) {
       const count = error.details?.food_item_count
       rowError.value = { ...rowError.value, [id]: typeof count === 'number'
-        ? `仍有 ${count} 种食材使用这个分类，请先为它们更换分类。`
+        ? t('ingredients.category.inUse', { n: count })
         : error.message }
     } else failure(error, id)
   } finally {
@@ -119,39 +123,39 @@ async function remove(id: number) {
 
 <template>
   <view class="manager">
-    <view class="manager-head"><text class="manager-title">分类管理</text><button class="text-button" @click="emit('close')">关闭</button></view>
+    <view class="manager-head"><text class="manager-title">{{ t('ingredients.category.title') }}</text><button class="text-button" @click="emit('close')">{{ t('ingredients.category.close') }}</button></view>
     <view class="add-card ui-card">
-      <text class="section-label">新增分类</text>
-      <view class="field"><text>英文名 *</text><input v-model="newName" class="ui-input" aria-label="新分类英文名" placeholder="例如 Bakery" /><text v-if="nameError" class="field-error" role="alert">{{ nameError }}</text></view>
-      <view class="field"><text>中文名</text><input v-model="newNameZh" class="ui-input" aria-label="新分类中文名" placeholder="可选" /></view>
+      <text class="section-label">{{ t('ingredients.category.addTitle') }}</text>
+      <view class="field"><text>{{ t('ingredients.category.nameLabel') }}</text><input v-model="newName" class="ui-input" :aria-label="t('ingredients.category.newNameAria')" :placeholder="t('ingredients.category.namePlaceholder')" /><text v-if="nameError" class="field-error" role="alert">{{ nameError }}</text></view>
+      <view class="field"><text>{{ t('ingredients.category.nameZhLabel') }}</text><input v-model="newNameZh" class="ui-input" :aria-label="t('ingredients.category.newNameZhAria')" :placeholder="t('ingredients.category.optional')" /></view>
       <view class="field">
-        <text>类型 *</text>
-        <select v-model="newKind" class="ui-input" aria-label="新分类类型"><option v-for="kind in KINDS" :key="kind" :value="kind">{{ KIND_LABELS[kind] }}</option></select>
-        <text class="muted">杂货指餐盒包装、清洁用品这类不进嘴的消耗品。采购清单导出按它分「食材 / 杂货」。</text>
+        <text>{{ t('ingredients.category.kindLabel') }}</text>
+        <select v-model="newKind" class="ui-input" :aria-label="t('ingredients.category.newKindAria')"><option v-for="kind in KINDS" :key="kind" :value="kind">{{ KIND_LABELS[kind] }}</option></select>
+        <text class="muted">{{ t('ingredients.category.kindHelp') }}</text>
       </view>
       <text v-if="otherError" class="field-error" role="alert">{{ otherError }}</text>
-      <button class="ui-button" :disabled="busy" @click="add">新增分类</button>
+      <button class="ui-button" :disabled="busy" @click="add">{{ t('ingredients.category.add') }}</button>
     </view>
     <text v-if="notice" class="notice" role="status">{{ notice }}</text>
     <view v-for="category in categories" :key="category.id" class="category-row ui-card">
       <template v-if="editingId === category.id">
-        <view class="field"><text>英文名 *</text><input v-model="editName" class="ui-input" :aria-label="`编辑 ${category.name} 英文名`" /></view>
-        <view class="field"><text>中文名</text><input v-model="editNameZh" class="ui-input" :aria-label="`编辑 ${category.name} 中文名`" /></view>
+        <view class="field"><text>{{ t('ingredients.category.nameLabel') }}</text><input v-model="editName" class="ui-input" :aria-label="t('ingredients.category.editNameAria', { name: category.name })" /></view>
+        <view class="field"><text>{{ t('ingredients.category.nameZhLabel') }}</text><input v-model="editNameZh" class="ui-input" :aria-label="t('ingredients.category.editNameZhAria', { name: category.name })" /></view>
         <view class="field">
-          <text>类型 *</text>
-          <select v-model="editKind" class="ui-input" :aria-label="`编辑 ${category.name} 类型`"><option v-for="kind in KINDS" :key="kind" :value="kind">{{ KIND_LABELS[kind] }}</option></select>
-          <text class="muted">改类型会让这个分类下全部历史采购在导出里换一边，那才是事实。</text>
+          <text>{{ t('ingredients.category.kindLabel') }}</text>
+          <select v-model="editKind" class="ui-input" :aria-label="t('ingredients.category.editKindAria', { name: category.name })"><option v-for="kind in KINDS" :key="kind" :value="kind">{{ KIND_LABELS[kind] }}</option></select>
+          <text class="muted">{{ t('ingredients.category.kindChangeHelp') }}</text>
         </view>
-        <view class="row-actions"><button class="ui-button secondary" :disabled="busy" @click="editingId = null">取消</button><button class="ui-button" :disabled="busy" @click="saveEdit">保存分类</button></view>
+        <view class="row-actions"><button class="ui-button secondary" :disabled="busy" @click="editingId = null">{{ t('ingredients.category.cancel') }}</button><button class="ui-button" :disabled="busy" @click="saveEdit">{{ t('ingredients.category.save') }}</button></view>
       </template>
       <template v-else>
-        <view class="category-name"><text>{{ category.name_zh || category.name }}<text class="kind-tag" :class="category.kind">{{ KIND_LABELS[category.kind] }}</text></text><text v-if="category.name_zh" class="muted">{{ category.name }}</text></view>
-        <view class="row-actions"><button class="ui-button secondary" :disabled="busy" @click="startEdit(category)">改名</button><button class="ui-button ghost danger" :disabled="busy" @click="confirmDeleteId = category.id">删除</button></view>
+        <view class="category-name"><text>{{ displayName(category) }}<text class="kind-tag" :class="category.kind">{{ KIND_LABELS[category.kind] }}</text></text><text v-if="category.name_zh" class="muted">{{ category.name }}</text></view>
+        <view class="row-actions"><button class="ui-button secondary" :disabled="busy" @click="startEdit(category)">{{ t('ingredients.category.rename') }}</button><button class="ui-button ghost danger" :disabled="busy" @click="confirmDeleteId = category.id">{{ t('ingredients.category.delete') }}</button></view>
       </template>
       <text v-if="rowError[category.id]" class="field-error" role="alert">{{ rowError[category.id] }}</text>
       <view v-if="confirmDeleteId === category.id" class="delete-check">
-        <text>确定删除「{{ category.name_zh || category.name }}」？如果还有食材属于这个分类，需要先调整这些食材。</text>
-        <view class="row-actions"><button class="ui-button secondary" @click="confirmDeleteId = null">取消</button><button class="ui-button danger-solid" :disabled="busy" @click="remove(category.id)">确认删除</button></view>
+        <text>{{ t('ingredients.category.deleteAsk', { name: displayName(category) }) }}</text>
+        <view class="row-actions"><button class="ui-button secondary" @click="confirmDeleteId = null">{{ t('ingredients.category.cancel') }}</button><button class="ui-button danger-solid" :disabled="busy" @click="remove(category.id)">{{ t('ingredients.category.deleteConfirm') }}</button></view>
       </view>
     </view>
   </view>

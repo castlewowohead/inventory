@@ -35,6 +35,8 @@
  */
 import { computed } from 'vue'
 import type { PriceUnits } from '../../shared/api'
+import { t } from '../../shared/i18n'
+import { unitDisplayLabel, unitGroupLabel } from './unitCatalog'
 
 const props = defineProps<{
   /** 已选中的 token；没选是 `null` 或空串。 */
@@ -77,7 +79,8 @@ const groups = computed(() => (props.catalog?.dimensions ?? [])
   .filter(group => !props.onlyGroups || props.onlyGroups.includes(group.name))
   .map(group => ({
     name: group.name,
-    label: group.label || group.name,
+    // ⚠️ 服务端给的 `dimensions[].label` 是中文，英文模式查 `unitGroupLabel()`。
+    label: unitGroupLabel(group) || group.name,
     units: group.units.filter(unit =>
       !(props.exclude ?? []).includes(unit.unit)
       && (!props.onlyBaseUnits || unit.can_be_base_unit))
@@ -101,17 +104,17 @@ function choose(unit: string) {
 
 <template>
   <view class="unit-picker" role="group" :aria-label="label">
-    <text v-if="loading" class="unit-note">正在读单位…</text>
+    <text v-if="loading" class="unit-note">{{ t('ingredients.unitPicker.loading') }}</text>
     <view v-else-if="failure" class="unit-error" role="alert">
       {{ failure }}
-      <button class="unit-retry" @click="emit('retry')">重试读单位</button>
+      <button class="unit-retry" @click="emit('retry')">{{ t('ingredients.unitPicker.retry') }}</button>
     </view>
     <template v-else>
       <!-- 这一页特有的那句话，由调用方给。 -->
       <text v-if="hint" class="unit-note" role="status">{{ hint }}</text>
       <!-- 对得上就什么都不说；对不上只有这一句，不复述原文、不解释（用户第 2 条）。 -->
       <text v-else-if="needsChoice" class="unit-note" role="status">
-        原件上没读出能用的单位，请挑一个。
+        {{ t('ingredients.unitPicker.needsChoice') }}
       </text>
 
       <view v-for="group in groups" :key="group.name" class="unit-group">
@@ -120,14 +123,14 @@ function choose(unit: string) {
           <button v-for="unit in group.units" :key="unit.unit" class="unit-chip"
             :class="{ chosen: unit.unit === modelValue }"
             :aria-pressed="unit.unit === modelValue"
-            :aria-label="`${label}：${unit.display_label}`"
+            :aria-label="t('ingredients.unitPicker.optionAria', { label, unit: unitDisplayLabel(catalog, unit.unit) })"
             :disabled="disabled" @click="choose(unit.unit)">
             <!-- 勾号：选中不只靠底色（`PRODUCT.md`「状态不能只靠颜色表达」）。 -->
-            <text v-if="unit.unit === modelValue" class="unit-tick" aria-hidden="true">✓ </text>{{ unit.display_label }}
+            <text v-if="unit.unit === modelValue" class="unit-tick" aria-hidden="true">✓ </text>{{ unitDisplayLabel(catalog, unit.unit) }}
           </button>
         </view>
       </view>
-      <text v-if="!groups.length" class="unit-note">单位目录是空的，请点上面的重试。</text>
+      <text v-if="!groups.length" class="unit-note">{{ t('ingredients.unitPicker.emptyCatalog') }}</text>
     </template>
   </view>
 </template>

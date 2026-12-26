@@ -82,8 +82,8 @@
   `en/` 同构。**两份字典的 key 集合由 typecheck 守着**——`en` 那一侧声明成
   `Record<keyof typeof <对应的 zh 字典>, string>`，少一条报缺属性、多一条报多余属性，
   `npm.cmd run typecheck` 就是那道门，不靠人肉比对。key 用 `feature.component.what`。
-  ⚠️ 目前有 `shared`、`prices`、`invoices`（2026-12-26 第 2 次加，约 440 条）三份；
-  `ingredients` 由后面几次补。
+  ⚠️ 目前有 `shared`、`prices`、`invoices`（2026-12-26 第 2 次加，约 440 条、第 3 次再加约 430 条）、
+  `ingredients`（2026-12-26 第 3 次加，约 250 条）四份。
 - **开关在侧栏底部**，两档「中文 / English」，偏好存 `uni.setStorageSync('inventory:locale')`。
   ⚠️ **窄屏（底栏模式）下开关不渲染**（2026-12-26 用户拍板）：底栏只有两格是 U10 带日期的
   版面决定，英译这一轮不改版面。**已知代价：只用手机的人切不了语言**，留给移动端那一轮。
@@ -93,7 +93,7 @@
   `UNIT_GROUP_LABELS_EN`（4 个），**后端一个字不改**；英文那一档取的是符号写法
   （`lb` / `fl oz` / `case`），所以 `unitDisplayLabel()` 在英文下不挂 `(kg)` 那层括号。
   ② 报错——`shared/api/errors.ts` 在英文模式下**按 `code` 给一句通用英文**，不显示后端那句中文。
-- 术语出处是 `PRODUCT.md`「界面术语」的九张表，**英文词是硬约束**：表里没有的新说法要先改
+- 术语出处是 `PRODUCT.md`「界面术语」的十张表（第 3 次新增第十张），**英文词是硬约束**：表里没有的新说法要先改
   `PRODUCT.md`、经用户确认，再改代码。计划与进度见 `docs/ux-en.md`。
 
 ⚠️ **三条已知代价**（2026-12-26 用户知情后接受，别当 bug 报上来）：
@@ -209,7 +209,7 @@ npm.cmd run dev:h5
 
 ⚠️ **2026-12-26 全页英译**（英文版开发计划第 2 次）：这一页的界面文字全部走 `t()`，词条在 `src/shared/i18n/{zh,en}/invoices.ts`。英文用词照 `PRODUCT.md`「界面术语」的九张表，**中文一个字没改**，版面也没动。本页涉及 `IntakeOrganizer.vue`、`IntakeCard.vue`、`intakeBoard.ts`、`organizer/{BoardDateSection.vue,useBoard.ts,useBoardMoves.ts,useRecognition.ts}`。
 第 2 次新拍板的英文词：卡片上的标记 **Confirmed · …** / **Suggested · not confirmed yet**（不写 `Guess`）、补填 **Fill in what's missing (N)**、撤销归档 **Put it back**（`Undo` 术语表里已经给了「撤销」，不能再占）。
-⚠️ 这一页上还剩三处中文，都不在第 2 次的范围里：① 原件浮层 `OriginalDocumentViewer.vue` 的「缩小 / 放大 / 整页 / 旋转 / 下载原件 / 适应宽度」和页码那句（填表页也在用，第 3 次）；② `DateFieldInput.vue` 的 `年 / 月 / 日` `aria-label`（同上）；③ 识别失败时后端回的「纸面上认不出日期」，由 `invoices.board.readingDateProblem` 原样插进英文句子里（`backend/src/services/intake/recognition.py`、`backend/src/normalization.py`，计划里「后端来的中文」只兜了单位和报错两处，这是第三处，留给第 4 次通查）。
+⚠️ 这一页上还剩三处中文，都不在第 2 次的范围里：~~① 原件浮层 `OriginalDocumentViewer.vue` 的「缩小 / 放大 / 整页 / 旋转 / 下载原件 / 适应宽度」和页码那句~~、~~② `DateFieldInput.vue` 的 `年 / 月 / 日` `aria-label`~~（这两处 2026-12-26 第 3 次已译完，见 F06）；③ 识别失败时后端回的「纸面上认不出日期」，由 `invoices.board.readingDateProblem` 原样插进英文句子里（`backend/src/services/intake/recognition.py`、`backend/src/normalization.py`，计划里「后端来的中文」只兜了单位和报错两处，这是第三处，留给第 4 次通查）。
 
 
 整理页在 `?view=organize&batch=<id>`，从批次上传页的「开始/继续填表」进入，也可以直接打开这个地址恢复。从上传页点「开始/继续填表」进入时会自动读取尚未识别的内容；已完成的页由服务端跳过，不会再次调用 OCR。直接打开这个地址只回看已有进度，避免从「前往撤销」等入口意外调用 OCR。左边是「待整理」卡片，右边按「日期 → 供应商」摆出目标组；日期标题下的「供应商待填」就是只定了日期的那一组。右边会直接显示可用的系统建议组，建议仍与人工确认区别标记。日期标题可手动新建：日期填在**年 - 月 - 日三个固定格子**里，分隔线已经摆好，只填数字，`6` 自动补成 `06`（第 11 节 ②；「移到…」面板的「其它日期」和整组「修改日期」用的是同一个控件）。最后一项移走后空日期仍保留，只有点「删除类别」才消失。
@@ -449,6 +449,9 @@ F01 的布局截图（桌面单据、桌面审核、手机审核、桌面与手�
 
 进入「食材」后读取 `GET /api/categories` 和 `GET /api/food-items`。关键词按后端基础搜索匹配英文名、中文名与备注（API 字段 `specification`）；分类筛选与关键词组合传给后端。每页 20 条，「加载更多」沿用服务端 `offset`，切换关键词或分类时从首条重新查询。点击食材会通过 `GET /api/food-items/{id}` 打开详情。加载中、无结果、请求失败分别显示不同提示；失败后可重试。
 
+⚠️ **2026-12-26 全页英译**（英文版开发计划第 3 次）：界面文字全部走 `t()`，词条在 `src/shared/i18n/{zh,en}/`。英文用词照 `PRODUCT.md`「界面术语」的十张表，**中文一个字没改**，版面只动过一处（见 F18 那一条）。本页涉及 `IngredientList.vue`。
+⚠️ 服务端的 `display_unit.text`（「1 瓶 = 355 毫升」）是**拼好的中文**，英文模式下由 `displayUnitText()` 拿 `per_base` / `base_unit` 这些结构化字段重新拼成 `1 bottle = 355 ml`，**后端一个字不改**。只填了中文名的食材和分类在英文界面上仍显示中文——数据缺口，不替用户编英文名。
+
 ## 食材维护与选择器（F03）
 
 「新增食材」与详情中的「编辑食材」共用最短表单：英文名、分类、基础单位必填，中文名与备注在「更多信息」中。重复名称返回 409 时，字段旁显示服务端原因，并提供「打开已有食材」。详情中的删除需要再次确认；没有单据入库关联时，一并清理独立采购和修改历史；已有单据入库记录时服务端拒绝删除。
@@ -487,11 +490,19 @@ F01 的布局截图（桌面单据、桌面审核、手机审核、桌面与手�
 两种模式共用同一套搜索与「加载更多」，也共用那句「找到后请点击『选择』。列表不会自动
 决定食材。」——**组件自己仍然不替人做决定**，这一条没变；变的是「选中之后谁来落地」。
 
+⚠️ **2026-12-26 全页英译**（英文版开发计划第 3 次）：界面文字全部走 `t()`，词条在 `src/shared/i18n/{zh,en}/`。英文用词照 `PRODUCT.md`「界面术语」的十张表，**中文一个字没改**，版面只动过一处（见 F18 那一条）。本页涉及 `IngredientForm.vue`、`CategoryManager.vue`、`IngredientPicker.vue`、`UnitPicker.vue`、`PackSpecConfirm.vue`、`PackSpecEditor.vue`，词条在 `{zh,en}/ingredients.ts`（第 3 次新建，约 250 条）。
+第 3 次新拍板的英文词：包装规格**不另起名词、保持成句**——标题写 `What's in one case?`、正文说 `what's in one {unit}`，和已拍板的「价格按什么单位算 What unit is the price counted by?」同一取向。
+⚠️ 包装链预览（`POST /api/prices/pack-chain/preview`）回的 `text` / `reason` 同样是**拼好的中文**，英文下由 `previewText` / `previewReason` 从用户自己填的层级值加服务端 `pack_size` 重拼，**前端不做乘法**；界面上够得着的 `reason` 只有「还差一级」和「单位不配套」两种，其余被 `excludeAt()` 和 `canAddLevel` 挡在前面。
+⚠️ **排版只修了一处真断**：`.pack-number` / `.spec-number` 120px → 150px——英文占位符 `For example 24` 在 120px 里被裁成半截；1440 / 1280 / 390 都复测过，390 仍无横向滚动。
+
 ## 食材合并与孤立食材筛选（F18）
 
 食材详情的「合并重复食材」固定当前食材为保留项，可搜索并选择最多 10 条被并入项。先预览服务端给出的采购记录、发票行、箱规搬动数量与冲突；确认按钮旁显示「合并不可逆」。有箱规或单位冲突时按钮禁用，页面显示服务端原因及涉及的食材、单位或箱规 ID。执行成功后显示实际搬动数量，并重新读取食材列表和详情。合并没有撤销入口。
 
 列表的「从没买过」使用 `GET /api/food-items?never_purchased=true`，可与关键词和分类一起筛选。已作废采购记录仍算买过；该筛选只表达采购历史，不表示是否允许删除。已有单据入库记录时，删除收到 409 并显示原因。
+
+⚠️ **2026-12-26 全页英译**（英文版开发计划第 3 次）：界面文字全部走 `t()`，词条在 `src/shared/i18n/{zh,en}/`。英文用词照 `PRODUCT.md`「界面术语」的十张表，**中文一个字没改**，版面只动过一处（见 F18 那一条）。本页涉及 `IngredientMerge.vue`。
+⚠️ 服务端的合并 `notes` 和 `blockers` 是中文，英文下由 `blockerText()`（按 `code` 分 `self_merge` / `incompatible_base_unit` / `pack_spec_conflict`）和 `planNotes`（按 `duplicate_pack_spec_count` 与基础单位比较重新派生）生成，**后端一个字不改**。合并不可逆那句也在字典里。
 
 ## 单据读路径与单据头（F04）
 
@@ -607,6 +618,9 @@ H5 的离开、删除、撤销等 `uni.showModal` 提示框统一使用工作台
 
 ⚠️ **pdf.js 必须用静态 import**。`uni build -p h5`（`vite-plugin-uni` 3.0.0-alpha-5030620261106001）会把 `await import('pdfjs-dist')` 编译成裸标识符 `import("..-node_modules-pdfjs-dist-build-pdf.<hash>.js")`，而且**那个 chunk 根本没生成**：`npm run dev:h5` 一切正常，`npm run build:h5` 出来的页面直接报 `Failed to resolve module specifier`。两个 `#ifdef H5` 块负责把 pdf.js 挡在非 H5 构建之外，这正是当初想用动态 import 达到的效果。pdf.js 4.10 面向当代浏览器（用到 `Promise.withResolvers`，Chrome 119+ / Safari 17.4+）；要更宽的基线就换 `pdfjs-dist/legacy`。
 
+⚠️ **2026-12-26 全页英译**（英文版开发计划第 3 次）：界面文字全部走 `t()`，词条在 `src/shared/i18n/{zh,en}/`。英文用词照 `PRODUCT.md`「界面术语」的十张表，**中文一个字没改**，版面只动过一处（见 F18 那一条）。本页涉及 `OriginalDocumentViewer.vue`、`DateFieldInput.vue`（第 2 次欠着的那两处，这一次补上）。
+英文下缩放那一排是 **Smaller / Fit the width / Bigger / Whole page / Turn it**，`年 / 月 / 日` 三个 `aria-label` 写 **Year / Month / Day**；日期本身不本地化。
+
 ## 审核草稿编辑、手工加行与食材匹配（F07）
 
 选中一行后，填写区展开这一行的表单（`src/features/invoices/LineEditor.vue`）：商品名称、数量、采购单位、单价、金额；日期 / 供应商 / 币种按需展开，默认继承整张单据的信息。当前界面只录入采购行，不显示行类型切换。用户对着左侧整张原件核对；没有逐格证据卡。
@@ -668,6 +682,12 @@ H5 的离开、删除、撤销等 `uni.showModal` 提示框统一使用工作台
 
 **已入库的行是只读的**：后端拒绝 PATCH 一个已确认的行，因为它的数字已经进了采购历史，原地改草稿只会让两处对不上。页面照这个口径说明，并提供「撤销确认」入口。
 
+⚠️ **2026-12-26 全页英译**（英文版开发计划第 3 次）：界面文字全部走 `t()`，词条在 `src/shared/i18n/{zh,en}/`。英文用词照 `PRODUCT.md`「界面术语」的十张表，**中文一个字没改**，版面只动过一处（见 F18 那一条）。本页涉及 `LineEditor.vue`、`LineTable.vue`、`InvoiceHeaderEditor.vue`、`ExtractionStatus.vue`、`lineDraft.ts`、`evidence.ts`。
+第 3 次新拍板的英文词：**That's right / Change it**（躲开 `Confirm`——`Confirmed` 已经是整理卡片上那个标签）、行级状态 **To check / Recorded / Skipped**（词根都来自已拍板的 Check / Record / Skip this line）。
+⚠️ `evidence.ts` 那三条「纸面英文商家名 / 纸面中文商家名 / 纸面上的商家线索」（第 1 次留下的问题）**2026-12-26 用户拍板**：它们说的是「纸上印着什么」，和字段名「供应商」不是一回事，英文写 **Name printed in English / Name printed in Chinese / Name clue on the paper**，不出现 `Vendor`；中文一并拉直成「纸面上印的名字」，躲开已退役的「商家」。这三条今天**没有任何视图在渲染**。
+⚠️ `lineDraft.ts` 的 `FIELD_LABEL` 和 `evidence.ts` 的几张表都改成存 `DictKey`、渲染时才过 `t()`——模块级常量在加载时就冻住了，而 `locale` 是响应式的，存文案会切不动。
+⚠️ 服务端 `located.message`（「第 N 行…」）是中文，英文下按 `reason`（`row_arithmetic` / `only_blank` / `extra_line`）配 `line_no` / `current` / `suggested` 重新成句。
+
 ## 逐行状态与入库（F08）
 
 **「确认此行」一分钱都不入库**（U14，2026-12-06）。这个按钮原来叫「确认此行并入库」，点一下就写一条采购记录。现在它只做两件事：把这一行没保存的格子存下来、**把人送到下一条还要看的行**。它不再调确认接口，所以填表页上没有任何一条路会悄悄产生一条采购记录。
@@ -709,6 +729,9 @@ U21 留下的旧食材若仍把「袋」当 `base_unit`，而库里没有袋到�
 
 「跳过此行」在行首，**整页只此一条跳过路径**：点一下弹确认框，确认后带 `version` PATCH 成 `skipped`；可改回待核对。**不要求也不代填跳过原因**（`skip_reason` 后端允许留空）：行末那个写原因的表单和行首那句写死的「多余识别行」都在 2026-12-15 拿掉了——两个入口做同一件事，而替人编的那句理由会原样进到采购回执上。已入库行的「更多操作：撤销确认」先告知原采购记录会作废，用户确认后带 `version` 调 `POST .../unconfirm`。每次状态变化从服务端更新整张单据，行计数与详情同步；「重新读取详情」可随时重查。重复确认由按钮忙碌状态与后端唯一约束双重阻止，不会多记一笔采购。
 
+⚠️ **2026-12-26 全页英译**（英文版开发计划第 3 次）：界面文字全部走 `t()`，词条在 `src/shared/i18n/{zh,en}/`。英文用词照 `PRODUCT.md`「界面术语」的十张表，**中文一个字没改**，版面只动过一处（见 F18 那一条）。本页涉及 `InvoiceDetail.vue`、`FoodItemIntakePage.vue`、`detail/{confirmAction,useExtractionGate,useInvoiceBoundary,useInvoiceFiles,useInvoiceBooking}.ts`。
+⚠️ 服务端这一页有两处中文、都不带可读 code：① `purchase_doc_hint` 的 `message` / `details`——英文下标题用固定一句，正文按 `reasons`（`money_direction` / `goods_kind` / `no_lines_no_amount`）取词；② `reconciliation.notes`——这个视图上**只会有一条**（运费 / 折让单独列出），英文下用 `adjustment_total` 是否为空来判断要不要印。两处**后端都没改**。
+
 ## 对账与收口（F09）
 
 详情的「对账与漏行检查」直接显示服务端的文件数、行数、总额、已入库金额和差额。仍有待核对行、没有总额、混合币种、缺币种或币种不符时说明无法对账，不把未知差额写成 0；差额过大时提示核对，但不阻止完成。至少一行、没有待核对行且已填写单据日期，才可打开收口面板；服务端也会拒绝缺日期的完成请求。打开面板会重新读取详情；对照原件后须勾选「我已检查原件有无漏行」，才能提交 `POST /api/invoices/{id}/complete`。完成后自动切到已完成列表，单据详情仍可回看原件与已入库行。服务端 409 带 `pending_line_nos` 时会重新读取并定位未处理行。
@@ -718,6 +741,9 @@ U21 留下的旧食材若仍把「袋」当 `base_unit`，而库里没有袋到�
 已完成单据使用「采购回执」视图：页头显示**供应商**（2026-12-16 从「采购来源」改回术语表的词，`PRODUCT.md` 2026-12-14 已把「商家 / 来源 / 采购来源」退役）、日期、单号和单据总额，正文以大字清单展示已入库商品，并单列已跳过的行（跳过原因**只在真有的时候**摆在行末：跳过不再要求写原因，再摆一句「未填写原因」等于把正常结果说成没做完的事；旧单据存过的原因照旧显示）；原件默认展开，**整张铺在回执里**：这一块不限高、自己不滚，跟着页面一起滚到底。⚠️ **对账对不上时，差额警示连同实际入库金额摆在这张原件的上面**（2026-12-16 用户拍板的 Q4）：原来它在原件**后面**，而原件是整张铺开的，于是「请核对原件」这句话落在一屏到几屏之后，而它要人做的事正是对照上面那张原件。警示里直接写出三个数——「单据上写的总额是 $480.00，完成入库时实际记进去的是 $118.99，差 $361.01」——原先只说「不一致」，人得自己滚到回执底部去找那两个数。⚠️ **原件的展示方式没有被推翻**：它仍然完整展开、不限高，2026-12-06 那条照旧，挪的只是警示这一块。回执底部的「完成时入库金额 / 完成时差额」照旧保留，它是完成那一刻的定稿记录。回执上没有要对照着填的表单，所以把一张立着的收据塞进 72vh 的小格子里只会让人先在格子里滚一遍才看得到下半张（查看器为此多一个 `fit-content`，填表页仍用定高、原件自己滚那一套）。右上角「修改」调用 `POST /api/invoices/{id}/reopen` 返回审核页，原有已入库行不重复入库；需要改某一行时，点「修改此行」撤销该行旧记录，修改后重新确认入库，最后再次完成单据。每条已入库行根据 `purchase_id` 读取 `GET /api/purchases/{id}`，显示当前采购记录，避免采购记录修订后继续展示过期的审核草稿。采购记录读取失败时该行不显示草稿金额，提供重试。底部的入库金额和差额明确标为**完成时**服务端对账结果；如采购记录后来修订或作废，回执会提示两者口径不同。金额和数量仍全程保留字符串，不在前端计算合计。
 
 单据币种默认 USD，无需手动填写；审核时可在单据信息里改为 CNY，已完成回执的总额下方也可修改。已完成单据的币种修改只更改单据头，已入库采购记录不会自动换算或改币种，对账结果会随服务端响应更新。表格导入的整批币种预选 USD，可在预览前更改；表格中逐行明确写出的币种仍按行处理。已完成旧单据若未存币种，回执按 USD 默认值显示，原始记录本身不被自动改写。
+
+⚠️ **2026-12-26 全页英译**（英文版开发计划第 3 次）：界面文字全部走 `t()`，词条在 `src/shared/i18n/{zh,en}/`。英文用词照 `PRODUCT.md`「界面术语」的十张表，**中文一个字没改**，版面只动过一处（见 F18 那一条）。本页涉及 `CompletedInvoiceView.vue`。
+⚠️ 回执底部那段删除说明由**三段文案拼成一个自然段**，英文那两段要**自带前导空格**，否则会印成 `…get it back.Lines on this invoice…`（实跑截图里抓到的）。
 
 ## 异常恢复与低频操作（F10）
 

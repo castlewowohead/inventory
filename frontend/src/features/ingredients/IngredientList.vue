@@ -7,7 +7,8 @@ import CategoryManager from './CategoryManager.vue'
 import PackSpecEditor from './PackSpecEditor.vue'
 import IngredientMerge from './IngredientMerge.vue'
 import { loadUnitCatalog, unitLabel } from './unitCatalog'
-import type { PriceUnits } from '../../shared/api'
+import type { DisplayUnit, PriceUnits } from '../../shared/api'
+import { displayName, locale, t } from '../../shared/i18n'
 
 const emit = defineEmits<{ openPrices: [] }>()
 
@@ -54,12 +55,27 @@ let listGeneration = 0
 let detailGeneration = 0
 let disposed = false
 
-const selectedCategoryName = computed(() => categories.value.find(category => category.id === categoryId.value)?.name_zh
-  || categories.value.find(category => category.id === categoryId.value)?.name || '全部分类')
+const selectedCategoryName = computed(() =>
+  displayName(categories.value.find(category => category.id === categoryId.value))
+  || t('ingredients.list.categoryAll'))
 const hasMore = computed(() => nextOffset.value < total.value)
 
+/** 分类名：英文模式印 `name`，缺英文名才回退中文名（「已定的决定」第 4 条）。 */
 function categoryDisplay(category: CategoryRef) {
+  if (locale.value === 'en') return displayName(category)
   return category.name_zh ? `${category.name_zh} / ${category.name}` : category.name
+}
+
+/**
+ * 「1 罐 = 355 毫升」这句话。
+ *
+ * ⚠️ 服务端给的 `display_unit.text` 是**拼好的中文**，英文模式下不能用它。英文这一支
+ * 按 token 和 `per_base` 重拼——两个成分都是数据，不是文案，所以重拼不会和服务端
+ * 算的数对不上（价格页第 1 次用的是同一招）。
+ */
+function displayUnitText(unit: DisplayUnit): string {
+  if (locale.value !== 'en') return unit.text
+  return `1 ${unitText(unit.unit)} = ${unit.per_base} ${unitText(unit.base_unit)}`
 }
 
 async function loadCategories() {
@@ -198,7 +214,8 @@ function openPanel(next: 'create' | 'edit' | 'categories' | 'merge') {
 }
 
 function onMerged(plan: MergePlan) {
-  mergeResult.value = `已合并：${plan.moved_purchase_count} 条采购记录和 ${plan.moved_invoice_line_count} 条单据明细已归入保留的食材。`
+  mergeResult.value = t('ingredients.list.merged',
+    { purchases: plan.moved_purchase_count, lines: plan.moved_invoice_line_count })
   void loadFirstPage()
 }
 
@@ -241,9 +258,9 @@ function blockedDeleteMessage(error: ApiError): string {
   const details = error.details
   const confirmed = details?.confirmed_invoice_lines
   const linked = details?.invoice_linked_purchases
-  if (typeof confirmed === 'number' && confirmed > 0) return `这项食材已有 ${confirmed} 条单据明细确认入库，不能删除。`
-  if (typeof linked === 'number' && linked > 0) return '这项食材有单据入库记录，不能删除。'
-  return '这项食材仍被单据使用，不能删除。'
+  if (typeof confirmed === 'number' && confirmed > 0) return t('ingredients.list.deleteBlockedLines', { n: confirmed })
+  if (typeof linked === 'number' && linked > 0) return t('ingredients.list.deleteBlockedBooked')
+  return t('ingredients.list.deleteBlocked')
 }
 
 onMounted(() => {
@@ -264,86 +281,86 @@ onUnmounted(() => {
   <view class="ingredients-layout">
     <view class="page-heading">
       <view>
-        <text class="eyebrow">LIBRARY / 食材</text>
-        <text class="page-title" role="heading" aria-level="1">食材</text>
-        <text class="muted heading-note">查看和维护标准食材</text>
+        <text class="eyebrow">{{ t('ingredients.list.eyebrow') }}</text>
+        <text class="page-title" role="heading" aria-level="1">{{ t('ingredients.list.title') }}</text>
+        <text class="muted heading-note">{{ t('ingredients.list.caption') }}</text>
       </view>
-      <button class="ui-button" :disabled="categoryState !== 'ready'" @click="openPanel('create')">新增食材</button>
+      <button class="ui-button" :disabled="categoryState !== 'ready'" @click="openPanel('create')">{{ t('ingredients.list.create') }}</button>
     </view>
 
     <view class="filters ui-card">
       <view class="filter-field">
-        <text class="filter-label">搜索食材</text>
-        <input class="ui-input" :value="keyword" placeholder="搜索英文名、中文名或备注" aria-label="搜索食材" @input="onKeywordInput" />
+        <text class="filter-label">{{ t('ingredients.list.searchLabel') }}</text>
+        <input class="ui-input" :value="keyword" :placeholder="t('ingredients.list.searchPlaceholder')" :aria-label="t('ingredients.list.searchLabel')" @input="onKeywordInput" />
       </view>
       <view class="filter-field category-field">
-        <text class="filter-label">分类</text>
-        <button class="ui-input picker-value" :disabled="categoryState !== 'ready'" :aria-expanded="showCategoryChoices" aria-label="筛选分类" @click="showCategoryChoices = !showCategoryChoices">{{ selectedCategoryName }} <text aria-hidden="true">⌄</text></button>
+        <text class="filter-label">{{ t('ingredients.list.categoryLabel') }}</text>
+        <button class="ui-input picker-value" :disabled="categoryState !== 'ready'" :aria-expanded="showCategoryChoices" :aria-label="t('ingredients.list.categoryFilterLabel')" @click="showCategoryChoices = !showCategoryChoices">{{ selectedCategoryName }} <text aria-hidden="true">⌄</text></button>
         <view v-if="showCategoryChoices" class="category-options ui-card">
-          <button class="category-option" :aria-current="categoryId === null ? 'true' : undefined" @click="chooseCategory(null)">全部分类</button>
-          <button v-for="category in categories" :key="category.id" class="category-option" :aria-current="category.id === categoryId ? 'true' : undefined" @click="chooseCategory(category.id)">{{ category.name_zh || category.name }}</button>
+          <button class="category-option" :aria-current="categoryId === null ? 'true' : undefined" @click="chooseCategory(null)">{{ t('ingredients.list.categoryAll') }}</button>
+          <button v-for="category in categories" :key="category.id" class="category-option" :aria-current="category.id === categoryId ? 'true' : undefined" @click="chooseCategory(category.id)">{{ displayName(category) }}</button>
         </view>
       </view>
-      <button class="never-filter" :aria-pressed="neverPurchased" @click="toggleNeverPurchased">{{ neverPurchased ? '☑' : '□' }} 从没买过</button>
+      <button class="never-filter" :aria-pressed="neverPurchased" @click="toggleNeverPurchased">{{ neverPurchased ? '☑' : '□' }} {{ t('ingredients.list.neverPurchased') }}</button>
     </view>
-    <text class="filter-help">已作废的采购记录仍算买过；已有单据入库记录的食材不能删除。</text>
+    <text class="filter-help">{{ t('ingredients.list.filterHelp') }}</text>
     <view v-if="mergeResult" class="selection-note" role="status">{{ mergeResult }}</view>
-    <view v-if="categoryState === 'loading'" class="minor-status" role="status">正在读取分类…</view>
+    <view v-if="categoryState === 'loading'" class="minor-status" role="status">{{ t('ingredients.list.categoryLoading') }}</view>
     <view v-else-if="categoryState === 'error'" class="minor-status error-state" role="alert">
-      分类读取失败：{{ categoryError }} <button class="text-button" @click="loadCategories">重试分类</button>
+      {{ t('ingredients.list.categoryFailed', { message: categoryError }) }} <button class="text-button" @click="loadCategories">{{ t('ingredients.list.categoryRetry') }}</button>
     </view>
     <view class="local-actions">
-      <button class="text-button" :disabled="categoryState !== 'ready'" @click="openPanel('categories')">分类管理</button>
-      <button class="text-button" @click="emit('openPrices')">价格</button>
+      <button class="text-button" :disabled="categoryState !== 'ready'" @click="openPanel('categories')">{{ t('ingredients.list.manageCategories') }}</button>
+      <button class="text-button" @click="emit('openPrices')">{{ t('ingredients.list.prices') }}</button>
     </view>
 
     <view class="ui-card list-card">
-      <view class="list-head"><text>食材名称</text><text>分类</text><text>价格按什么单位算</text></view>
-      <view v-if="listState === 'loading'" class="state-panel" role="status">正在读取食材…</view>
+      <view class="list-head"><text>{{ t('ingredients.list.headName') }}</text><text>{{ t('ingredients.list.headCategory') }}</text><text>{{ t('ingredients.list.headBaseUnit') }}</text></view>
+      <view v-if="listState === 'loading'" class="state-panel" role="status">{{ t('ingredients.list.loading') }}</view>
       <view v-else-if="listState === 'error'" class="state-panel error-state" role="alert">
-        <text>食材读取失败：{{ listError }}</text>
-        <button class="ui-button secondary" @click="loadFirstPage">重试</button>
+        <text>{{ t('ingredients.list.failed', { message: listError }) }}</text>
+        <button class="ui-button secondary" @click="loadFirstPage">{{ t('ingredients.list.retry') }}</button>
       </view>
-      <view v-else-if="items.length === 0" class="state-panel" role="status">没有符合条件的食材。可换个关键词、分类或筛选再试。</view>
+      <view v-else-if="items.length === 0" class="state-panel" role="status">{{ t('ingredients.list.empty') }}</view>
       <template v-else>
-        <button v-for="item in items" :key="item.id" class="list-row" :aria-label="`查看 ${item.name} 的详情`" @click="openDetail(item.id)">
+        <button v-for="item in items" :key="item.id" class="list-row" :aria-label="t('ingredients.list.rowLabel', { name: displayName(item) })" @click="openDetail(item.id)">
           <view class="name-cell">
             <text class="item-title">{{ item.name }}</text>
             <text v-if="item.name_zh" class="item-secondary">{{ item.name_zh }}</text>
-            <text v-if="item.specification" class="item-secondary">备注：{{ item.specification }}</text>
+            <text v-if="item.specification" class="item-secondary">{{ t('ingredients.list.rowNote', { text: item.specification }) }}</text>
           </view>
-          <text class="cell-text"><text class="mobile-label">分类 · </text>{{ categoryDisplay(item.category) }}</text>
-          <text class="cell-text"><text class="mobile-label">价格按什么单位算 · </text>{{ unitText(item.base_unit) }}</text>
+          <text class="cell-text"><text class="mobile-label">{{ t('ingredients.list.headCategory') }} · </text>{{ categoryDisplay(item.category) }}</text>
+          <text class="cell-text"><text class="mobile-label">{{ t('ingredients.list.headBaseUnit') }} · </text>{{ unitText(item.base_unit) }}</text>
         </button>
       </template>
     </view>
 
     <view v-if="listState === 'ready' && items.length" class="pagination" role="status">
-      <text>已显示 {{ items.length }} / {{ total }} 种食材</text>
-      <button v-if="hasMore" class="ui-button secondary" :disabled="loadingMore" @click="loadMore">{{ loadingMore ? '正在加载…' : '加载更多' }}</button>
-      <view v-if="moreError" class="error-state" role="alert">加载更多失败：{{ moreError }}；可重试。</view>
+      <text>{{ t('ingredients.list.shown', { n: items.length, total }) }}</text>
+      <button v-if="hasMore" class="ui-button secondary" :disabled="loadingMore" @click="loadMore">{{ loadingMore ? t('ingredients.list.loadingMore') : t('ingredients.list.loadMore') }}</button>
+      <view v-if="moreError" class="error-state" role="alert">{{ t('ingredients.list.moreFailed', { message: moreError }) }}</view>
     </view>
 
     <view v-if="selectedId !== null" class="detail-overlay" @click.self="closeDetail">
-      <view class="detail-panel ui-card" role="dialog" aria-modal="true" aria-label="食材详情">
-        <view class="detail-top"><text class="eyebrow">食材详情</text><button class="text-button" @click="closeDetail">关闭</button></view>
-        <view v-if="detailState === 'loading'" role="status">正在读取详情…</view>
+      <view class="detail-panel ui-card" role="dialog" aria-modal="true" :aria-label="t('ingredients.list.detailLabel')">
+        <view class="detail-top"><text class="eyebrow">{{ t('ingredients.list.detailEyebrow') }}</text><button class="text-button" @click="closeDetail">{{ t('ingredients.list.close') }}</button></view>
+        <view v-if="detailState === 'loading'" role="status">{{ t('ingredients.list.detailLoading') }}</view>
         <view v-else-if="detailState === 'error'" class="error-state" role="alert">
-          <text>详情读取失败：{{ detailError }}</text>
-          <button class="ui-button secondary" @click="openDetail(selectedId)">重试</button>
+          <text>{{ t('ingredients.list.detailFailed', { message: detailError }) }}</text>
+          <button class="ui-button secondary" @click="openDetail(selectedId)">{{ t('ingredients.list.retry') }}</button>
         </view>
         <view v-else-if="detail" class="detail-fields">
-          <text class="detail-name">{{ detail.name }}</text>
-          <view><text class="detail-label">中文名</text><text>{{ detail.name_zh || '未填写' }}</text></view>
-          <view><text class="detail-label">分类</text><text>{{ categoryDisplay(detail.category) }}</text></view>
-          <view><text class="detail-label">价格按什么单位算</text><text>{{ unitText(detail.base_unit) }}</text></view>
+          <text class="detail-name">{{ displayName(detail) }}</text>
+          <view><text class="detail-label">{{ locale === 'en' ? t('ingredients.list.labelNameZh') : t('ingredients.list.labelNameEn') }}</text><text>{{ (locale === 'en' ? detail.name_zh : detail.name) || t('ingredients.list.blank') }}</text></view>
+          <view><text class="detail-label">{{ t('ingredients.list.labelCategory') }}</text><text>{{ categoryDisplay(detail.category) }}</text></view>
+          <view><text class="detail-label">{{ t('ingredients.list.labelBaseUnit') }}</text><text>{{ unitText(detail.base_unit) }}</text></view>
           <!--
             ⚠️ 「平时怎么数」（U24，2026-12-17）：库里按毫升存，人数的是罐。
             这一行从包装规格里派生，没有规格时整行不出现——按磅买的肉不需要这一层。
             只有**单条详情**带这个字段，列表里是 `null`（逐行派生就是 N 次查询）。
           -->
-          <view v-if="detail.display_unit"><text class="detail-label">平时怎么数</text><text>{{ detail.display_unit.text }}</text></view>
-          <view><text class="detail-label">备注</text><text>{{ detail.specification || '未填写' }}</text></view>
+          <view v-if="detail.display_unit"><text class="detail-label">{{ t('ingredients.list.labelDisplayUnit') }}</text><text>{{ displayUnitText(detail.display_unit) }}</text></view>
+          <view><text class="detail-label">{{ t('ingredients.list.labelNote') }}</text><text>{{ detail.specification || t('ingredients.list.blank') }}</text></view>
           <!--
             ⚠️ 「改过去定下的规格」就在这儿，**不用退出去再找**（用户 2026-12-17 Q9：
             「必须退出去，前往食材详情页改，太麻烦了」）。改完只影响以后的采购，
@@ -351,21 +368,21 @@ onUnmounted(() => {
           -->
           <PackSpecEditor :key="detail.id" :food-item-id="detail.id" :base-unit="detail.base_unit" />
           <view class="detail-actions">
-            <button class="ui-button secondary" @click="openPanel('edit')">编辑食材</button>
-            <button class="ui-button secondary" @click="openPanel('merge')">合并重复食材</button>
-            <button class="ui-button ghost danger" @click="confirmDelete = true">删除食材</button>
+            <button class="ui-button secondary" @click="openPanel('edit')">{{ t('ingredients.list.edit') }}</button>
+            <button class="ui-button secondary" @click="openPanel('merge')">{{ t('ingredients.list.merge') }}</button>
+            <button class="ui-button ghost danger" @click="confirmDelete = true">{{ t('ingredients.list.delete') }}</button>
           </view>
           <text v-if="deleteError" class="error-state" role="alert">{{ deleteError }}</text>
           <view v-if="confirmDelete" class="delete-check">
-            <text>确定删除「{{ detail.name }}」？没有单据入库记录时，相关的独立采购历史也会一并删除。</text>
-            <view class="detail-actions"><button class="ui-button secondary" @click="confirmDelete = false">取消</button><button class="ui-button danger-solid" :disabled="deleting" @click="removeDetail">{{ deleting ? '删除中…' : '确认删除' }}</button></view>
+            <text>{{ t('ingredients.list.deleteAsk', { name: displayName(detail) }) }}</text>
+            <view class="detail-actions"><button class="ui-button secondary" @click="confirmDelete = false">{{ t('ingredients.list.cancel') }}</button><button class="ui-button danger-solid" :disabled="deleting" @click="removeDetail">{{ deleting ? t('ingredients.list.deleting') : t('ingredients.list.deleteConfirm') }}</button></view>
           </view>
         </view>
       </view>
     </view>
 
     <view v-if="panel" class="detail-overlay" @click.self="closePanel">
-      <view class="detail-panel ui-card" :class="{ 'merge-dialog': panel === 'merge' }" role="dialog" aria-modal="true" :aria-label="panel === 'categories' ? '分类管理' : panel === 'merge' ? '合并重复食材' : '食材表单'">
+      <view class="detail-panel ui-card" :class="{ 'merge-dialog': panel === 'merge' }" role="dialog" aria-modal="true" :aria-label="panel === 'categories' ? t('ingredients.list.manageCategories') : panel === 'merge' ? t('ingredients.list.merge') : t('ingredients.list.formLabel')">
         <IngredientForm v-if="panel === 'create'" :categories="categories" @saved="onSaved" @cancel="panel = null" @open-existing="onOpenExisting" />
         <IngredientForm v-else-if="panel === 'edit' && detail" :key="detail.id" :item="detail" :categories="categories" @saved="onSaved" @cancel="panel = null" @open-existing="onOpenExisting" />
         <CategoryManager v-else-if="panel === 'categories'" :categories="categories" @changed="refreshCategories" @close="panel = null" />

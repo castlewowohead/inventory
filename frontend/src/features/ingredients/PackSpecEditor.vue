@@ -31,6 +31,7 @@ import {
 } from '../../shared/api'
 import UnitPicker from './UnitPicker.vue'
 import { isPackageUnit, loadUnitCatalog, resetUnitCatalog, unitLabel } from './unitCatalog'
+import { locale, t } from '../../shared/i18n'
 
 const props = defineProps<{ foodItemId: number; baseUnit: string }>()
 
@@ -49,6 +50,8 @@ const preview = ref<PackChainPreview | null>(null)
 const saving = ref(false)
 const saveError = ref('')
 const saved = ref('')
+/** 预览里的 `reason` 是不是 `errorMessage()` 来的（那一支已经是当前语言，别再翻）。 */
+const previewFromError = ref(false)
 let previewSerial = 0
 
 function label(token: string | null | undefined): string {
@@ -175,14 +178,48 @@ async function refreshPreview() {
     const next = await previewPackChain({
       purchase_unit: editingUnit.value, base_unit: props.baseUnit, levels: filledLevels.value,
     })
-    if (serial === previewSerial) preview.value = next
+    if (serial === previewSerial) { preview.value = next; previewFromError.value = false }
   } catch (cause) {
     if (serial === previewSerial) {
+      previewFromError.value = true
       preview.value = { ok: false, text: null, pack_size: null, pack_unit: null,
         reason: errorMessage(cause), needs_more_levels: false, max_levels: 4 }
     }
   }
 }
+
+/**
+ * 服务端折出来的那句话。
+ *
+ * ⚠️ 服务端的 `text` 是**拼好的中文**，英文模式按同样的形状重拼：每一级的数字是人填的，
+ * 乘积取服务端算的 `pack_size`——前端一次乘除都不做。和 `chainText()` 同一个形状，
+ * 区别只是这一个多一个 `= 乘积` 的尾巴。
+ */
+const previewText = computed(() => {
+  const shown = preview.value
+  if (!shown?.ok || !shown.text) return ''
+  const chain = filledLevels.value
+  if (locale.value !== 'en' || !chain.length || !editingUnit.value) return shown.text
+  const head = `${chain[0].pack_size} ${label(chain[0].pack_unit)}`
+  const middle = chain.slice(1)
+    .map((level, i) => ` × ${level.pack_size} ${label(level.pack_unit)}/${label(chain[i].pack_unit)}`)
+    .join('')
+  const tail = chain.length > 1 ? ` = ${shown.pack_size} ${label(shown.pack_unit)}` : ''
+  return t('ingredients.pack.chainText', { unit: label(editingUnit.value), text: head + middle + tail })
+})
+
+/**
+ * 「还差一级」那句话。理由同 `PackSpecConfirm.vue`：预览接口只回 `reason` 和
+ * `needs_more_levels`，不带 code，而界面自己的两道闸让它只走得到这两种。
+ */
+const previewReason = computed(() => {
+  const shown = preview.value
+  if (!shown || shown.ok || !shown.reason) return ''
+  const last = filledLevels.value[filledLevels.value.length - 1]?.pack_unit
+  if (locale.value !== 'en' || previewFromError.value || !last) return shown.reason
+  return t(shown.needs_more_levels ? 'ingredients.pack.needsMoreLevels' : 'ingredients.pack.incompatible',
+    { from: label(last), to: label(props.baseUnit) })
+})
 
 function setLevelUnit(index: number, unit: string) {
   draft.value[index].unit = unit
@@ -210,16 +247,16 @@ async function save() {
   saveError.value = ''
   for (const [index, level] of draft.value.entries()) {
     if (!/^\d+(?:\.\d{1,4})?$/.test(level.size.trim()) || Number(level.size) <= 0) {
-      saveError.value = `第 ${index + 1} 行要填一个大于 0 的数字，最多四位小数。`
+      saveError.value = t('ingredients.specEditor.badNumber', { n: index + 1 })
       return
     }
     if (!level.unit) {
-      saveError.value = `第 ${index + 1} 行还没挑单位：一${label(outerOf(index))}里装的是什么。`
+      saveError.value = t('ingredients.specEditor.noUnitAt', { n: index + 1, unit: label(outerOf(index)) })
       return
     }
   }
   if (!preview.value?.ok) {
-    saveError.value = preview.value?.reason || '这条规格还算不出每单位多少钱，请检查上面几行。'
+    saveError.value = previewReason.value || t('ingredients.specEditor.cannotCollapse')
     return
   }
   saving.value = true
@@ -228,7 +265,7 @@ async function save() {
     await savePackSpecChain({
       food_item_id: props.foodItemId, purchase_unit: unit, levels: filledLevels.value,
     })
-    saved.value = `已改成：${preview.value.text ?? ''}。以后按${label(unit)}买的采购都按这个算，已入库的那些一笔都没动。`
+    saved.value = t('ingredients.specEditor.saved', { text: previewText.value, unit: label(unit) })
     cancelEdit()
     await load()
   } catch (cause) {
@@ -243,63 +280,63 @@ function retryUnits() { resetUnitCatalog(); catalog.value = null; void load() }
 
 <template>
   <view class="spec-editor">
-    <text class="spec-title">按箱 / 袋 / 瓶买的时候，一件里有多少</text>
-    <text v-if="loading" class="spec-muted" role="status">正在读以前记过的规格…</text>
+    <text class="spec-title">{{ t('ingredients.specEditor.title') }}</text>
+    <text v-if="loading" class="spec-muted" role="status">{{ t('ingredients.specEditor.loading') }}</text>
     <view v-else-if="failure" class="spec-error" role="alert">
-      {{ failure }} <button class="spec-link" @click="load">重试</button>
+      {{ failure }} <button class="spec-link" @click="load">{{ t('ingredients.specEditor.retry') }}</button>
     </view>
     <template v-else>
       <text v-if="saved" class="spec-success" role="status">{{ saved }}</text>
       <text v-if="!chains.length" class="spec-muted">
-        还没记过。下次按箱或按袋买这样东西时，入库前会问一次一件里有多少，填完就记在这儿。
+        {{ t('ingredients.specEditor.empty') }}
       </text>
       <view v-for="chain in chains" :key="chain.purchaseUnit" class="spec-row">
         <template v-if="editingUnit !== chain.purchaseUnit">
           <view class="spec-head">
             <text class="spec-value">{{ chainText(chain) }}</text>
-            <button class="ui-button secondary" @click="startEdit(chain)">改规格</button>
+            <button class="ui-button secondary" @click="startEdit(chain)">{{ t('ingredients.specEditor.edit') }}</button>
           </view>
-          <text v-if="chain.sourceName" class="spec-muted">这是「{{ chain.sourceName }}」家的包装。别家按不限供应商那条算。</text>
-          <text v-else class="spec-muted">不限供应商。</text>
+          <text v-if="chain.sourceName" class="spec-muted">{{ t('ingredients.specEditor.forSource', { name: chain.sourceName }) }}</text>
+          <text v-else class="spec-muted">{{ t('ingredients.specEditor.anySource') }}</text>
           <!-- 链子没走到能比价的单位 = 这条食材算不出价格，这句话要说死。 -->
           <text v-if="!chainReaches(chain)" class="spec-warn" role="alert">
-            这条链停在「{{ label(chain.levels[chain.levels.length - 1].pack_unit) }}」上，还没说到{{ label(baseUnit) }}，所以按{{ label(chain.purchaseUnit) }}买的采购现在算不出价格。点「改规格」再加一级。
+            {{ t('ingredients.specEditor.notReaching', { last: label(chain.levels[chain.levels.length - 1].pack_unit), base: label(baseUnit), unit: label(chain.purchaseUnit) }) }}
           </text>
         </template>
         <template v-else>
-          <text class="spec-value">1 {{ label(chain.purchaseUnit) }} = ？</text>
+          <text class="spec-value">{{ t('ingredients.specEditor.editingHead', { unit: label(chain.purchaseUnit) }) }}</text>
           <view v-for="(level, index) in draft" :key="index" class="spec-level">
             <view class="spec-line">
-              <text class="spec-lead">1 {{ label(outerOf(index)) }} =</text>
-              <input v-model="level.size" class="ui-input spec-number" :aria-label="`一${label(outerOf(index))}里有多少`"
-                inputmode="decimal" placeholder="例如 24" @blur="refreshPreview" @confirm="refreshPreview" />
-              <text class="spec-unit">{{ level.unit ? label(level.unit) : '还没挑单位' }}</text>
-              <button v-if="index > 0" class="spec-link spec-drop" @click="dropLevel(index)">去掉这一级</button>
+              <text class="spec-lead">{{ t('ingredients.specEditor.levelLead', { unit: label(outerOf(index)) }) }}</text>
+              <input v-model="level.size" class="ui-input spec-number" :aria-label="t('ingredients.specEditor.levelAria', { unit: label(outerOf(index)) })"
+                inputmode="decimal" :placeholder="t('ingredients.specEditor.levelPlaceholder')" @blur="refreshPreview" @confirm="refreshPreview" />
+              <text class="spec-unit">{{ level.unit ? label(level.unit) : t('ingredients.specEditor.levelNoUnit') }}</text>
+              <button v-if="index > 0" class="spec-link spec-drop" @click="dropLevel(index)">{{ t('ingredients.specEditor.dropLevel') }}</button>
             </view>
             <UnitPicker :model-value="level.unit" :catalog="catalog"
-              :label="`一${label(outerOf(index))}里装的是什么`" :exclude="excludeAt(index)"
+              :label="t('ingredients.specEditor.levelPickerLabel', { unit: label(outerOf(index)) })" :exclude="excludeAt(index)"
               :failure="failure || null" @update:model-value="value => setLevelUnit(index, value)"
               @retry="retryUnits" />
           </view>
           <!-- 服务端折出来的那句话。填到一半时它回的是「还差一级」，不是错误。 -->
-          <text v-if="preview?.ok" class="spec-success" role="status">{{ preview.text }}</text>
+          <text v-if="preview?.ok" class="spec-success" role="status">{{ previewText }}</text>
           <view v-else-if="preview?.reason" class="spec-warn" role="status">
-            {{ preview.reason }}
-            <button v-if="preview.needs_more_levels && canAddLevel" class="spec-link" @click="addLevel">再加一级</button>
+            {{ previewReason }}
+            <button v-if="preview.needs_more_levels && canAddLevel" class="spec-link" @click="addLevel">{{ t('ingredients.specEditor.addLevel') }}</button>
           </view>
           <button v-if="canAddLevel && !(preview && !preview.ok && preview.needs_more_levels)"
             class="spec-link" @click="addLevel">
-            再加一级：说一{{ label(filledLevels[filledLevels.length - 1]?.pack_unit) }}里装多少
+            {{ t('ingredients.specEditor.addLevelLong', { unit: label(filledLevels[filledLevels.length - 1]?.pack_unit) }) }}
           </button>
           <!--
             ⚠️ 这句话必须在**保存按钮旁边**，不是存完之后才说：人按下去之前就该知道
             这一下动的是什么、不动什么。
           -->
-          <text class="spec-muted">改完只影响以后的采购。这条食材已经入库的那些记录，记的是当时确认过的规格，一笔都不会动。</text>
+          <text class="spec-muted">{{ t('ingredients.specEditor.scopeNote') }}</text>
           <text v-if="saveError" class="spec-error" role="alert">{{ saveError }}</text>
           <view class="spec-actions">
-            <button class="ui-button" :disabled="saving" @click="save">{{ saving ? '保存中…' : '保存规格' }}</button>
-            <button class="ui-button secondary" :disabled="saving" @click="cancelEdit">取消</button>
+            <button class="ui-button" :disabled="saving" @click="save">{{ saving ? t('ingredients.specEditor.saving') : t('ingredients.specEditor.save') }}</button>
+            <button class="ui-button secondary" :disabled="saving" @click="cancelEdit">{{ t('ingredients.specEditor.cancel') }}</button>
           </view>
         </template>
       </view>
@@ -322,7 +359,7 @@ function retryUnits() { resetUnitCatalog(); catalog.value = null; void load() }
 .spec-level { display: flex; flex-direction: column; gap: 8px; }
 .spec-line, .spec-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .spec-lead { font-size: 16px; font-weight: 650; }
-.spec-number { width: 120px; }
+.spec-number { width: 150px; }
 .spec-unit { font-size: 16px; font-weight: 650; }
 .spec-drop { margin-left: auto; }
 /* 点击区 ≥44px（`PRODUCT.md` 硬要求）。 */

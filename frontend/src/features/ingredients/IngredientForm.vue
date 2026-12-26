@@ -5,6 +5,7 @@ import type { Category, FoodItem, PackDecision, PriceUnits } from '../../shared/
 import PackSpecConfirm from './PackSpecConfirm.vue'
 import UnitPicker from './UnitPicker.vue'
 import { canBeBaseUnit, loadUnitCatalog, resetUnitCatalog, unitDisplayLabel, unitLabel } from './unitCatalog'
+import { displayName, t } from '../../shared/i18n'
 
 const props = defineProps<{ item?: FoodItem | null; categories: Category[]; existingActionLabel?: string }>()
 const emit = defineEmits<{ saved: [item: FoodItem]; cancel: []; openExisting: [id: number] }>()
@@ -27,8 +28,10 @@ const saving = ref(false)
 const formError = ref('')
 const fieldErrors = ref<Record<string, string>>({})
 const existing = ref<{ id: number; name: string; name_zh: string | null } | null>(null)
-const categoryLabel = computed(() => props.categories.find(category => category.id === categoryId.value)?.name_zh
-  || props.categories.find(category => category.id === categoryId.value)?.name || '选择分类')
+const chosenCategory = computed(() => props.categories.find(category => category.id === categoryId.value) ?? null)
+/** 分类名：英文模式印 `name`，缺英文名才回退中文名（「已定的决定」第 4 条）。 */
+const categoryLabel = computed(() =>
+  displayName(chosenCategory.value) || t('ingredients.form.categoryPlaceholder'))
 const baseUnitLabel = computed(() => unitDisplayLabel(catalog.value, baseUnit.value))
 const retiredLabel = computed(() => unitLabel(catalog.value, retiredBaseUnit.value))
 
@@ -83,9 +86,9 @@ function selectPurchaseUnit(unit: string) {
 
 function validate() {
   const errors: Record<string, string> = {}
-  if (!name.value.trim()) errors.name = '请填写英文名。'
-  if (!categoryId.value) errors.category_id = '请选择分类。'
-  if (!canBeBaseUnit(catalog.value, baseUnit.value)) errors.base_unit = '请在下面挑一个单位。'
+  if (!name.value.trim()) errors.name = t('ingredients.form.nameRequired')
+  if (!categoryId.value) errors.category_id = t('ingredients.form.categoryRequired')
+  if (!canBeBaseUnit(catalog.value, baseUnit.value)) errors.base_unit = t('ingredients.form.baseUnitRequired')
   fieldErrors.value = errors
   return Object.keys(errors).length === 0
 }
@@ -94,7 +97,7 @@ async function save() {
   formError.value = ''
   existing.value = null
   if (!validate() || saving.value) return
-  if (packPending.value) { formError.value = '请先确认包装规格，或选择「不知道，稍后补」。'; return }
+  if (packPending.value) { formError.value = t('ingredients.form.packPending'); return }
   saving.value = true
   try {
     const data = {
@@ -137,17 +140,17 @@ async function save() {
 
 <template>
   <view class="form-fields">
-    <text class="form-title">{{ item ? '编辑食材' : '新增食材' }}</text>
+    <text class="form-title">{{ item ? t('ingredients.form.titleEdit') : t('ingredients.form.titleCreate') }}</text>
     <view class="field">
-      <text class="field-label">英文名 *</text>
-      <input v-model="name" class="ui-input" aria-label="英文名" placeholder="例如 Chicken Breast" />
+      <text class="field-label">{{ t('ingredients.form.nameLabel') }}</text>
+      <input v-model="name" class="ui-input" :aria-label="t('ingredients.form.nameAria')" :placeholder="t('ingredients.form.namePlaceholder')" />
       <text v-if="fieldErrors.name" class="field-error" role="alert">{{ fieldErrors.name }}</text>
     </view>
     <view class="field">
-      <text class="field-label">分类 *</text>
-      <button class="ui-input select-button" aria-label="选择分类" :aria-expanded="openMenu === 'category'" @click="toggleMenu('category')">{{ categoryLabel }} <text aria-hidden="true">⌄</text></button>
+      <text class="field-label">{{ t('ingredients.form.categoryLabel') }}</text>
+      <button class="ui-input select-button" :aria-label="t('ingredients.form.categoryAria')" :aria-expanded="openMenu === 'category'" @click="toggleMenu('category')">{{ categoryLabel }} <text aria-hidden="true">⌄</text></button>
       <view v-if="openMenu === 'category'" class="option-list ui-card">
-        <button v-for="category in categories" :key="category.id" class="option" @click="selectCategory(category.id)">{{ category.name_zh || category.name }}</button>
+        <button v-for="category in categories" :key="category.id" class="option" @click="selectCategory(category.id)">{{ displayName(category) }}</button>
       </view>
       <text v-if="fieldErrors.category_id" class="field-error" role="alert">{{ fieldErrors.category_id }}</text>
     </view>
@@ -162,15 +165,15 @@ async function save() {
          撤掉之后这一格只剩 12 个能互相比较的单位，一行半就排完了。
     -->
     <view class="field">
-      <text class="field-label">价格按什么单位算 *</text>
-      <text class="field-help">选了什么，这个食材的价格就按什么比：选「磅」就是每磅多少钱。按箱 / 瓶 / 袋买的货也选这里的单位——一箱里有多少，下面那一格填。</text>
+      <text class="field-label">{{ t('ingredients.form.baseUnitLabel') }}</text>
+      <text class="field-help">{{ t('ingredients.form.baseUnitHelp') }}</text>
       <text v-if="retiredBaseUnit" class="field-retired" role="alert">
-        这条食材原先按「{{ retiredLabel }}」记。这个口径已经作废：{{ retiredLabel }}有大有小，供应商装少一点，单价看起来一分都不会涨。请在下面挑一个能比较的单位，再到详情页填一条「1 {{ retiredLabel }} = 多少」的换算。
+        {{ t('ingredients.form.retired', { unit: retiredLabel }) }}
       </text>
-      <UnitPicker :model-value="baseUnit" :catalog="catalog" label="价格按什么单位算"
+      <UnitPicker :model-value="baseUnit" :catalog="catalog" :label="t('ingredients.form.baseUnitAria')"
         :only-base-units="true" :loading="unitsLoading" :failure="unitsError || null"
         @update:model-value="selectUnit" @retry="retryUnits" />
-      <text v-if="baseUnit && !retiredBaseUnit" class="field-chosen" role="status">已选：{{ baseUnitLabel }}</text>
+      <text v-if="baseUnit && !retiredBaseUnit" class="field-chosen" role="status">{{ t('ingredients.form.chosen', { unit: baseUnitLabel }) }}</text>
       <text v-if="fieldErrors.base_unit" class="field-error" role="alert">{{ fieldErrors.base_unit }}</text>
     </view>
     <template v-if="!item">
@@ -180,45 +183,45 @@ async function save() {
         之后一定走不通的死路。
       -->
       <button class="more-button" :aria-expanded="showPackaging" @click="showPackaging = !showPackaging">
-        {{ showPackaging ? '收起包装规格' : '发票按箱 / 包 / 袋买？说一下一箱里有多少（可稍后填）' }}
+        {{ showPackaging ? t('ingredients.form.packToggleOpen') : t('ingredients.form.packToggleClosed') }}
       </button>
       <template v-if="showPackaging">
         <view class="field">
-          <text class="field-label">发票按哪种包装买</text>
-          <UnitPicker :model-value="purchaseUnit" :catalog="catalog" label="发票按哪种包装买"
+          <text class="field-label">{{ t('ingredients.form.purchaseUnitLabel') }}</text>
+          <UnitPicker :model-value="purchaseUnit" :catalog="catalog" :label="t('ingredients.form.purchaseUnitLabel')"
             :only-groups="['package']" :loading="unitsLoading" :failure="unitsError || null"
             @update:model-value="selectPurchaseUnit" @retry="retryUnits" />
         </view>
         <view v-if="purchaseUnit" class="field">
-          <text class="field-label">供应商（可不填）</text>
-          <input v-model="sourceName" class="ui-input" aria-label="供应商" placeholder="此规格属于哪家供应商" />
+          <text class="field-label">{{ t('ingredients.form.sourceLabel') }}</text>
+          <input v-model="sourceName" class="ui-input" :aria-label="t('ingredients.form.sourceAria')" :placeholder="t('ingredients.form.sourcePlaceholder')" />
           <PackSpecConfirm :purchase-unit="purchaseUnit" :base-unit="baseUnit"
             :source-name="sourceName" :description="specification || name" :ready="true"
             @decision="packDecision = $event" @pending="packPending = $event" />
         </view>
       </template>
     </template>
-    <button class="more-button" :aria-expanded="showMore" @click="showMore = !showMore">{{ showMore ? '收起更多信息' : '更多信息：中文名与备注' }}</button>
+    <button class="more-button" :aria-expanded="showMore" @click="showMore = !showMore">{{ showMore ? t('ingredients.form.moreOpen') : t('ingredients.form.moreClosed') }}</button>
     <template v-if="showMore">
       <view class="field">
-        <text class="field-label">中文名</text>
-        <input v-model="nameZh" class="ui-input" aria-label="中文名" placeholder="可选" />
+        <text class="field-label">{{ t('ingredients.form.nameZhLabel') }}</text>
+        <input v-model="nameZh" class="ui-input" :aria-label="t('ingredients.form.nameZhAria')" :placeholder="t('ingredients.form.optional')" />
         <text v-if="fieldErrors.name_zh" class="field-error" role="alert">{{ fieldErrors.name_zh }}</text>
       </view>
       <view class="field">
-        <text class="field-label">备注</text>
-        <input v-model="specification" class="ui-input" aria-label="备注" placeholder="可选" />
+        <text class="field-label">{{ t('ingredients.form.noteLabel') }}</text>
+        <input v-model="specification" class="ui-input" :aria-label="t('ingredients.form.noteAria')" :placeholder="t('ingredients.form.optional')" />
         <text v-if="fieldErrors.specification" class="field-error" role="alert">{{ fieldErrors.specification }}</text>
       </view>
     </template>
     <text v-if="formError" class="field-error" role="alert">{{ formError }}</text>
     <view v-if="existing" class="existing-card" role="status">
-      <text>已有食材：{{ existing.name }}{{ existing.name_zh ? `（${existing.name_zh}）` : '' }}</text>
-      <button class="ui-button secondary" @click="emit('openExisting', existing.id)">{{ existingActionLabel || '打开已有食材' }}</button>
+      <text>{{ t('ingredients.form.existing', { name: displayName(existing) }) }}</text>
+      <button class="ui-button secondary" @click="emit('openExisting', existing.id)">{{ existingActionLabel || t('ingredients.form.openExisting') }}</button>
     </view>
     <view class="form-actions">
-      <button class="ui-button secondary" :disabled="saving" @click="emit('cancel')">取消</button>
-      <button class="ui-button" :disabled="saving" @click="save">{{ saving ? '保存中…' : '保存食材' }}</button>
+      <button class="ui-button secondary" :disabled="saving" @click="emit('cancel')">{{ t('ingredients.form.cancel') }}</button>
+      <button class="ui-button" :disabled="saving" @click="save">{{ saving ? t('ingredients.form.saving') : t('ingredients.form.save') }}</button>
     </view>
   </view>
 </template>

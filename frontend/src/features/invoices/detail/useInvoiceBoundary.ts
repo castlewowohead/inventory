@@ -12,6 +12,7 @@ import {
 } from '../../../shared/api'
 import { confirmAction } from './confirmAction'
 import type { InvoiceStore } from './types'
+import { t } from '../../../shared/i18n'
 
 export interface BoundaryDeps {
   /** 整张并走之后这张草稿已经作废，主文件据此换到目标单据上。 */
@@ -85,8 +86,8 @@ export function useInvoiceBoundary(store: InvoiceStore, deps: BoundaryDeps) {
         return
       }
       boundaryNote.value = result.created
-        ? `已拆出单据 #${result.target_invoice_id}。两张的单据总额都已清空，请各自照纸面填。`
-        : `已并入单据 #${result.target_invoice_id}。单据总额已清空，请照纸面填。`
+        ? t('invoices.boundary.splitDone', { id: result.target_invoice_id })
+        : t('invoices.boundary.mergeDone', { id: result.target_invoice_id })
       store.emitSaved()
       await store.refreshQuiet()
       await loadMergeCandidates()
@@ -99,17 +100,15 @@ export function useInvoiceBoundary(store: InvoiceStore, deps: BoundaryDeps) {
 
   async function splitSelected() {
     if (!canSplit.value) return
-    if (!await confirmAction('拆成另一张单据',
-      '选中的页会变成一张新的单据。两张的单据总额都会清空，需要各自照纸面重新填。')) return
+    if (!await confirmAction(t('invoices.boundary.splitTitle'), t('invoices.boundary.splitText'))) return
     await runReassign(selectedSources.value)
   }
 
   async function mergeIntoTarget() {
     const item = store.invoice.value
     if (!item || mergeTargetId.value === null) return
-    if (!await confirmAction('并入另一张单据',
-      `这张单据的 ${item.intake_sources.length} 页会全部并入单据 #${mergeTargetId.value}，`
-      + '当前单据随即作废。单据总额会清空，需要照纸面重新填。')) return
+    if (!await confirmAction(t('invoices.boundary.mergeTitle'),
+      t('invoices.boundary.mergeText', { n: item.intake_sources.length, id: mergeTargetId.value ?? '' }))) return
     await runReassign(item.intake_sources.map((source) => source.item_id), mergeTargetId.value)
   }
 

@@ -11,6 +11,7 @@ import { computed, ref, watch } from 'vue'
 import { errorMessage, getInvoice, startExtraction, type ExtractionJob } from '../../../shared/api'
 import { confirmAction } from './confirmAction'
 import type { ActionBus, InvoiceStore } from './types'
+import { t } from '../../../shared/i18n'
 
 export interface ExtractionDeps {
   /** 识别失败后「加一行」走的仍是表单那一侧的加行。 */
@@ -60,8 +61,8 @@ export function useExtractionGate(store: InvoiceStore, actions: ActionBus, deps:
   })
 
   const waitingText = computed(() => extractionJobs.value.some((job) => job.status === 'running')
-    ? '正在识别原件，完成后会显示完整的待核对行。'
-    : '原件已保存，正在等待识别。完成后会显示完整的待核对行。')
+    ? t('invoices.extraction.waitingBusy')
+    : t('invoices.extraction.waitingQueued'))
 
   watch(extractionGate, (gate) => {
     if (waitTimer !== null) { clearTimeout(waitTimer); waitTimer = null }
@@ -90,16 +91,16 @@ export function useExtractionGate(store: InvoiceStore, actions: ActionBus, deps:
   async function retryExtraction() {
     if (!await actions.prepare() || !store.invoice.value) return
     const id = store.invoice.value.id
-    if (!await confirmAction('重新识别', '重新识别会更新尚未修改的内容。你已经修改的行会保留，但仍需核对；如果已有明细入库，请先处理这些明细。')) return
+    if (!await confirmAction(t('invoices.extraction.rereadTitle'), t('invoices.extraction.rereadText'))) return
     actions.busy.value = true
     extractionSettling.value = true
     originalOnly.value = false
     manualAfterFailure.value = false
     try {
       await startExtraction(id)
-      actions.note.value = '已开始重新识别。识别完成后，请逐行核对。'
+      actions.note.value = t('invoices.extraction.rereadStarted')
     } catch (error) {
-      actions.error.value = `${errorMessage(error)} 请按最新状态处理后再试。`
+      actions.error.value = t('invoices.extraction.rereadFailed', { message: errorMessage(error) })
     } finally {
       await actions.sync()
       extractionSettling.value = false

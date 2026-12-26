@@ -45,8 +45,8 @@ AI 只填它有把握的内容：多个模型读出的结果一致才自动填�
 再改代码**——不许在代码里先造一个词、回头再补进表。「不再使用」那一列现在同时列中文和英文的
 禁用词（`` `反引号` `` 包着的是英文）。计划见 `frontend/docs/ux-en.md`。
 
-本节往下一共九张表都有了 `English` 列：四张词表、单据状态、上传任务状态、价格页与全站外框那张、
-单据库与整理页那张，以及最后那张**「尚未确认」表——它的中英两边都只是暂定**，那一条单独写在该表下面。
+本节往下一共十张表都有了 `English` 列：四张词表、单据状态、上传任务状态、价格页与全站外框那张、
+单据库与整理页那张、填表页与食材库那张，以及最后那张**「尚未确认」表——它的中英两边都只是暂定**，那一条单独写在该表下面。
 
 2026-12-14 由用户拍板的：
 
@@ -154,6 +154,16 @@ AI 只填它有把握的内容：多个模型读出的结果一致才自动填�
 | **补填** | **Fill in what's missing** | `Fix`、`Add the missing dates and vendors` | 整理页顶上那个按钮（`Fill in what's missing (3)`）和它点开的那个一张一张补的面板。词根就是已拍板的「填表 Fill in」。⚠️ 英文**不提识别失败**：员工不关心是谁没读出来，只关心缺什么要补。躲开 `Fix`——读起来像「这里出错了要修」，而实际上多半只是纸上没印清楚。 |
 | **撤销归档** | **Put it back** | `Undo`、`Mark as a purchase again` | 卡片标成「不是进货单 Not a purchase」之后，归档区里那个把它放回整理板的按钮。⚠️ 英文躲开 `Undo`：整理页顶上「撤销这一步」已经占了 `Undo`（术语表里 **撤销 = Undo**），一页两个 `Undo` 员工分不出撤的是哪一下。 |
 
+2026-12-26 英文版开发计划第 3 次对话拍板的（填表页、入库前确认食材、食材库）。这一批中文
+同样全是现成的，**定的只是英文**；只有最后一行连中文一起改了（见那一行的说明）：
+
+| 用这个词 | English | 不再使用 | 指什么 |
+|---|---|---|---|
+| **此数据正确** / **修改** | **That's right** / **Change it** | `Confirm`、`Looks right`、`Edit`、`Accept` | AI 识别值旁边那一对按钮（填表页的商品名、数量、单价、金额，和单据信息卡上的五格，一共 5 处）。⚠️ 英文躲开 `Confirm`——`Confirmed` 已经是整理卡片上那个标签（第 2 次拍板），一个词两处用员工分不出「我点的这一下」和「别人早定过」。`Looks right` 比中文含糊（读成「看起来像是对的」），`Edit` 是系统腔。 |
+| **一箱里有多少**（包装规格） | **What's in one {单位}?**（整句，不是名词） | `Pack size`、`Case size`、`Packaging spec` | 确认包装规格那一块的标题与正文（`PackSpecConfirm`、`PackSpecEditor`、入库前确认食材三处）。⚠️ 这是**描述，不是新名词**，和「价格按什么单位算 What unit is the price counted by?」同一条取向（2026-12-17 第 7 次网页端 UX 定下的取向）：标题就写 `What's in one case?` / `What's in one bag?`，正文说 `what's in one {unit}`，**不缩写成 `Pack size`**——那正是中文版第 5 次改掉的毛病用英文重犯一遍。导出表头里的「规格 Pack」是**导出文件的列名**，不是界面术语，两者不冲突。 |
+| **待核对** / **已入库** / **已跳过**（行级） | **To check** / **Recorded** / **Skipped** | `Pending`、`Booked`、`Removed`、`Needs a look` | 填表页上每一行右边那个状态标签（`invoice_lines.status` 的 `pending` / `confirmed` / `skipped`）。⚠️ 和**整张单据**那六档是两套，不要混：单据那边是 `Not filled in … Recorded`。三个词根都是已拍板的——核对 `Check`、入库 `Record`、跳过这一行 `Skip this line`，所以行状态和单据状态同词根，员工不用学第二套。躲开 `Pending`（指待处理时已禁用）、`Booked`（被否掉的会计腔）、`Removed`（`Remove` 留给可恢复的动作）。 |
+| **纸面上印的名字（英文）** / **（中文）** / **纸面上的名字线索** | **Name printed in English** / **Name printed in Chinese** / **Name clue on the paper** | 纸面英文商家名、纸面中文商家名、纸面上的商家线索；`Vendor`（指这三格时）、`Merchant` | 原件证据面板上的三个字段名（`evidence.ts` 的 `supplier_english` / `supplier_chinese` / `supplier_evidence`）。⚠️ **这三格和字段名「供应商 Vendor」不是同一回事**（用户 2026-12-26 拍板）：它们说的是「纸上印着什么」，供应商说的是「这一单算谁家的」——同一张纸上印着 `KUN KEE` 而这单记在「坤记」名下是常事。所以英文里**不出现 `Vendor`**。⚠️ **这一行连中文一起改了**：原来的三条都带「商家」，而「商家」2026-12-14 就被划进了「不再使用」。 |
+
 下面这些按现有界面的多数用法提出，**尚未经用户确认**。改各页时如果需要调整，先问用户，再更新本表：
 
 | 用这个词 | English | 不再使用 | 指什么 |
@@ -170,8 +180,10 @@ AI 只填它有把握的内容：多个模型读出的结果一致才自动填�
 界面上不出现以下词：OCR、批次、收口、映射、坐标、行级覆盖、送审。
 英文界面上同样不出现：`OCR`、`batch`、`task`（指上传任务时）、`Review`（指填表时）、`Remove`（指删除时）、
 `mapping`、`coordinates`、`row-level override`、`Price unit`、`Display unit`、`Base unit`、
-`Food item`（指食材时）、`Source`（指供应商时）、`Pending`（指待处理 / 待整理时）、
-`Unsorted`、`Guess`（指系统建议时）。
+`Food item`（指食材时）、`Source`（指供应商时）、`Pending`（指待处理 / 待整理、或指待核对行时）、
+`Unsorted`、`Guess`（指系统建议时）、`Confirm`（指「此数据正确」那一下时）、
+`Pack size` / `Case size`（指一箱里有多少时）、`Booked`（指已入库时）、
+`Merchant`（指纸面上印的名字时）。
 
 ## Evidence on Hand
 

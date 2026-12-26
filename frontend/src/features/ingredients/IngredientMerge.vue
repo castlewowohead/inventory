@@ -2,6 +2,7 @@
 import { computed, onUnmounted, ref } from 'vue'
 import { errorMessage, getFoodItems, mergeFoodItems, previewFoodItemMerge } from '../../shared/api'
 import type { FoodItem, MergePlan } from '../../shared/api'
+import { displayName, locale, t } from '../../shared/i18n'
 
 const props = defineProps<{ target: FoodItem }>()
 const emit = defineEmits<{ close: []; merged: [plan: MergePlan] }>()
@@ -31,18 +32,84 @@ function noteText(value: string) {
   return value.replace(/\*\*/g, '')
 }
 
+function sourceName(foodItemId: unknown): string {
+  const item = preview.value?.sources.find(source => source.food_item.id === foodItemId)?.food_item
+  return displayName(item) || t('ingredients.merge.blockAtItem')
+}
+
+/**
+ * 拦路冲突那句话。
+ *
+ * ⚠️ 服务端的 `blocker.message` 是**中文**，但 `code` 是闭集，而且 `merging.py` 自己写着
+ * 「界面按 code 决定怎么说，不去解析 message」——英文模式正是按 code 重说一遍，
+ * 用的是服务端一并给的 `details`（`food_item_id` / `from_unit` / `to_unit`）。
+ */
+function blockerText(blocker: MergePlan['blockers'][number]) {
+  if (locale.value !== 'en') return blocker.message
+  const d = blocker.details
+  if (blocker.code === 'self_merge') return t('ingredients.merge.blockSelf')
+  if (blocker.code === 'pack_spec_conflict') return t('ingredients.merge.blockPackSpec')
+  if (blocker.code === 'incompatible_base_unit') {
+    return t('ingredients.merge.blockUnit', {
+      from_name: sourceName(d.food_item_id), from: String(d.from_unit),
+      to_name: displayName(preview.value?.target), to: String(d.to_unit),
+    })
+  }
+  return blocker.message
+}
+
 function blockerLocation(blocker: MergePlan['blockers'][number]) {
   const d = blocker.details
-  const item = preview.value?.sources.find((source) => source.food_item.id === d.food_item_id)?.food_item
-  const name = item?.name_zh || item?.name || '所选食材'
+  const name = sourceName(d.food_item_id)
   if (blocker.code === 'pack_spec_conflict') {
-    return `${name} 的旧单位换算记录需要先处理。`
+    return t('ingredients.merge.blockAtPackSpec', { name })
   }
   if (blocker.code === 'incompatible_base_unit') {
-    return `${name} 的单位是 ${d.from_unit}，保留的食材单位是 ${d.to_unit}。`
+    return t('ingredients.merge.blockAtUnit', { name, from: String(d.from_unit), to: String(d.to_unit) })
   }
   return d.food_item_id ? name : ''
 }
+
+/**
+ * 预览里那几条说明。
+ *
+ * ⚠️ 服务端的 `notes` 是**中文，而且不带 code**（三条：合并不可逆、两边有一模一样的箱规、
+ * 比价单位要换）。英文模式不去解析那几句话，而是**按结构化字段重新派生**：
+ * 「不可逆」永远有，所以单独摆在确认按钮旁边；「箱规重复」看
+ * `duplicate_pack_spec_count`；「换比价单位」比 `base_unit`（不同类的那一支会先变成
+ * 拦路冲突，不会同时出说明，所以这里把已拦住的那条排掉）。
+ */
+const planNotes = computed<string[]>(() => {
+  const plan = preview.value
+  if (!plan) return []
+  if (locale.value !== 'en') {
+    return plan.notes.filter(note => !note.includes('无法撤销')).map(noteText)
+  }
+  const out: string[] = []
+  if (plan.sources.some(source => source.duplicate_pack_spec_count > 0)) {
+    out.push(t('ingredients.merge.noteDuplicateSpecs'))
+  }
+  for (const source of plan.sources) {
+    if (source.food_item.base_unit === plan.target.base_unit) continue
+    const blocked = plan.blockers.some(blocker => blocker.code === 'incompatible_base_unit'
+      && blocker.details.food_item_id === source.food_item.id)
+    if (blocked) continue
+    out.push(t('ingredients.merge.noteUnitChange', {
+      name: displayName(source.food_item),
+      from: source.food_item.base_unit, to: plan.target.base_unit,
+    }))
+  }
+  return out
+})
+
+/** 「合并后无法撤销」那一句。服务端固定带一条，英文模式直接用字典里的。 */
+const irreversibleNote = computed(() => {
+  const plan = preview.value
+  if (!plan) return ''
+  if (locale.value === 'en') return t('ingredients.merge.noteIrreversible')
+  return noteText(plan.notes.find(note => note.includes('无法撤销'))
+    || t('ingredients.merge.noteIrreversible'))
+})
 
 function invalidatePreview() {
   ++previewGeneration
@@ -56,7 +123,7 @@ function toggle(item: FoodItem) {
   const existing = selected.value.findIndex(source => source.id === item.id)
   if (existing >= 0) selected.value.splice(existing, 1)
   else if (selected.value.length >= MAX_SOURCES) {
-    selectError.value = `一次最多合并 ${MAX_SOURCES} 条。合并不可逆，请分几次做。`
+    selectError.value = t('ingredients.merge.tooMany', { max: MAX_SOURCES })
     return
   } else selected.value.push(item)
   selectError.value = ''
@@ -131,48 +198,48 @@ void load(true)
 
 <template>
   <view class="merge-panel">
-    <view class="merge-head"><text class="merge-title">合并重复食材</text><button class="text-button" @click="emit('close')">关闭</button></view>
-    <text>把下面选中的食材并入 <strong>{{ target.name_zh || target.name }}</strong>，保留它的名称与单位 {{ target.base_unit }}。</text>
+    <view class="merge-head"><text class="merge-title">{{ t('ingredients.merge.title') }}</text><button class="text-button" @click="emit('close')">{{ t('ingredients.merge.close') }}</button></view>
+    <text>{{ t('ingredients.merge.ledeBefore') }} <strong>{{ displayName(target) }}</strong>{{ t('ingredients.merge.ledeAfter', { unit: target.base_unit }) }}</text>
     <template v-if="!completed">
       <view class="search-row">
-        <input v-model="search" class="ui-input" placeholder="按名称搜索要并掉的食材" aria-label="搜索被并掉的食材" @confirm="load(true)" />
-        <button class="ui-button secondary" :disabled="searching" @click="load(true)">搜索</button>
+        <input v-model="search" class="ui-input" :placeholder="t('ingredients.merge.searchPlaceholder')" :aria-label="t('ingredients.merge.searchAria')" @confirm="load(true)" />
+        <button class="ui-button secondary" :disabled="searching" @click="load(true)">{{ t('ingredients.merge.search') }}</button>
       </view>
       <text v-if="searchError" class="error-state" role="alert">{{ searchError }}</text>
-      <view v-if="results.length" class="results" aria-label="可选择的食材">
+      <view v-if="results.length" class="results" :aria-label="t('ingredients.merge.resultsAria')">
         <button v-for="item in results" :key="item.id" class="source-choice" :disabled="item.id === target.id" :aria-pressed="selectedIds.includes(item.id)" @click="toggle(item)">
-          <text>{{ selectedIds.includes(item.id) ? '☑' : '□' }} {{ item.name_zh || item.name }} · {{ item.base_unit }}</text>
-          <text v-if="item.id === target.id">保留项</text>
+          <text>{{ selectedIds.includes(item.id) ? '☑' : '□' }} {{ displayName(item) }} · {{ item.base_unit }}</text>
+          <text v-if="item.id === target.id">{{ t('ingredients.merge.keeper') }}</text>
         </button>
       </view>
-      <text v-if="searching" role="status">正在读取食材…</text>
-      <button v-if="hasMore" class="text-button" :disabled="searching" @click="load(false)">加载更多</button>
+      <text v-if="searching" role="status">{{ t('ingredients.merge.loading') }}</text>
+      <button v-if="hasMore" class="text-button" :disabled="searching" @click="load(false)">{{ t('ingredients.merge.loadMore') }}</button>
       <text v-if="selectError" class="error-state" role="alert">{{ selectError }}</text>
       <view v-if="selected.length" class="selected-list">
-        <text>将并入 {{ target.name }}：{{ selected.length }} / {{ MAX_SOURCES }} 条</text>
-        <button v-for="item in selected" :key="item.id" class="selected-chip" @click="toggle(item)">{{ item.name_zh || item.name }} ×</button>
+        <text>{{ t('ingredients.merge.selected', { name: displayName(target), n: selected.length, max: MAX_SOURCES }) }}</text>
+        <button v-for="item in selected" :key="item.id" class="selected-chip" @click="toggle(item)">{{ displayName(item) }} ×</button>
       </view>
-      <button class="ui-button secondary" :disabled="!selected.length || previewing || merging" @click="requestPreview">{{ previewing ? '预览中…' : '预览合并影响' }}</button>
+      <button class="ui-button secondary" :disabled="!selected.length || previewing || merging" @click="requestPreview">{{ previewing ? t('ingredients.merge.previewing') : t('ingredients.merge.preview') }}</button>
       <text v-if="previewError" class="error-state" role="alert">{{ previewError }}</text>
       <view v-if="preview" class="plan" role="status">
-        <text class="plan-title">{{ preview.can_merge ? '合并预览' : '合并被拦住' }}</text>
-        <text>将归并 {{ preview.moved_purchase_count }} 条采购记录和 {{ preview.moved_invoice_line_count }} 条单据明细。</text>
-        <text v-for="source in preview.sources" :key="source.food_item.id">{{ source.food_item.name_zh || source.food_item.name }}：{{ source.purchase_count }} 条采购记录、{{ source.invoice_line_count }} 条单据明细</text>
+        <text class="plan-title">{{ preview.can_merge ? t('ingredients.merge.planTitle') : t('ingredients.merge.planBlocked') }}</text>
+        <text>{{ t('ingredients.merge.planCounts', { purchases: preview.moved_purchase_count, lines: preview.moved_invoice_line_count }) }}</text>
+        <text v-for="source in preview.sources" :key="source.food_item.id">{{ t('ingredients.merge.planSource', { name: displayName(source.food_item), purchases: source.purchase_count, lines: source.invoice_line_count }) }}</text>
         <view v-for="(blocker, index) in preview.blockers" :key="index" class="blocker" role="alert">
-          <text>{{ blocker.message }}</text><text v-if="blockerLocation(blocker)">{{ blockerLocation(blocker) }}</text>
+          <text>{{ blockerText(blocker) }}</text><text v-if="blockerLocation(blocker)">{{ blockerLocation(blocker) }}</text>
         </view>
-        <text v-for="(note, index) in preview.notes.filter(note => !note.includes('无法撤销'))" :key="index">{{ noteText(note) }}</text>
+        <text v-for="(note, index) in planNotes" :key="index">{{ note }}</text>
         <view class="confirm-area">
-          <text class="irreversible">{{ noteText(preview.notes.find(note => note.includes('无法撤销')) || '合并后无法撤销。') }}</text>
-          <button class="ui-button" :disabled="!preview.can_merge || merging" @click="executeMerge">{{ merging ? '合并中…' : '确认合并' }}</button>
+          <text class="irreversible">{{ irreversibleNote }}</text>
+          <button class="ui-button" :disabled="!preview.can_merge || merging" @click="executeMerge">{{ merging ? t('ingredients.merge.merging') : t('ingredients.merge.confirm') }}</button>
         </view>
       </view>
-      <text v-if="mergeError" class="error-state" role="alert">{{ mergeError }} 请重新预览。</text>
+      <text v-if="mergeError" class="error-state" role="alert">{{ t('ingredients.merge.failed', { message: mergeError }) }}</text>
     </template>
     <view v-else class="success" role="status">
-      <text class="plan-title">已并入 {{ completed.target.name }}</text>
-      <text>已归并 {{ completed.moved_purchase_count }} 条采购记录和 {{ completed.moved_invoice_line_count }} 条单据明细。</text>
-      <button class="ui-button" @click="emit('close')">完成</button>
+      <text class="plan-title">{{ t('ingredients.merge.doneTitle', { name: displayName(completed.target) }) }}</text>
+      <text>{{ t('ingredients.merge.doneCounts', { purchases: completed.moved_purchase_count, lines: completed.moved_invoice_line_count }) }}</text>
+      <button class="ui-button" @click="emit('close')">{{ t('ingredients.merge.done') }}</button>
     </view>
   </view>
 </template>
