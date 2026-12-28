@@ -767,7 +767,7 @@ watch(() => props.line.id, () => {
       <view class="conflict-table">
         <view class="conflict-row heading"><text>{{ t('invoices.line.conflictField') }}</text><text>{{ t('invoices.line.conflictMine') }}</text><text>{{ t('invoices.line.conflictServer') }}</text></view>
         <view v-for="key in changedFields(conflict.mine, line)" :key="key" class="conflict-row">
-          <text>{{ FIELD_LABEL[key] }}</text>
+          <text>{{ fieldLabel(key) }}</text>
           <text>{{ conflict.mine[key] || t('invoices.line.conflictEmpty') }}</text>
           <text>{{ serverDraft[key] || t('invoices.line.conflictEmpty') }}</text>
         </view>
@@ -814,7 +814,7 @@ watch(() => props.line.id, () => {
       <view class="field-grid">
         <view v-for="name in MONEY_FIELDS" :key="name" class="field">
           <view class="field-label-row">
-            <text class="field-label">{{ FIELD_LABEL[name] }}</text>
+            <text class="field-label">{{ fieldLabel(name) }}</text>
             <text v-if="releasedFields.has(name)" class="ai-badge released">{{ t('invoices.line.releasedBadge') }}</text>
             <text v-else-if="suggestion(name)" class="ai-badge">{{ t('invoices.line.aiBadge') }}</text>
             <text v-else-if="derivedPrice(name)" class="ai-badge">{{ t('invoices.line.derivedBadge') }}</text>
@@ -849,7 +849,7 @@ watch(() => props.line.id, () => {
         -->
         <view class="field unit-field">
           <view class="field-label-row"><text class="field-label">{{ fieldLabel('purchase_unit') }}</text><text v-if="suggestion('purchase_unit') && !chosenUnit" class="ai-badge">{{ t('invoices.line.aiBadge') }}</text></view>
-          <UnitPicker :model-value="chosenUnit" :catalog="unitCatalog" :label="FIELD_LABEL.purchase_unit"
+          <UnitPicker :model-value="chosenUnit" :catalog="unitCatalog" :label="fieldLabel('purchase_unit')"
             :raw-text="unitRawText" :raw-token="line.purchase_unit_token"
             :disabled="readOnly || actionBusy" :loading="unitsLoading" :failure="unitsError || null"
             @update:model-value="chooseUnit" @retry="retryUnits" />
@@ -879,20 +879,20 @@ watch(() => props.line.id, () => {
       </button>
       <view v-if="showOverrides" class="field-grid">
         <view class="field">
-          <text class="field-label">{{ FIELD_LABEL.purchase_date }}</text>
+          <text class="field-label">{{ fieldLabel('purchase_date') }}</text>
           <DateFieldInput :model-value="draft.purchase_date" :label="t('invoices.line.lineDateLabel')" :disabled="readOnly || actionBusy" @update:model-value="changeDate" />
           <text class="muted small">{{ inheritedNote('purchase_date') }}</text>
           <text v-if="fieldErrors.purchase_date" class="error-text" role="alert">{{ fieldErrors.purchase_date }}</text>
         </view>
         <view class="field">
-          <text class="field-label">{{ FIELD_LABEL.source_name }}</text>
+          <text class="field-label">{{ fieldLabel('source_name') }}</text>
           <input v-model="draft.source_name" class="ui-input" :disabled="readOnly || actionBusy" @blur="saveCell()"
             :aria-label="fieldLabel('source_name')" :placeholder="t('invoices.line.sourcePlaceholder')" />
           <text class="muted small">{{ inheritedNote('source_name') }}</text>
           <text v-if="fieldErrors.source_name" class="error-text" role="alert">{{ fieldErrors.source_name }}</text>
         </view>
         <view class="field">
-          <text class="field-label">{{ FIELD_LABEL.currency }}</text>
+          <text class="field-label">{{ fieldLabel('currency') }}</text>
           <!-- 下拉没有「失焦」可言：选中那一下就是人改完了（2026-12-07）。 -->
           <picker :disabled="readOnly" :range="[t('invoices.line.currencySame'), 'USD', 'CNY']" :value="CURRENCIES.indexOf(draft.currency)"
             @change="draft.currency = CURRENCIES[Number($event.detail.value)] ?? ''; saveCell()">
@@ -916,7 +916,7 @@ watch(() => props.line.id, () => {
         ⚠️ 已经挂上的食材仍然显示出来——那是**信息**，不是要人填的东西。
       -->
       <view v-if="line.food_item" class="chosen-readonly">
-        <text class="field-label">{{ FIELD_LABEL.food_item_id }}</text>
+        <text class="field-label">{{ fieldLabel('food_item_id') }}</text>
         <text>{{ t('invoices.line.foodItem', { name: displayName(line.food_item), unit: line.food_item.base_unit }) }}</text>
       </view>
     </view>

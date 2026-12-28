@@ -730,6 +730,17 @@ H5 的离开、删除、撤销等 `uni.showModal` 提示框统一使用工作台
 ⚠️ `lineDraft.ts` 的 `FIELD_LABEL` 和 `evidence.ts` 的几张表都改成存 `DictKey`、渲染时才过 `t()`——模块级常量在加载时就冻住了，而 `locale` 是响应式的，存文案会切不动。
 ⚠️ 服务端 `located.message`（「第 N 行…」）是中文，英文下按 `reason`（`row_arithmetic` / `only_blank` / `extra_line`）配 `line_no` / `current` / `suggested` 重新成句。
 
+⚠️ **2026-12-28 修：填表页有 7 处把字典 key 直接印在界面上**（用户走查时发现，第 3 次译这一页时漏的）。
+`lineDraft.ts` 的 `FIELD_LABEL` 存的是 **key 不是文案**（故意的，模块级常量不能存文案，否则切语言不跟），
+取文案必须走 `fieldLabel(name)`。漏掉 `t()` 的 7 处是：数量 / 单价 / 金额三个标签（`MONEY_FIELDS` 那个
+`v-for`，屏幕上直接显示 `invoices.line.fieldQuantity`）、保存冲突表格的「字段」列、`UnitPicker` 的
+`:label`（它再拼进 22 条 `aria-label`）、以及「更多」展开后的日期 / 供应商 / 币种三个标签和已挂食材那一行。
+⚠️ **这类 bug CJK 扫描抓不到**——key 全是 ASCII，中英两边看着都「不是中文」，而且中文模式下同样是坏的。
+现在的办法是另跑一道**「界面上有没有印出 key」的扫描**（正则
+`\b(invoices|shared|ingredients|prices)\.[A-Za-z0-9_]+\.[A-Za-z0-9_.]+`，文本节点加
+`aria-label` / `placeholder` / `title` / `alt` 一起查），七个页面 × 中英两种语言实测 0 条。
+改这一页加标签时记得：**`FIELD_LABEL[x]` 只能用来判存在，渲染一律 `fieldLabel(x)`。**
+
 ## 逐行状态与入库（F08）
 
 **「确认此行」一分钱都不入库**（U14，2026-12-06）。这个按钮原来叫「确认此行并入库」，点一下就写一条采购记录。现在它只做两件事：把这一行没保存的格子存下来、**把人送到下一条还要看的行**。它不再调确认接口，所以填表页上没有任何一条路会悄悄产生一条采购记录。
